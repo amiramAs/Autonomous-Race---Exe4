@@ -53,6 +53,7 @@ class SessionConfig:
     loop_video: bool = True
     record_enabled: bool = False
     record_name: str = ""
+    auto_speed_pct: float = 100.0
     manual_target_speed: float = 60.0
     car_config_path: str = "configs/car_calibration.yaml"
     car_dry_run: bool = False
@@ -359,6 +360,10 @@ class AppSessionManager:
             if "record_name" in updates and updates["record_name"] is not None:
                 cfg.record_name = str(updates["record_name"]).strip()
 
+            if "auto_speed_pct" in updates and updates["auto_speed_pct"] is not None:
+                val = float(updates["auto_speed_pct"])
+                cfg.auto_speed_pct = max(10.0, min(100.0, val))
+
             if "manual_target_speed" in updates and updates["manual_target_speed"] is not None:
                 val = float(updates["manual_target_speed"])
                 cfg.manual_target_speed = max(10.0, min(100.0, val))
@@ -516,6 +521,13 @@ class AppSessionManager:
             return None
         return recorder
 
+    @staticmethod
+    def _scale_auto_command(cmd: ControlCommand, auto_speed_pct: float) -> ControlCommand:
+        """Apply autonomous speed selector percentage (10..100%) while preserving full stops."""
+        if cmd.speed <= 0.0:
+            return cmd
+        return ControlCommand(wheel=cmd.wheel, speed=cmd.speed * (auto_speed_pct / 100.0))
+
     def _run_worker(self) -> None:
         with self._lock:
             source_mode = self._config.source_mode
@@ -576,6 +588,7 @@ class AppSessionManager:
                     overlay_on = self._config.overlay_enabled
                     want_record = self._config.record_enabled
                     rec_name = self._config.record_name
+                    auto_speed_pct = self._config.auto_speed_pct
                     target_speed = self._config.manual_target_speed
                     do_reload = self._pending_track_reload
                     do_theme = self._pending_theme_change
@@ -622,7 +635,7 @@ class AppSessionManager:
                 state = perception.process(frame) if need_perception else LaneState(is_valid=True, confidence=1.0)
 
                 if drive_mode == "autonomous":
-                    cmd = controller.compute(state, sim.dt)
+                    cmd = self._scale_auto_command(controller.compute(state, sim.dt), auto_speed_pct)
                 else:
                     fwd, brk, lft, rgt = self._read_manual_flags()
                     manual_wheel, manual_speed = update_manual_controls(
@@ -708,6 +721,7 @@ class AppSessionManager:
                         overlay_on = self._config.overlay_enabled
                         want_record = self._config.record_enabled
                         rec_name = self._config.record_name
+                        auto_speed_pct = self._config.auto_speed_pct
                         target_speed = self._config.manual_target_speed
                         do_dmode = self._pending_drive_mode_change
                         self._pending_drive_mode_change = False
@@ -731,7 +745,7 @@ class AppSessionManager:
                     state = perception.process(frame) if need_perception else LaneState(is_valid=True, confidence=1.0)
 
                     if drive_mode == "autonomous":
-                        raw_cmd = controller.compute(state, dt)
+                        raw_cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
                     else:
                         fwd, brk, lft, rgt = self._read_manual_flags()
                         manual_wheel, manual_speed = update_manual_controls(
@@ -818,6 +832,7 @@ class AppSessionManager:
                             overlay_on = self._config.overlay_enabled
                             want_record = self._config.record_enabled
                             rec_name = self._config.record_name
+                            auto_speed_pct = self._config.auto_speed_pct
                             do_reset = self._pending_reset
                             self._pending_reset = False
 
@@ -831,7 +846,7 @@ class AppSessionManager:
                             break
 
                         state = perception.process(frame)
-                        cmd = controller.compute(state, dt)
+                        cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
 
                         proc_s = max(time.perf_counter() - t0, 1e-6)
                         ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
@@ -892,3 +907,4 @@ class AppSessionManager:
                 speed_mps=round(gt.speed, 2) if gt is not None else None,
                 is_off_track=bool(gt.is_off_track) if gt is not None else False,
             )
+

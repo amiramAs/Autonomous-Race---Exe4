@@ -161,6 +161,20 @@
         </div>
         <p class="hint hidden" id="recordingDriveNote">Recording mode evaluates recorded video open-loop (autonomous perception + control).</p>
 
+        <div class="auto-speed-box mt-md" id="autoSpeedBox">
+          <div class="auto-speed-head">
+            <span class="toggle-title">Autonomous Speed</span>
+            <strong class="auto-speed-val" id="autoSpeedVal">100%</strong>
+          </div>
+          <input type="range" id="autoSpeedRange" class="range-full" min="10" max="100" step="5" value="100" />
+          <div class="speed-presets" id="autoSpeedPresets">
+            <button class="preset-btn" data-speed="40" type="button">40%</button>
+            <button class="preset-btn" data-speed="60" type="button">60%</button>
+            <button class="preset-btn" data-speed="80" type="button">80%</button>
+            <button class="preset-btn active" data-speed="100" type="button">100%</button>
+          </div>
+        </div>
+
         <div class="toggle-row mt-md">
           <div>
             <div class="toggle-title">Vision Overlay</div>
@@ -255,3 +269,4 @@
   <script src="/static/app.js"></script>
 </body>
 </html>
+

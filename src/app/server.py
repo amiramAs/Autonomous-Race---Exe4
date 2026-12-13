@@ -29,6 +29,7 @@ class SettingsPayload(BaseModel):
     loop_video: bool | None = None
     record_enabled: bool | None = None
     record_name: str | None = None
+    auto_speed_pct: float | None = None
     manual_target_speed: float | None = None
     car_config_path: str | None = None
     car_dry_run: bool | None = None
@@ -142,3 +143,4 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
         )
 
     return app
+

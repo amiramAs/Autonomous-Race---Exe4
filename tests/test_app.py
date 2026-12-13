@@ -158,6 +158,36 @@ def test_simulator_autonomous_live_overlay_and_track_switch() -> None:
         mgr.shutdown()
 
 
+def test_simulator_autonomous_speed_selector_live_and_clamping() -> None:
+    mgr = AppSessionManager()
+    try:
+        # Clamping checks
+        assert mgr.update_settings({"auto_speed_pct": 5.0})["config"]["auto_speed_pct"] == 10.0
+        assert mgr.update_settings({"auto_speed_pct": 180.0})["config"]["auto_speed_pct"] == 100.0
+
+        mgr.start(
+            {
+                "source_mode": "sim",
+                "drive_mode": "autonomous",
+                "auto_speed_pct": 100.0,
+                "track_path": "configs/tracks/c_circuit.yaml",
+                "sim_fps": 30.0,
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 6)
+        full_speed = mgr.get_status()["telemetry"]["speed"]
+        assert full_speed > 55.0
+
+        # Dial autonomous speed down live to 35% without restarting
+        mgr.update_settings({"auto_speed_pct": 35.0})
+        prev_fid = mgr.get_status()["telemetry"]["frame_id"]
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= prev_fid + 4)
+        scaled_speed = mgr.get_status()["telemetry"]["speed"]
+        assert 5.0 < scaled_speed < full_speed * 0.55
+    finally:
+        mgr.shutdown()
+
+
 def test_simulator_manual_controls_and_deadman_timeout() -> None:
     mgr = AppSessionManager(manual_timeout_s=0.15)
     try:
@@ -315,10 +345,16 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
         # Start simulator via REST API
         res_start = client.post(
             "/api/start",
-            json={"source_mode": "sim", "drive_mode": "autonomous", "overlay_enabled": True},
+            json={"source_mode": "sim", "drive_mode": "autonomous", "overlay_enabled": True, "auto_speed_pct": 60},
         )
         assert res_start.status_code == 200
+        assert res_start.json()["config"]["auto_speed_pct"] == 60.0
         assert _wait_until(lambda: client.get("/api/status").json()["telemetry"]["frame_id"] >= 3)
+
+        # Update autonomous speed live via REST API
+        res_spd = client.post("/api/settings", json={"auto_speed_pct": 80})
+        assert res_spd.status_code == 200
+        assert res_spd.json()["config"]["auto_speed_pct"] == 80.0
 
         # Snapshot JPEG works
         snap = client.get("/api/snapshot.jpg")
@@ -334,3 +370,4 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
         res_estop = client.post("/api/estop")
         assert res_estop.status_code == 200
         assert res_estop.json()["state"] == "estopped"
+

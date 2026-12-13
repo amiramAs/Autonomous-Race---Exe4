@@ -157,9 +157,20 @@
     $("panelReal").classList.toggle("hidden", cfg.source_mode !== "real");
     $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
 
-    // Manual pad visibility
+    // Manual pad & Autonomous speed box visibility
     const showManual = cfg.drive_mode === "manual" && !isRecording;
     $("manualCard").classList.toggle("hidden", !showManual);
+    $("autoSpeedBox").classList.toggle("hidden", showManual);
+
+    // Sync Autonomous speed slider & presets
+    const autoSpd = Math.round(cfg.auto_speed_pct ?? 100);
+    if (document.activeElement !== $("autoSpeedRange")) {
+      $("autoSpeedRange").value = String(autoSpd);
+      $("autoSpeedVal").textContent = `${autoSpd}%`;
+    }
+    document.querySelectorAll("#autoSpeedPresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.speed) === autoSpd);
+    });
 
     // Track buttons active state
     document.querySelectorAll("#trackGrid .track-btn").forEach((btn) => {
@@ -458,6 +469,23 @@
       }
     });
 
+    $("autoSpeedRange").addEventListener("input", (e) => {
+      $("autoSpeedVal").textContent = `${e.target.value}%`;
+    });
+
+    $("autoSpeedRange").addEventListener("change", (e) => {
+      applySettings({ auto_speed_pct: Number(e.target.value) });
+    });
+
+    document.querySelectorAll("#autoSpeedPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = Number(btn.dataset.speed);
+        $("autoSpeedRange").value = String(val);
+        $("autoSpeedVal").textContent = `${val}%`;
+        applySettings({ auto_speed_pct: val });
+      });
+    });
+
     $("manualSpeedRange").addEventListener("input", (e) => {
       $("manualSpeedVal").textContent = `${e.target.value}%`;
     });
@@ -515,3 +543,4 @@
 
   init();
 })();
+
