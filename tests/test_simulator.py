@@ -1,0 +1,202 @@
+"""Unit and integration tests for Component 1: FPV Race-Mat Simulator."""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from src.core import ControlCommand
+from src.simulator import (
+    SUPPORTED_THEMES,
+    CarPhysics,
+    CarPhysicsConfig,
+    FpvSimulator,
+    NoiseConfig,
+    Track,
+)
+from src.simulator.manual import update_manual_controls
+
+TRACK_C = Path("configs/tracks/c_circuit.yaml")
+TRACK_OVAL = Path("configs/tracks/oval_hairpin.yaml")
+TRACK_S = Path("configs/tracks/figure_s.yaml")
+ALL_TRACKS = [TRACK_C, TRACK_OVAL, TRACK_S]
+
+
+@pytest.mark.parametrize("track_path", ALL_TRACKS)
+def test_track_loads_and_starts_on_centerline(track_path: Path) -> None:
+    track = Track.from_yaml(track_path)
+    assert track.total_length_m > 3.0
+    x, y, heading = track.start_pose()
+    proj = track.project(x, y, heading)
+    assert abs(proj.lateral_offset) < 1e-3
+    assert abs(proj.heading_error) < 1e-3
+    assert proj.is_off_track is False
+
+
+@pytest.mark.parametrize("track_path", ALL_TRACKS)
+def test_track_curves_are_physically_drivable_by_default_rc_car(track_path: Path) -> None:
+    track = Track.from_yaml(track_path)
+    cfg = CarPhysicsConfig()
+    car_min_radius = cfg.wheelbase_m / math.tan(math.radians(cfg.max_steer_deg))
+    track_min_radius = 1.0 / float(track.curvatures.max())
+    assert track_min_radius >= car_min_radius * 1.10
+
+
+def test_track_lateral_offset_sign_and_off_track() -> None:
+    track = Track.from_yaml(TRACK_OVAL)
+    x0, y0, h0 = track.start_pose()
+    nx, ny = float(track.right_normals[0, 0]), float(track.right_normals[0, 1])
+
+    # Shift to the right of centerline (still inside lane)
+    right_in = track.project(x0 + 0.5 * track.half_road_width_m * nx, y0 + 0.5 * track.half_road_width_m * ny, h0)
+    assert right_in.lateral_offset > 0.3
+    assert right_in.is_off_track is False
+
+    # Shift to the left of centerline (still inside lane)
+    left_in = track.project(x0 - 0.5 * track.half_road_width_m * nx, y0 - 0.5 * track.half_road_width_m * ny, h0)
+    assert left_in.lateral_offset < -0.3
+    assert left_in.is_off_track is False
+
+    # Shift well outside lane
+    far_right = track.project(x0 + 1.5 * track.half_road_width_m * nx, y0 + 1.5 * track.half_road_width_m * ny, h0)
+    assert far_right.is_off_track is True
+
+
+def test_physics_steering_direction_and_latency() -> None:
+    cfg = CarPhysicsConfig(command_latency_steps=2, throttle_tau_s=0.05, steer_tau_s=0.02)
+    phys = CarPhysics(cfg)
+    phys.reset(0.0, 0.0, 0.0)
+
+    # First 2 steps should execute queued stop commands due to latency=2
+    s1 = phys.step(ControlCommand(wheel=100.0, speed=100.0), dt=0.04)
+    assert s1.speed_mps == pytest.approx(0.0, abs=1e-6)
+    s2 = phys.step(ControlCommand(wheel=100.0, speed=100.0), dt=0.04)
+    assert s2.speed_mps == pytest.approx(0.0, abs=1e-6)
+
+    # Third step receives the delayed right-turn command -> moves forward and turns right (+heading, +y)
+    for _ in range(10):
+        state = phys.step(ControlCommand(wheel=100.0, speed=100.0), dt=0.04)
+    assert state.speed_mps > 0.5
+    assert state.heading > 0.1
+    assert state.y > 0.01
+
+    # Left turn (wheel=0) turns counter-clockwise (-heading, -y)
+    phys.reset(0.0, 0.0, 0.0)
+    for _ in range(12):
+        state = phys.step(ControlCommand(wheel=0.0, speed=100.0), dt=0.04)
+    assert state.heading < -0.1
+    assert state.y < -0.01
+
+
+def test_simulator_renders_all_three_themes_with_distinct_surfaces() -> None:
+    sim = FpvSimulator.from_track_file(TRACK_OVAL, theme="dark_mat", fps=25.0)
+    bottom_means: dict[str, np.ndarray] = {}
+
+    for expected_theme in SUPPORTED_THEMES:
+        sim.set_theme(expected_theme)
+        frame = sim.read()
+        assert frame is not None
+        assert frame.image.shape == (360, 640, 3)
+        assert frame.image.dtype == np.uint8
+        # Bottom strip shows the road surface directly ahead of the car
+        bottom_means[expected_theme] = frame.image[260:, 200:440].mean(axis=(0, 1))
+
+    # Dark mat road must be much darker than white_board
+    assert bottom_means["dark_mat"].mean() < 85.0
+    assert bottom_means["white_board"].mean() > 180.0
+    # Pink board should have stronger red & blue channels than green
+    pink_b, pink_g, pink_r = bottom_means["pink_board"]
+    assert pink_r > pink_g + 25.0
+    assert pink_b > pink_g + 15.0
+
+    # Cycling wraps cleanly
+    sim.set_theme("dark_mat")
+    assert sim.cycle_theme() == "pink_board"
+    assert sim.cycle_theme() == "white_board"
+    assert sim.cycle_theme() == "dark_mat"
+
+
+def test_simulator_perturbations_black_frame_and_motion_blur() -> None:
+    # Deterministic all-black dropout
+    sim_black = FpvSimulator.from_track_file(
+        TRACK_OVAL,
+        noise_config=NoiseConfig(black_frame_prob=1.0),
+        seed=42,
+    )
+    frame_black = sim_black.read()
+    assert frame_black is not None
+    assert int(frame_black.image.max()) == 0
+
+    # Motion blur reduces sharpness when turning hard
+    sim_clean = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=0.0))
+    sim_blur = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=4.0))
+    for _ in range(8):
+        f_clean, _ = sim_clean.step(ControlCommand(wheel=95.0, speed=80.0))
+        f_blur, _ = sim_blur.step(ControlCommand(wheel=95.0, speed=80.0))
+    assert f_clean is not None and f_blur is not None
+    lap_clean = float(cv2.Laplacian(cv2.cvtColor(f_clean.image, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    lap_blur = float(cv2.Laplacian(cv2.cvtColor(f_blur.image, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    assert lap_blur < lap_clean
+
+
+def test_lap_counter_increments_after_full_circuit() -> None:
+    sim = FpvSimulator.from_track_file(TRACK_S, headless=True)
+    # Teleport sequentially along track points to simulate completing 1 clean lap
+    pts = sim.track.points
+    angs = sim.track.tangent_angles
+    for idx in range(0, len(pts), 40):
+        sim.physics.state.x = float(pts[idx, 0])
+        sim.physics.state.y = float(pts[idx, 1])
+        sim.physics.state.heading = float(angs[idx])
+        sim._advance(ControlCommand.stop(), dt=0.04)
+    # Cross back past start line
+    sim.physics.state.x = float(pts[10, 0])
+    sim.physics.state.y = float(pts[10, 1])
+    sim.physics.state.heading = float(angs[10])
+    sim._advance(ControlCommand.stop(), dt=0.04)
+    gt = sim.get_ground_truth()
+    assert gt.lap_count == 1
+
+
+def test_headless_mode_speed_and_interface_context_manager() -> None:
+    sim = FpvSimulator.from_track_file(TRACK_OVAL, headless=True, fps=25.0)
+    t0 = time.perf_counter()
+    with sim:
+        for _ in range(500):
+            frame, gt = sim.step(ControlCommand(wheel=52.0, speed=50.0))
+            assert frame is None
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0  # Well above 500 steps/sec headless
+    assert gt.elapsed_time == pytest.approx(500 / 25.0, abs=1e-6)
+    assert sim.render_top_down(size=240).shape == (240, 240, 3)
+
+
+def test_manual_controls_return_to_zero_and_center_on_release() -> None:
+    wheel, speed = 50.0, 0.0
+    # Hold forward + right with custom target_speed=40%
+    for _ in range(12):
+        wheel, speed = update_manual_controls(
+            wheel, speed, forward=True, brake=False, left=False, right=True, dt=0.04, target_speed=40.0
+        )
+    assert speed == pytest.approx(40.0)
+    assert wheel > 80.0
+
+    # Release all keys -> speed returns to 0.0 and wheel returns to 50.0
+    for _ in range(15):
+        wheel, speed = update_manual_controls(
+            wheel, speed, forward=False, brake=False, left=False, right=False, dt=0.04, target_speed=40.0
+        )
+    assert speed == pytest.approx(0.0)
+    assert wheel == pytest.approx(50.0)
+
+    # Brake immediately zeros speed
+    wheel, speed = update_manual_controls(
+        30.0, 70.0, forward=True, brake=True, left=False, right=False, dt=0.04, target_speed=40.0
+    )
+    assert speed == pytest.approx(0.0)
+

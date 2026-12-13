@@ -1,0 +1,83 @@
+"""Kinematic bicycle physics model for the simulated mini RC car."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass
+
+from src.core.models import WHEEL_CENTER, ControlCommand
+from src.simulator.track import wrap_angle
+
+
+@dataclass(frozen=True)
+class CarPhysicsConfig:
+    """Physical parameters tuned to a real mini WiFi FPV RC car."""
+
+    wheelbase_m: float = 0.14
+    max_speed_mps: float = 0.75
+    max_steer_deg: float = 20.0
+    throttle_tau_s: float = 0.18
+    steer_tau_s: float = 0.09
+    command_latency_steps: int = 1
+
+
+@dataclass
+class CarState:
+    """Dynamic pose and motion state of the simulated RC car."""
+
+    x: float
+    y: float
+    heading: float
+    speed_mps: float = 0.0
+    steer_rad: float = 0.0
+    yaw_rate_rps: float = 0.0
+
+
+class CarPhysics:
+    """First-order kinematic bicycle model with steering/throttle lag and command latency."""
+
+    def __init__(self, config: CarPhysicsConfig | None = None) -> None:
+        self.config = config or CarPhysicsConfig()
+        self.state = CarState(x=0.0, y=0.0, heading=0.0)
+        self._cmd_queue: deque[ControlCommand] = deque()
+        self.reset(0.0, 0.0, 0.0)
+
+    def reset(self, x: float, y: float, heading: float) -> None:
+        """Reset car pose, velocity, steering, and command delay queue."""
+        self.state = CarState(x=float(x), y=float(y), heading=wrap_angle(float(heading)))
+        self._cmd_queue.clear()
+        for _ in range(max(0, self.config.command_latency_steps)):
+            self._cmd_queue.append(ControlCommand.stop())
+
+    def step(self, command: ControlCommand, dt: float) -> CarState:
+        """Advance car dynamics by dt seconds under the given ControlCommand."""
+        if dt <= 0.0:
+            raise ValueError(f"dt must be positive, got {dt}")
+
+        # Apply configurable WiFi/actuator command delay
+        self._cmd_queue.append(command)
+        delayed = self._cmd_queue.popleft()
+
+        target_speed = (delayed.speed / 100.0) * self.config.max_speed_mps
+        steer_norm = (delayed.wheel - WHEEL_CENTER) / 50.0  # -1.0 (left) .. +1.0 (right)
+        target_steer = steer_norm * math.radians(self.config.max_steer_deg)
+
+        # First-order actuator response (inertia & servo lag)
+        alpha_v = 1.0 - math.exp(-dt / max(self.config.throttle_tau_s, 1e-4))
+        alpha_s = 1.0 - math.exp(-dt / max(self.config.steer_tau_s, 1e-4))
+
+        new_speed = self.state.speed_mps + alpha_v * (target_speed - self.state.speed_mps)
+        new_steer = self.state.steer_rad + alpha_s * (target_steer - self.state.steer_rad)
+
+        # Midpoint bicycle integration (positive steer turns clockwise = right in screen coords)
+        yaw_rate = (new_speed / self.config.wheelbase_m) * math.tan(new_steer)
+        mid_heading = self.state.heading + 0.5 * yaw_rate * dt
+
+        self.state.x += new_speed * math.cos(mid_heading) * dt
+        self.state.y += new_speed * math.sin(mid_heading) * dt
+        self.state.heading = wrap_angle(self.state.heading + yaw_rate * dt)
+        self.state.speed_mps = new_speed
+        self.state.steer_rad = new_steer
+        self.state.yaw_rate_rps = yaw_rate
+        return self.state

@@ -1,0 +1,136 @@
+"""Synchronized race recorder saving original.mp4, overlay.mp4, and commands.csv (FR-OVL-02)."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+from types import TracebackType
+from typing import IO, Any
+
+import cv2
+import numpy as np
+
+from src.core.models import ControlCommand, Frame
+
+CSV_HEADER = ("time", "frame", "wheel", "speed")
+
+
+class RaceRecorder:
+    """Records synchronized original video, overlay video, and per-frame commands CSV."""
+
+    def __init__(
+        self,
+        output_dir: str | Path,
+        fps: float = 25.0,
+        frame_size: tuple[int, int] | None = None,  # (width, height)
+        fourcc: str = "mp4v",
+    ) -> None:
+        if fps <= 0.0:
+            raise ValueError(f"fps must be positive, got {fps}")
+        self.output_dir = Path(output_dir)
+        self.fps = float(fps)
+        self._frame_size = frame_size
+        self._fourcc_str = fourcc
+
+        self._orig_writer: cv2.VideoWriter | None = None
+        self._ovl_writer: cv2.VideoWriter | None = None
+        self._csv_file: IO[str] | None = None
+        self._csv_writer: Any = None
+        self._start_timestamp: float | None = None
+        self.frames_recorded: int = 0
+        self._is_open = False
+
+    @property
+    def original_video_path(self) -> Path:
+        return self.output_dir / "original.mp4"
+
+    @property
+    def overlay_video_path(self) -> Path:
+        return self.output_dir / "overlay.mp4"
+
+    @property
+    def csv_path(self) -> Path:
+        return self.output_dir / "commands.csv"
+
+    def open(self) -> None:
+        """Create output directory and open the CSV log (video writers open lazily on first frame if size unset)."""
+        if self._is_open:
+            return
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._csv_file = self.csv_path.open("w", newline="", encoding="utf-8")
+        self._csv_writer = csv.writer(self._csv_file)
+        self._csv_writer.writerow(CSV_HEADER)
+        if self._frame_size is not None:
+            self._open_video_writers(self._frame_size)
+        self._is_open = True
+
+    def _open_video_writers(self, size: tuple[int, int]) -> None:
+        fourcc = cv2.VideoWriter_fourcc(*self._fourcc_str)
+        self._orig_writer = cv2.VideoWriter(str(self.original_video_path), fourcc, self.fps, size)
+        self._ovl_writer = cv2.VideoWriter(str(self.overlay_video_path), fourcc, self.fps, size)
+        if not self._orig_writer.isOpened() or not self._ovl_writer.isOpened():
+            raise RuntimeError(f"Failed to initialize VideoWriter in {self.output_dir} with codec {self._fourcc_str!r}.")
+        self._frame_size = size
+
+    def record(self, frame: Frame, overlay_image: np.ndarray, command: ControlCommand) -> None:
+        """Write one synchronized frame across original.mp4, overlay.mp4, and commands.csv."""
+        if not self._is_open:
+            self.open()
+
+        h, w = frame.image.shape[:2]
+        if self._orig_writer is None:
+            self._open_video_writers((w, h))
+
+        assert self._frame_size is not None
+        expected_w, expected_h = self._frame_size
+        orig_img = frame.image
+        if (w, h) != (expected_w, expected_h):
+            orig_img = cv2.resize(orig_img, (expected_w, expected_h))
+        ovl_img = overlay_image
+        if (ovl_img.shape[1], ovl_img.shape[0]) != (expected_w, expected_h):
+            ovl_img = cv2.resize(ovl_img, (expected_w, expected_h))
+
+        assert self._orig_writer is not None and self._ovl_writer is not None and self._csv_writer is not None
+        self._orig_writer.write(orig_img)
+        self._ovl_writer.write(ovl_img)
+
+        if self._start_timestamp is None:
+            self._start_timestamp = frame.timestamp
+        rel_time = max(0.0, frame.timestamp - self._start_timestamp)
+
+        self._csv_writer.writerow(
+            [
+                f"{rel_time:.3f}",
+                self.frames_recorded,
+                f"{command.wheel:.2f}",
+                f"{command.speed:.2f}",
+            ]
+        )
+        self.frames_recorded += 1
+
+    def close(self) -> None:
+        """Flush and close video writers and CSV file cleanly."""
+        if self._orig_writer is not None:
+            self._orig_writer.release()
+            self._orig_writer = None
+        if self._ovl_writer is not None:
+            self._ovl_writer.release()
+            self._ovl_writer = None
+        if self._csv_file is not None:
+            self._csv_file.flush()
+            self._csv_file.close()
+            self._csv_file = None
+            self._csv_writer = None
+        self._is_open = False
+
+    def __enter__(self) -> RaceRecorder:
+        self.open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()

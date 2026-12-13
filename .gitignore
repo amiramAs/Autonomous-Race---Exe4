@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local media, datasets & race recordings (keep repo lightweight)
+data/
+recordings/
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

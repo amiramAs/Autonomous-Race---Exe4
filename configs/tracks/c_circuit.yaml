@@ -1,0 +1,49 @@
+name: c_circuit
+description: Classroom C-shaped circuit matching the real pink-board and printed-mat layouts
+road_width_m: 0.44
+mat_margin_m: 0.42
+pixels_per_meter: 360
+dash_length_m: 0.08
+dash_gap_m: 0.07
+smooth_sigma: 14.0
+# Closed-loop waypoints in meters (X right, Y down, clockwise starting on left straight going UP)
+# Straight legs + smooth ~0.50 m radius 90-degree corners and 180-degree U-turns (RC-drivable)
+waypoints:
+  # Left straight going UP (start line on lower-left straight)
+  - [0.55, 2.85]
+  - [0.55, 1.90]
+  - [0.55, 1.00]
+  # Top-left 90-deg corner
+  - [0.70, 0.64]
+  - [1.05, 0.50]
+  # Top straight going RIGHT
+  - [1.80, 0.50]
+  - [2.42, 0.50]
+  # Top-right 180-deg U-turn (radius ~0.50 m)
+  - [2.80, 0.66]
+  - [2.94, 1.00]
+  - [2.80, 1.34]
+  - [2.42, 1.50]
+  # Upper inner straight going LEFT
+  - [1.92, 1.50]
+  # Inner top 90-deg left turn
+  - [1.56, 1.66]
+  - [1.42, 2.02]
+  # Middle inner straight going DOWN
+  - [1.42, 2.48]
+  # Inner bottom 90-deg left turn
+  - [1.56, 2.84]
+  - [1.92, 3.00]
+  # Lower inner straight going RIGHT
+  - [2.42, 3.00]
+  # Bottom-right 180-deg U-turn (radius ~0.50 m)
+  - [2.80, 3.16]
+  - [2.94, 3.50]
+  - [2.80, 3.84]
+  - [2.42, 4.00]
+  # Bottom straight going LEFT
+  - [1.80, 4.00]
+  - [1.05, 4.00]
+  # Bottom-left 90-deg corner
+  - [0.70, 3.86]
+  - [0.55, 3.50]
