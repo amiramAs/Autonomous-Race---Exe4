@@ -1,0 +1,169 @@
+name: gp_serpentine
+description: Technical GP serpentine switchback mat with 5 tight alternating hairpins and full floor artwork
+road_width_m: 0.44
+mat_margin_m: 0.48
+pixels_per_meter: 320
+dash_length_m: 0.08
+dash_gap_m: 0.07
+smooth_sigma: 9.5
+mat_style: gp_mat
+
+# Closed-loop waypoints in meters (X right, Y down, clockwise starting at mid-left start/finish going UP)
+# Tight alternating 180-deg hairpins (~0.47-0.50 m radius, physically drivable by mini RC car)
+waypoints:
+  # Left main straight going UP (starts at checkered start/finish line)
+  - [0.55, 2.75]
+  - [0.55, 1.85]
+  - [0.55, 1.00]
+  # Top-left 90-deg corner
+  - [0.70, 0.65]
+  - [1.05, 0.50]
+  # Leg 1: Top straight going RIGHT
+  - [1.90, 0.50]
+  - [2.75, 0.50]
+  # Hairpin 1: Top-right 180-deg tight right turn (R ~ 0.50 m)
+  - [3.11, 0.65]
+  - [3.25, 1.00]
+  - [3.11, 1.35]
+  - [2.75, 1.50]
+  # Leg 2: Upper serpentine going LEFT
+  - [2.35, 1.50]
+  - [1.98, 1.50]
+  # Hairpin 2: Upper inner-left 180-deg tight left turn (R ~ 0.50 m)
+  - [1.63, 1.65]
+  - [1.48, 2.00]
+  - [1.63, 2.35]
+  - [1.98, 2.50]
+  # Leg 3: Middle serpentine going RIGHT
+  - [2.35, 2.50]
+  - [2.70, 2.50]
+  # Hairpin 3: Middle-right 180-deg tight right turn along pond (R ~ 0.50 m)
+  - [3.05, 2.65]
+  - [3.20, 3.00]
+  - [3.05, 3.35]
+  - [2.70, 3.50]
+  # Leg 4: Lower-middle serpentine going LEFT
+  - [2.35, 3.50]
+  - [1.98, 3.50]
+  # Hairpin 4: Lower inner-left 180-deg tight left turn (R ~ 0.50 m)
+  - [1.63, 3.65]
+  - [1.48, 4.00]
+  - [1.63, 4.35]
+  - [1.98, 4.50]
+  # Leg 5: Lower serpentine going RIGHT
+  - [2.40, 4.50]
+  - [2.78, 4.50]
+  # Turn 5: Bottom-right sweeping 180-deg corner around parking bay (R ~ 0.60 m)
+  - [3.20, 4.68]
+  - [3.38, 5.10]
+  - [3.20, 5.52]
+  - [2.78, 5.70]
+  # Leg 6: Bottom straight going LEFT
+  - [1.90, 5.70]
+  - [1.05, 5.70]
+  # Bottom-left 90-deg corner
+  - [0.70, 5.55]
+  - [0.55, 5.20]
+  # Return up left main straight
+  - [0.55, 4.30]
+  - [0.55, 3.55]
+
+decorations:
+  checkered_start: true
+  start_line_s: 0.0
+  curb_curvature_threshold: 0.68
+  # Directional chevrons ('>>>>') on major straight segments
+  chevrons_s: [0.13, 0.43, 0.65, 0.81, 0.94]
+
+  # Tan/sand infield pockets
+  sand_zones:
+    # Inner vertical sand spine between left main straight and inner-left hairpins
+    - [[0.75, 0.72], [1.72, 0.72], [1.72, 5.48], [0.75, 5.48]]
+    # Middle hairpin sand wedge (holds 4 stacked tires)
+    - [[1.35, 2.70], [2.80, 2.70], [2.80, 3.30], [1.35, 3.30]]
+    # Right shoreline sand strip around the blue pond
+    - [[3.10, 1.54], [3.86, 1.54], [3.86, 4.48], [3.10, 4.48]]
+
+  # Lush green grass wedges & outer bottom greenery
+  grass_zones:
+    # Top-right hairpin grass wedge
+    - [[1.70, 0.72], [2.95, 0.72], [2.95, 1.28], [1.70, 1.28]]
+    # Upper-middle hairpin grass wedge (holds 4 stacked tires)
+    - [[1.78, 1.72], [3.12, 1.72], [3.12, 2.28], [1.78, 2.28]]
+    # Outer bottom grass bush strip
+    - [[1.10, 5.92], [2.85, 5.92], [2.72, 6.26], [1.22, 6.26]]
+
+  # Blue pond along the right side of the track
+  ponds:
+    - [[3.52, 1.82], [3.76, 1.89], [3.80, 2.59], [3.78, 3.49], [3.72, 4.10], [3.50, 4.03], [3.46, 3.19], [3.48, 2.39]]
+
+  # Gray pit / parking bay with diagonal white hatching, 5 yellow stalls, and blue 'P' sign
+  parking_bays:
+    - x: 1.38
+      y: 4.74
+      width: 1.48
+      height: 0.72
+      stalls: 5
+      hatch_side: left
+
+  # Stacked rubber tire rows nestled inside the hairpin wedges
+  tires:
+    # Single tire in top-right grass wedge
+    - [2.66, 1.00, 0.078]
+    # Row of 4 tires in upper-middle green hairpin wedge
+    - [2.02, 2.00, 2.58, 2.00, 4, 0.072]
+    # Row of 4 tires in middle tan hairpin wedge
+    - [2.04, 3.00, 2.60, 3.00, 4, 0.072]
+
+  # Yellow-and-black striped safety barriers along borders and start/finish line
+  barriers:
+    # Flanking the checkered start/finish line on left straight
+    - [0.27, 2.52, 0.27, 2.98, 0.07]
+    - [0.83, 2.52, 0.83, 2.98, 0.07]
+    # Lower-left straight barriers
+    - [0.27, 3.72, 0.27, 4.22, 0.07]
+    - [0.83, 3.72, 0.83, 4.22, 0.07]
+    # Top inner straight barrier
+    - [1.72, 0.77, 2.18, 0.77, 0.07]
+    # Inner-left spine barrier next to hairpin 2
+    - [1.18, 1.76, 1.18, 2.26, 0.07]
+    # Two horizontal barriers between Leg 4 and Leg 5
+    - [1.96, 4.00, 2.36, 4.00, 0.07]
+    - [2.52, 4.00, 2.92, 4.00, 0.07]
+
+  # Stylized top-down trees and roadside bushes
+  trees:
+    # Top-left outer bushes
+    - [0.30, 0.56, 0.10, 0]
+    - [0.46, 0.42, 0.09, 0]
+    # Left outer treeline flanking start/finish
+    - [0.24, 2.12, 0.09, 0]
+    - [0.24, 2.32, 0.08, 0]
+    - [0.24, 3.16, 0.09, 0]
+    - [0.24, 3.36, 0.08, 0]
+    - [0.24, 4.40, 0.09, 0]
+    - [0.24, 4.58, 0.08, 0]
+    # Inner sand spine trees
+    - [1.18, 1.05, 0.11, 1]
+    - [1.18, 1.24, 0.10, 1]
+    - [1.22, 2.90, 0.11, 1]
+    - [1.24, 3.10, 0.10, 1]
+    - [1.12, 5.02, 0.11, 1]
+    - [1.16, 5.22, 0.10, 1]
+    # Right shoreline trees flanking the pond
+    - [3.55, 1.70, 0.11, 1]
+    - [3.58, 4.22, 0.11, 1]
+    - [3.62, 4.40, 0.10, 1]
+    # Bottom outer bush cluster
+    - [1.45, 6.06, 0.11, 0]
+    - [1.72, 6.10, 0.12, 0]
+    - [2.02, 6.08, 0.12, 0]
+    - [2.32, 6.10, 0.11, 0]
+    - [2.58, 6.06, 0.10, 0]
+    - [3.35, 5.84, 0.10, 0]
+
+  # Roadside rocks/boulders
+  rocks:
+    - [0.88, 2.30, 0.068]
+    - [0.88, 4.58, 0.068]
+    - [3.44, 1.92, 0.058]

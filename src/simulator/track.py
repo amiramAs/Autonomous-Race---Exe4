@@ -5,14 +5,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
 import yaml
 
+from src.simulator.decorations import (
+    draw_gp_background_decorations,
+    draw_gp_road_markings,
+    draw_gp_roadside_props,
+)
+
 TrackTheme = Literal["dark_mat", "pink_board", "white_board"]
 SUPPORTED_THEMES: tuple[TrackTheme, ...] = ("dark_mat", "pink_board", "white_board")
+MatStyle = Literal["classic", "gp_mat"]
 
 
 def wrap_angle(angle: float) -> float:
@@ -100,6 +107,8 @@ class Track:
         dash_gap_m: float = 0.07,
         theme: TrackTheme = "dark_mat",
         smooth_sigma: float = 14.0,
+        mat_style: MatStyle = "classic",
+        decorations: dict[str, Any] | None = None,
     ) -> None:
         if theme not in SUPPORTED_THEMES:
             raise ValueError(f"Unsupported theme {theme!r}. Choose from {SUPPORTED_THEMES}.")
@@ -111,6 +120,8 @@ class Track:
         self.dash_length_m = float(dash_length_m)
         self.dash_gap_m = float(dash_gap_m)
         self.theme: TrackTheme = theme
+        self.mat_style: MatStyle = mat_style
+        self.decorations: dict[str, Any] = dict(decorations) if decorations else {}
 
         dense = _catmull_rom_closed(np.asarray(waypoints, dtype=np.float64), points_per_seg=50)
         rough, _, _ = _resample_closed_polyline(dense, num_samples=1200)
@@ -159,6 +170,8 @@ class Track:
             dash_gap_m=float(data.get("dash_gap_m", 0.07)),
             theme=theme,
             smooth_sigma=float(data.get("smooth_sigma", 14.0)),
+            mat_style=str(data.get("mat_style", "classic")),  # type: ignore[arg-type]
+            decorations=data.get("decorations") or {},
         )
 
     def start_pose(self) -> tuple[float, float, float]:
@@ -249,6 +262,92 @@ class Track:
                 cv2.polylines(canvas, [seg], isClosed=False, color=color_bgr, thickness=thickness_px, lineType=cv2.LINE_AA)
 
     def _render_dark_mat(self) -> np.ndarray:
+        """Render printed indoor dark race mat (classic style or detailed gp_mat style)."""
+        if self.mat_style == "gp_mat":
+            return self._render_gp_mat()
+        return self._render_classic_dark_mat()
+
+    def _render_gp_mat(self) -> np.ndarray:
+        """Render detailed GP playmat with floor artwork (sand, grass, pond, parking, tires, trees, barriers, chevrons)."""
+        h, w = self.mat_height_px, self.mat_width_px
+        canvas = np.zeros((h, w, 3), dtype=np.uint8)
+
+        # 1. Background floor artwork (slate mat, sand/grass islands, pond, pit/parking bay)
+        draw_gp_background_decorations(canvas, self, self.decorations)
+
+        road_w_px = max(10, int(round(self.road_width_m * self.ppm)))
+        edge_w_px = max(3, int(round(0.016 * self.ppm)))
+        center_px = self._points_to_px_int(self.points)
+
+        # 2. Red-and-white racing curbs hugging corners (drawn outside the crisp white border)
+        curb_thresh = float(self.decorations.get("curb_curvature_threshold", 0.72))
+        curb_offset_m = self.half_road_width_m + 0.024
+        curb_thick = max(4, int(round(0.026 * self.ppm)))
+        curb_period = 0.11
+        for side in (-1.0, 1.0):
+            edge_pts = self.points + side * curb_offset_m * self.right_normals
+            edge_px = self._points_to_px_int(edge_pts)
+            high_curve = self.curvatures > curb_thresh
+            i = 0
+            n = len(edge_px)
+            while i < n:
+                if not high_curve[i]:
+                    i += 1
+                    continue
+                j = i
+                is_red = (self.arc_lengths[i] % curb_period) < curb_period * 0.5
+                while j < n and high_curve[j] and (((self.arc_lengths[j] % curb_period) < curb_period * 0.5) == is_red):
+                    j += 1
+                if j - i >= 2:
+                    col = (38, 42, 206) if is_red else (220, 220, 218)
+                    cv2.polylines(canvas, [edge_px[i:j]], isClosed=False, color=col, thickness=curb_thick, lineType=cv2.LINE_AA)
+                i = j
+
+        # 3. Solid crisp off-white road borders
+        cv2.polylines(
+            canvas,
+            [center_px],
+            isClosed=True,
+            color=(212, 212, 210),
+            thickness=road_w_px + 2 * edge_w_px,
+            lineType=cv2.LINE_AA,
+        )
+
+        # 4. Dark slate-charcoal asphalt road
+        cv2.polylines(
+            canvas,
+            [center_px],
+            isClosed=True,
+            color=(54, 45, 40),
+            thickness=road_w_px,
+            lineType=cv2.LINE_AA,
+        )
+
+        # 5. On-road markings: directional chevrons and checkered start/finish line
+        draw_gp_road_markings(canvas, self, self.decorations)
+
+        # 6. Crisp dashed white centerline
+        dash_w_px = max(4, int(round(0.018 * self.ppm)))
+        self._draw_dashed_centerline(canvas, color_bgr=(192, 192, 188), thickness_px=dash_w_px)
+
+        # 7. Roadside props (tires, trees, rocks, yellow-black barriers) clipped cleanly outside road borders
+        road_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.polylines(
+            road_mask,
+            [center_px],
+            isClosed=True,
+            color=255,
+            thickness=road_w_px + 2 * edge_w_px + max(2, int(round(0.008 * self.ppm))),
+            lineType=cv2.LINE_AA,
+        )
+        props_layer = canvas.copy()
+        draw_gp_roadside_props(props_layer, self, self.decorations)
+        off_road = road_mask == 0
+        canvas[off_road] = props_layer[off_road]
+
+        return canvas
+
+    def _render_classic_dark_mat(self) -> np.ndarray:
         """Render printed indoor dark race mat matching sample videos (20261108*.mp4)."""
         h, w = self.mat_height_px, self.mat_width_px
         # Green grass mat base with subtle tan/sand corner patches

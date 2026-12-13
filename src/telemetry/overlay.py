@@ -41,8 +41,43 @@ class OverlayRenderer:
     def __init__(
         self,
         centerline_bgr: tuple[int, int, int] = (0, 255, 255),  # Bright yellow
+        border_bgr: tuple[int, int, int] = (255, 220, 40),  # Bright cyan
     ) -> None:
         self.centerline_bgr = centerline_bgr
+        self.border_bgr = border_bgr
+
+    @staticmethod
+    def _draw_outlined_polyline(
+        canvas: np.ndarray,
+        points: list[tuple[int, int]],
+        color_bgr: tuple[int, int, int],
+        scale: float,
+        base_thickness: float = 3.0,
+    ) -> None:
+        if not points:
+            return
+        pts = np.asarray(points, dtype=np.int32).reshape((-1, 1, 2))
+        if len(pts) >= 2:
+            cv2.polylines(
+                canvas,
+                [pts],
+                isClosed=False,
+                color=(18, 18, 18),
+                thickness=max(3, int(round((base_thickness + 2.5) * scale))),
+                lineType=cv2.LINE_AA,
+            )
+            cv2.polylines(
+                canvas,
+                [pts],
+                isClosed=False,
+                color=color_bgr,
+                thickness=max(2, int(round(base_thickness * scale))),
+                lineType=cv2.LINE_AA,
+            )
+        else:
+            pt = (int(pts[0, 0, 0]), int(pts[0, 0, 1]))
+            cv2.circle(canvas, pt, max(4, int(round((base_thickness + 2.5) * scale))), (18, 18, 18), -1, cv2.LINE_AA)
+            cv2.circle(canvas, pt, max(2, int(round((base_thickness + 0.5) * scale))), color_bgr, -1, cv2.LINE_AA)
 
     def render(
         self,
@@ -60,38 +95,24 @@ class OverlayRenderer:
         h, w = canvas.shape[:2]
         s = max(0.75, h / 360.0)  # Resolution scale factor (1.0 at 360p, 3.0 at 1080p)
 
-        # 1. Draw detected lane centerline (yellow with dark outline for visibility on light & dark tracks)
-        if lane_state.is_valid and lane_state.centerline_points:
-            pts = np.asarray(lane_state.centerline_points, dtype=np.int32).reshape((-1, 1, 2))
-            if len(pts) >= 2:
-                cv2.polylines(
-                    canvas,
-                    [pts],
-                    isClosed=False,
-                    color=(18, 18, 18),
-                    thickness=max(4, int(round(6 * s))),
-                    lineType=cv2.LINE_AA,
-                )
-                cv2.polylines(
-                    canvas,
-                    [pts],
-                    isClosed=False,
-                    color=self.centerline_bgr,
-                    thickness=max(2, int(round(3 * s))),
-                    lineType=cv2.LINE_AA,
-                )
-            else:
-                pt = (int(pts[0, 0, 0]), int(pts[0, 0, 1]))
-                cv2.circle(canvas, pt, max(4, int(round(6 * s))), (18, 18, 18), -1, cv2.LINE_AA)
-                cv2.circle(canvas, pt, max(2, int(round(4 * s))), self.centerline_bgr, -1, cv2.LINE_AA)
+        # 1. Draw detected solid left/right borders (cyan) and dashed centerline (yellow)
+        if lane_state.is_valid:
+            if lane_state.left_border_points:
+                self._draw_outlined_polyline(canvas, lane_state.left_border_points, self.border_bgr, s, base_thickness=2.2)
+            if lane_state.right_border_points:
+                self._draw_outlined_polyline(canvas, lane_state.right_border_points, self.border_bgr, s, base_thickness=2.2)
+            if lane_state.centerline_points:
+                self._draw_outlined_polyline(canvas, lane_state.centerline_points, self.centerline_bgr, s, base_thickness=3.2)
 
-        # 2. Top status panel (frame quality badge, FPS, optional mode/lap/time)
+        # 2. Unified top HUD panel (placed over sky/ceiling so the lower road area stays 100% unobstructed)
         pad = int(round(8 * s))
-        top_h = int(round(32 * s))
-        _blend_rect(canvas, 0, 0, w, top_h, (18, 18, 22), alpha=0.68)
+        row1_h = int(round(26 * s))
+        bar_h = max(8, int(round(11 * s)))
+        hud_h = int(round(78 * s))
+        _blend_rect(canvas, 0, 0, w, hud_h, (18, 18, 22), alpha=0.70)
 
         font = cv2.FONT_HERSHEY_SIMPLEX
-        font_sm = 0.48 * s
+        font_sm = 0.46 * s
         thick = max(1, int(round(1.1 * s)))
 
         if lane_state.is_valid:
@@ -102,7 +123,7 @@ class OverlayRenderer:
             badge_text = f"FRAME: REJECTED ({reason})"
             badge_col = (70, 80, 255)
 
-        text_y = int(round(21 * s))
+        text_y = int(round(19 * s))
         cv2.putText(canvas, badge_text, (pad, text_y), font, font_sm, badge_col, thick, cv2.LINE_AA)
 
         fps_val = frame.fps if measured_fps is None else measured_fps
@@ -117,17 +138,14 @@ class OverlayRenderer:
         (mw, _), _ = cv2.getTextSize(meta_str, font, font_sm, thick)
         cv2.putText(canvas, meta_str, (max(pad, w - mw - pad), text_y), font, font_sm, (235, 235, 235), thick, cv2.LINE_AA)
 
-        # 3. Bottom control panel: Wheel % gauge + Speed % bar
-        bot_h = int(round(56 * s))
-        bot_y = h - bot_h
-        _blend_rect(canvas, 0, bot_y, w, h, (18, 18, 22), alpha=0.72)
+        # Subtle horizontal divider between status row and control gauges
+        cv2.line(canvas, (pad, row1_h), (w - pad, row1_h), (70, 70, 78), max(1, int(round(s))))
 
-        # Split bottom panel: 60% Wheel steering gauge, 40% Speed bar
+        # 3. Wheel % gauge (left 60%) + Speed % bar (right 40%) inside top HUD
         split_x = int(round(w * 0.60))
-        bar_h = max(8, int(round(12 * s)))
-        bar_y1 = h - pad - bar_h
-        bar_y2 = h - pad
-        label_y = bar_y1 - int(round(8 * s))
+        label_y = row1_h + int(round(19 * s))
+        bar_y1 = hud_h - pad - bar_h
+        bar_y2 = hud_h - pad
 
         # --- Wheel Gauge ---
         w_x1 = pad

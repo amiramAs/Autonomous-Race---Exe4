@@ -185,18 +185,25 @@ class PassiveRunner:
 
 
 def main() -> None:
+    from src.autonomy import ContrastLanePerception, PurePursuitController
+
     parser = argparse.ArgumentParser(description="Run open-loop Passive Video evaluation with overlay and recording.")
     parser.add_argument("--video", required=True, help="Path to input FPV video file (e.g. data/sample_videos/raw.mp4).")
     parser.add_argument("--output", default=None, help="Optional directory to save original.mp4, overlay.mp4, commands.csv.")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional limit on number of frames to process.")
     parser.add_argument("--show", action="store_true", help="Display live High-DPI preview window.")
+    parser.add_argument("--baseline", action="store_true", help="Use neutral placeholder instead of M3 autonomy.")
     args = parser.parse_args()
 
     source = VideoFileSource(args.video, max_frames=args.max_frames)
-    runner = PassiveRunner(
-        perception=PassthroughBaselinePerception(),
-        controller=PassthroughBaselineController(),
-    )
+    if args.baseline:
+        perception: Perception = PassthroughBaselinePerception()
+        controller: Controller = PassthroughBaselineController()
+    else:
+        perception = ContrastLanePerception()
+        controller = PurePursuitController()
+
+    runner = PassiveRunner(perception=perception, controller=controller)
     summary = runner.run(source, output_dir=args.output, show=args.show)
     print(summary.format_report())
 

@@ -1,0 +1,139 @@
+name: technical_gp
+description: Fast-to-tight technical GP circuit with long main straight, rapid S-chicane, and 3 tight hairpins
+road_width_m: 0.44
+mat_margin_m: 0.48
+pixels_per_meter: 320
+dash_length_m: 0.08
+dash_gap_m: 0.07
+smooth_sigma: 14.5
+mat_style: gp_mat
+
+# Closed-loop waypoints in meters (X right, Y down, clockwise starting on top main straight going RIGHT)
+# Combines high-speed straights, hard braking into tight 180-deg hairpins (~0.47-0.50 m), and rapid 90-deg chicane
+waypoints:
+  # Top main straight going RIGHT (starts at checkered start/finish line)
+  - [2.10, 0.52]
+  - [3.05, 0.52]
+  - [3.95, 0.52]
+  # Turn 1: Top-right hard-braking 180-deg hairpin (R ~ 0.50 m)
+  - [4.32, 0.67]
+  - [4.46, 1.02]
+  - [4.32, 1.37]
+  - [3.95, 1.52]
+  # Upper-mid straight going LEFT into S-switchback
+  - [3.50, 1.52]
+  # Turn 2: Tight inner-left 180-deg switchback hairpin (R ~ 0.50 m)
+  - [3.14, 1.67]
+  - [3.00, 2.02]
+  - [3.14, 2.37]
+  - [3.50, 2.52]
+  # Lower-mid straight going RIGHT
+  - [3.96, 2.52]
+  # Turn 3: Bottom-right 180-deg hairpin (R ~ 0.50 m)
+  - [4.32, 2.67]
+  - [4.46, 3.02]
+  - [4.32, 3.37]
+  - [3.96, 3.52]
+  # Bottom fast straight going LEFT
+  - [3.20, 3.52]
+  - [2.52, 3.52]
+  # Turn 4: Inner bottom-left 90-deg right turn UP into rapid chicane
+  - [2.16, 3.37]
+  - [2.02, 3.01]
+  # Inner vertical chicane leg going UP
+  - [2.02, 2.55]
+  # Turn 5: Rapid 90-deg left turn heading LEFT
+  - [1.87, 2.19]
+  - [1.51, 2.04]
+  # Short horizontal chicane leg going LEFT
+  - [1.06, 2.04]
+  # Turn 6: Rapid 90-deg right turn heading UP onto outer-left straight
+  - [0.70, 1.89]
+  - [0.55, 1.53]
+  # Outer-left straight going UP
+  - [0.55, 1.02]
+  # Turn 7: Top-left 90-deg right turn onto main straight
+  - [0.70, 0.67]
+  - [1.05, 0.52]
+  - [1.55, 0.52]
+
+decorations:
+  checkered_start: true
+  start_line_s: 0.0
+  curb_curvature_threshold: 0.68
+  # Directional chevrons ('>>>>') on fast straights
+  chevrons_s: [0.06, 0.53, 0.94]
+
+  # Tan/sand traps and runoff zones
+  sand_zones:
+    # Central infield sand plateau between top straight, inner chicane, and switchback
+    - [[0.76, 0.74], [3.12, 0.74], [3.12, 3.30], [2.04, 3.30], [2.04, 2.04], [0.76, 1.82]]
+    # Bottom-left scenic shoreline sand area around the lake
+    - [[0.18, 2.26], [1.84, 2.26], [1.84, 3.84], [0.18, 3.84]]
+    # Hairpin 3 inner sand wedge
+    - [[2.96, 2.74], [4.16, 2.74], [4.16, 3.30], [2.96, 3.30]]
+
+  # Green grass islands & infield strips
+  grass_zones:
+    # Top-right hairpin grass wedge
+    - [[3.02, 0.74], [4.16, 0.74], [4.16, 1.30], [3.02, 1.30]]
+    # Middle switchback grass island
+    - [[3.28, 1.74], [4.56, 1.74], [4.56, 2.30], [3.28, 2.30]]
+    # Outer top grass border strip
+    - [[1.30, 0.08], [3.60, 0.08], [3.50, 0.30], [1.40, 0.30]]
+
+  # Large scenic blue lake in the bottom-left pocket
+  ponds:
+    - [[0.38, 2.54], [1.42, 2.52], [1.60, 2.88], [1.56, 3.48], [1.18, 3.68], [0.46, 3.60], [0.30, 3.06]]
+
+  # Pit / parking bay right below the top main straight (classic GP pit lane!)
+  parking_bays:
+    - x: 1.04
+      y: 0.88
+      width: 1.56
+      height: 0.76
+      stalls: 5
+      hatch_side: right
+
+  # Stacked rubber tire walls inside tight hairpins
+  tires:
+    # Row of 4 tires inside Turn 1 top-right hairpin
+    - [3.32, 1.02, 3.92, 1.02, 4, 0.072]
+    # Row of 4 tires inside Turn 2 middle switchback island
+    - [3.54, 2.02, 4.14, 2.02, 4, 0.072]
+    # Row of 4 tires inside Turn 3 bottom-right hairpin
+    - [3.32, 3.02, 3.92, 3.02, 4, 0.072]
+
+  # Yellow-and-black striped safety barriers
+  barriers:
+    # Flanking the checkered start/finish line on top main straight
+    - [1.88, 0.24, 2.32, 0.24, 0.07]
+    - [1.88, 0.80, 2.32, 0.80, 0.07]
+    # Chicane apex safety strips
+    - [2.32, 2.40, 2.32, 2.92, 0.07]
+    - [2.85, 3.80, 3.45, 3.80, 0.07]
+
+  # Stylized top-down trees & bushes
+  trees:
+    # Top outer greenery
+    - [1.55, 0.18, 0.09, 0]
+    - [2.68, 0.18, 0.10, 0]
+    - [3.12, 0.18, 0.09, 0]
+    # Lakeside trees in bottom-left pocket
+    - [0.55, 2.34, 0.10, 1]
+    - [1.02, 2.36, 0.11, 1]
+    - [1.68, 2.52, 0.10, 0]
+    - [1.72, 3.52, 0.11, 0]
+    - [0.34, 3.68, 0.11, 0]
+    # Center infield trees near Turn 2 entry
+    - [2.66, 1.98, 0.11, 1]
+    - [2.64, 2.20, 0.10, 1]
+    # Right outer edge trees
+    - [4.62, 1.90, 0.11, 0]
+    - [4.62, 2.12, 0.10, 0]
+
+  # Roadside rocks/boulders
+  rocks:
+    - [1.66, 2.96, 0.065]
+    - [2.56, 2.86, 0.062]
+    - [4.56, 1.66, 0.058]

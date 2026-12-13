@@ -44,20 +44,19 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [x] **1.4** Optional realism perturbations & headless fast mode: configurable blur/lighting/dropped frames for robustness testing + headless fast-forward mode for parameter tuning/training and automated tests.
 
 ### M2 — Overlay, Recording & Passive Runner *(Component 3 | To-Do #6, part of #9 | Car Gate)*
-- [ ] **2.1** Real-time Overlay renderer: draw detected lane centerline (yellow), `Wheel` % indicator (e.g., 50% straight, 55% slightly right), `Speed` % gauge, FPS, and frame-quality badge.
-- [ ] **2.2** Standardized race recorder: save `original.mp4`, `overlay.mp4`, and `commands.csv` (`<time, frame, wheel, speed>`) synchronized to the original video frame rate.
-- [ ] **2.3** Passive Video Runner: run perception + control + overlay/recorder over real FPV video files (open-loop, no actuator) and print a summary report (FPS, rejected-frame %, command smoothness).
+- [x] **2.1** Real-time Overlay renderer: draw detected lane centerline (yellow), `Wheel` % indicator (e.g., 50% straight, 55% slightly right), `Speed` % gauge, FPS, and frame-quality badge.
+- [x] **2.2** Standardized race recorder: save `original.mp4`, `overlay.mp4`, and `commands.csv` (`<time, frame, wheel, speed>`) synchronized to the original video frame rate.
+- [x] **2.3** Passive Video Runner: run perception + control + overlay/recorder over real FPV video files (open-loop, no actuator) and print a summary report (FPS, rejected-frame %, command smoothness).
 
 ### M3 — Autonomous Driving Algorithm: Perception + Control *(Component 2 | To-Do #5, #7)*
-> **Note**: Before coding M3, we will run a dedicated design session to specify the exact vision & control algorithm you want to build.
-- [ ] **3.1** Frame Quality Gate: lightweight detector inside `perception` to reject black/corrupted or severely blurred frames and trigger safe control hold/decay.
-- [ ] **3.2** Vision / Lane Perception: detect black road and dashed white center line (leveraging simulator Ground Truth for classical learning / CV tuning) + optional self-speed estimation.
-- [ ] **3.3** Control Loop: map `LaneState` to smooth, fast `wheel` & `speed` commands (with optional accelerated-sim tuning / RL) maximizing laps/min with zero off-track events.
-- [ ] **3.4** Training & Benchmark Suite: repeatable benchmark across multiple simulator tracks (laps/min, off-track count, lap time) and real FPV videos (inference latency, centerline accuracy, command stability).
+- [x] **3.1** Frame Quality Gate: lightweight detector inside `perception` to reject black/corrupted or severely blurred frames and trigger safe control hold/decay.
+- [x] **3.2** Vision / Lane Perception: detect both dashed centerline and solid left/right borders via surface-agnostic contrast (works on `dark_mat`, `pink_board`, and `white_board`) and display borders in Overlay.
+- [x] **3.3** Control Loop: Pure Pursuit steering + curvature-adaptive dynamic speed control maximizing laps/min with zero off-track events.
+- [x] **3.4** Training & Benchmark Suite: repeatable benchmark across all 3 simulator tracks × 3 themes and real FPV videos (`py -m src.autonomy.benchmark`).
 
 ### Preliminary Gate — Unlock Physical RC Car
-- [ ] **G1** Live real-time demo of Overlay (yellow centerline + `wheel` & `speed` %) on lecturer's real FPV videos.
-- [ ] **G2** Full autonomous lap demo on the realistic FPV simulator without leaving the lane.
+- [x] **G1** Live real-time demo of Overlay (yellow centerline + cyan borders + `wheel` & `speed` %) on lecturer's real FPV videos (`py -m src.telemetry.passive`).
+- [x] **G2** Full autonomous lap demo on the realistic FPV simulator without leaving the lane (`py -m src.autonomy.demo_sim`).
 
 ### M4 — Physical Car Driver & KISS Web App *(Components 4 & 5 | Guidelines #4–5, Req #2)*
 - [ ] **4.1** Physical RC car adapter (`src/car/`): threaded latest-frame RTSP reader (no buffer lag) + ~20Hz UDP heartbeat control sender (based on `naomital/my-car-control`) + automatic fail-safe stop on exit/disconnect.

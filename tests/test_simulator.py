@@ -24,7 +24,9 @@ from src.simulator.manual import update_manual_controls
 TRACK_C = Path("configs/tracks/c_circuit.yaml")
 TRACK_OVAL = Path("configs/tracks/oval_hairpin.yaml")
 TRACK_S = Path("configs/tracks/figure_s.yaml")
-ALL_TRACKS = [TRACK_C, TRACK_OVAL, TRACK_S]
+TRACK_GP_SERPENTINE = Path("configs/tracks/gp_serpentine.yaml")
+TRACK_TECH_GP = Path("configs/tracks/technical_gp.yaml")
+ALL_TRACKS = [TRACK_C, TRACK_OVAL, TRACK_S, TRACK_GP_SERPENTINE, TRACK_TECH_GP]
 
 
 @pytest.mark.parametrize("track_path", ALL_TRACKS)
@@ -174,6 +176,27 @@ def test_headless_mode_speed_and_interface_context_manager() -> None:
     assert elapsed < 1.0  # Well above 500 steps/sec headless
     assert gt.elapsed_time == pytest.approx(500 / 25.0, abs=1e-6)
     assert sim.render_top_down(size=240).shape == (240, 240, 3)
+
+
+@pytest.mark.parametrize("track_path", [TRACK_GP_SERPENTINE, TRACK_TECH_GP])
+def test_gp_mat_tracks_render_decorations_and_all_themes(track_path: Path) -> None:
+    track = Track.from_yaml(track_path, theme="dark_mat")
+    assert track.mat_style == "gp_mat"
+    assert track.decorations.get("checkered_start") is True
+
+    dark_mat = track.get_mat_image("dark_mat")
+    assert dark_mat.shape == (track.mat_height_px, track.mat_width_px, 3)
+    # GP mat must contain vivid off-road decoration hues (pond blue, yellow barriers, grass/sand)
+    hsv = cv2.cvtColor(dark_mat, cv2.COLOR_BGR2HSV)
+    assert float((hsv[:, :, 1] > 80).mean()) > 0.10
+
+    # All 3 themes still render cleanly on GP tracks
+    sim = FpvSimulator(track)
+    for theme in SUPPORTED_THEMES:
+        sim.set_theme(theme)
+        frame = sim.read()
+        assert frame is not None
+        assert frame.image.shape == (360, 640, 3)
 
 
 def test_manual_controls_return_to_zero_and_center_on_release() -> None:

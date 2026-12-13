@@ -46,6 +46,10 @@ class LaneState:
     lateral_offset: float = 0.0
     heading_error: float = 0.0
     centerline_points: list[tuple[int, int]] = field(default_factory=list)
+    left_border_points: list[tuple[int, int]] = field(default_factory=list)
+    right_border_points: list[tuple[int, int]] = field(default_factory=list)
+    curvature: float = 0.0
+    lookahead_offset: float | None = None
     confidence: float = 0.0
     rejection_reason: str | None = None
     estimated_speed: float | None = None
