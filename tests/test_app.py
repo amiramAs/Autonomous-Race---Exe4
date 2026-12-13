@@ -1,0 +1,336 @@
+"""Automated offline tests for the Unified Web Control Center GUI (Task 4.5)."""
+
+from __future__ import annotations
+
+import csv
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from src.app import AppSessionManager, create_app
+from src.core.interfaces import CarActuator, VideoSource
+from src.core.models import WHEEL_CENTER, ControlCommand, Frame
+
+
+def _wait_until(predicate, timeout: float = 4.0, interval: float = 0.03) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+def _make_sample_video(path: Path, num_frames: int = 12, fps: float = 25.0) -> Path:
+    """Create a small synthetic dark-road FPV MP4 clip for offline recording tests."""
+    w, h = 320, 180
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
+    assert writer.isOpened()
+    try:
+        for i in range(num_frames):
+            img = np.full((h, w, 3), (45, 45, 48), dtype=np.uint8)
+            img[: h // 2, :] = (160, 165, 175)  # sky/ceiling
+            # Solid borders + dashed centerline
+            cv2.line(img, (60, h - 1), (125, h // 2 + 10), (245, 245, 245), 3)
+            cv2.line(img, (w - 60, h - 1), (w - 125, h // 2 + 10), (245, 245, 245), 3)
+            for y in range(h // 2 + 15, h, 24):
+                shift = (i * 4) % 24
+                y1 = min(h - 1, y + shift)
+                y2 = min(h - 1, y1 + 10)
+                cv2.line(img, (w // 2, y1), (w // 2, y2), (245, 245, 245), 3)
+            writer.write(img)
+    finally:
+        writer.release()
+    return path
+
+
+class _FakeVideoSource(VideoSource):
+    """Deterministic in-memory VideoSource for real-car session tests."""
+
+    def __init__(self, max_frames: int | None = None, fps: float = 30.0) -> None:
+        self.max_frames = max_frames
+        self._fps = fps
+        self._fid = 0
+        self.opened = False
+        self.closed = False
+
+    def open(self) -> None:
+        self.opened = True
+
+    def read(self) -> Frame | None:
+        if self.max_frames is not None and self._fid >= self.max_frames:
+            return None
+        img = np.full((180, 320, 3), (50, 50, 54), dtype=np.uint8)
+        cv2.line(img, (160, 100), (160, 178), (245, 245, 245), 4)
+        fid = self._fid
+        self._fid += 1
+        time.sleep(0.01)
+        return Frame(image=img, frame_id=fid, timestamp=fid / self._fps, fps=self._fps)
+
+    def close(self) -> None:
+        self.closed = True
+
+    @property
+    def fps(self) -> float:
+        return self._fps
+
+
+class _MockActuator(CarActuator):
+    """In-memory CarActuator capturing commands and fail-safe stop calls."""
+
+    def __init__(self) -> None:
+        self.connected = False
+        self.closed = False
+        self.commands: list[ControlCommand] = []
+        self.stop_calls = 0
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def send(self, command: ControlCommand) -> None:
+        self.commands.append(command)
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_options_discovers_tracks_and_themes() -> None:
+    mgr = AppSessionManager()
+    opts = mgr.get_options()
+    track_ids = {t["id"] for t in opts["tracks"]}
+    assert {"c_circuit", "oval_hairpin", "figure_s", "gp_serpentine", "technical_gp"}.issubset(track_ids)
+    assert opts["themes"] == ["dark_mat", "pink_board", "white_board"]
+    assert opts["source_modes"] == ["sim", "real", "recording"]
+    assert opts["drive_modes"] == ["autonomous", "manual"]
+    assert "car_ip" in opts["calibration"]
+
+
+def test_simulator_autonomous_live_overlay_and_track_switch() -> None:
+    mgr = AppSessionManager()
+    try:
+        mgr.start(
+            {
+                "source_mode": "sim",
+                "drive_mode": "autonomous",
+                "overlay_enabled": True,
+                "track_path": "configs/tracks/c_circuit.yaml",
+                "theme": "dark_mat",
+                "sim_fps": 30.0,
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 5)
+        st = mgr.get_status()
+        assert st["running"] is True
+        assert st["telemetry"]["speed"] > 0.0
+
+        # Capture JPEG with overlay ON
+        jpeg_on = mgr.get_latest_jpeg()
+        assert jpeg_on.startswith(b"\xff\xd8")
+        img_on = cv2.imdecode(np.frombuffer(jpeg_on, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img_on is not None
+
+        # Toggle overlay OFF live without restarting
+        mgr.update_settings({"overlay_enabled": False})
+        prev_fid = mgr.get_status()["telemetry"]["frame_id"]
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= prev_fid + 3)
+        jpeg_off = mgr.get_latest_jpeg()
+        img_off = cv2.imdecode(np.frombuffer(jpeg_off, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img_off is not None
+        # Top HUD area (left FPV panel top strip) differs significantly when overlay is turned off
+        top_diff = float(np.mean(np.abs(img_on[:45, :300].astype(np.float32) - img_off[:45, :300].astype(np.float32))))
+        assert top_diff > 5.0
+
+        # Switch track and theme live
+        initial_track = mgr.get_status()["track_name"]
+        mgr.update_settings({"track_path": "configs/tracks/figure_s.yaml", "theme": "pink_board"})
+        assert _wait_until(lambda: mgr.get_status()["track_name"] != initial_track)
+        st2 = mgr.get_status()
+        assert st2["running"] is True
+        assert st2["config"]["theme"] == "pink_board"
+    finally:
+        mgr.shutdown()
+
+
+def test_simulator_manual_controls_and_deadman_timeout() -> None:
+    mgr = AppSessionManager(manual_timeout_s=0.15)
+    try:
+        mgr.start(
+            {
+                "source_mode": "sim",
+                "drive_mode": "manual",
+                "overlay_enabled": False,
+                "manual_target_speed": 70.0,
+                "sim_fps": 40.0,
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 2)
+
+        # Hold gas + steer right
+        for _ in range(5):
+            mgr.set_manual_input(forward=True, right=True)
+            time.sleep(0.03)
+
+        assert _wait_until(
+            lambda: mgr.get_status()["telemetry"]["speed"] > 15.0 and mgr.get_status()["telemetry"]["wheel"] > 55.0
+        )
+
+        # Stop sending input -> dead-man timeout must smoothly bring speed to 0 and wheel to center
+        assert _wait_until(
+            lambda: mgr.get_status()["telemetry"]["speed"] == 0.0
+            and abs(mgr.get_status()["telemetry"]["wheel"] - WHEEL_CENTER) < 1.0,
+            timeout=3.0,
+        )
+    finally:
+        mgr.shutdown()
+
+
+def test_recording_mode_playback_and_race_recorder_triplet(tmp_path: Path) -> None:
+    video_path = _make_sample_video(tmp_path / "clip.mp4", num_frames=10, fps=30.0)
+    mgr = AppSessionManager(project_root=tmp_path)
+    try:
+        mgr.start(
+            {
+                "source_mode": "recording",
+                "video_path": str(video_path),
+                "loop_video": False,
+                "overlay_enabled": True,
+                "record_enabled": True,
+                "record_name": "test_run_01",
+            }
+        )
+        assert _wait_until(lambda: not mgr.get_status()["running"], timeout=4.0)
+        st = mgr.get_status()
+        assert st["state"] == "stopped"
+        assert st["last_error"] is None
+
+        out_dir = tmp_path / "recordings" / "test_run_01"
+        assert (out_dir / "original.mp4").exists()
+        assert (out_dir / "overlay.mp4").exists()
+        csv_path = out_dir / "commands.csv"
+        assert csv_path.exists()
+
+        with csv_path.open("r", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        assert rows[0] == ["time", "frame", "wheel", "speed"]
+        assert len(rows) == 11  # header + 10 frames
+    finally:
+        mgr.shutdown()
+
+
+def test_real_car_mode_manual_and_emergency_stop_failsafe() -> None:
+    fake_source = _FakeVideoSource(max_frames=None, fps=30.0)
+    mock_actuator = _MockActuator()
+
+    mgr = AppSessionManager(
+        real_source_factory=lambda _cal: fake_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+        manual_timeout_s=0.5,
+    )
+    try:
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "manual",
+                "overlay_enabled": True,
+                "manual_target_speed": 80.0,
+            }
+        )
+        assert _wait_until(lambda: len(mock_actuator.commands) >= 2)
+
+        mgr.set_manual_input(forward=True, left=True)
+        assert _wait_until(lambda: any(c.speed > 5.0 and c.wheel < 48.0 for c in mock_actuator.commands))
+
+        st = mgr.emergency_stop()
+        assert st["running"] is False
+        assert st["state"] == "estopped"
+        assert mock_actuator.stop_calls >= 1
+        assert mock_actuator.closed is True
+        assert fake_source.closed is True
+    finally:
+        mgr.shutdown()
+
+
+def test_real_car_disconnect_triggers_failsafe_stop() -> None:
+    fake_source = _FakeVideoSource(max_frames=2, fps=30.0)
+    mock_actuator = _MockActuator()
+
+    mgr = AppSessionManager(
+        real_source_factory=lambda _cal: fake_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+    )
+    try:
+        mgr.start({"source_mode": "real", "drive_mode": "autonomous"})
+        assert _wait_until(lambda: not mgr.get_status()["running"], timeout=3.0)
+        st = mgr.get_status()
+        assert st["state"] == "error"
+        assert st["last_error"] is not None and "disconnected" in st["last_error"].lower()
+        assert mock_actuator.stop_calls >= 1
+    finally:
+        mgr.shutdown()
+
+
+def test_missing_video_file_reports_clean_error() -> None:
+    mgr = AppSessionManager()
+    try:
+        mgr.start({"source_mode": "recording", "video_path": "data/sample_videos/does_not_exist.mp4"})
+        assert _wait_until(lambda: not mgr.get_status()["running"], timeout=3.0)
+        st = mgr.get_status()
+        assert st["state"] == "error"
+        assert st["last_error"] is not None and "not found" in st["last_error"].lower()
+    finally:
+        mgr.shutdown()
+
+
+def test_fastapi_endpoints_and_offline_static_assets() -> None:
+    mgr = AppSessionManager()
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        # Offline-ready HTML & static assets (no external CDN URLs)
+        res_home = client.get("/")
+        assert res_home.status_code == 200
+        assert "Autonomous Race" in res_home.text
+        assert "http://" not in res_home.text and "https://" not in res_home.text
+
+        assert client.get("/static/styles.css").status_code == 200
+        assert client.get("/static/app.js").status_code == 200
+
+        # Options & status
+        opts = client.get("/api/options").json()
+        assert len(opts["tracks"]) >= 5
+        st = client.get("/api/status").json()
+        assert st["running"] is False
+
+        # Validation error on invalid values
+        assert client.post("/api/settings", json={"source_mode": "invalid_mode"}).status_code == 400
+        assert client.post("/api/settings", json={"theme": "invalid_theme"}).status_code == 400
+
+        # Start simulator via REST API
+        res_start = client.post(
+            "/api/start",
+            json={"source_mode": "sim", "drive_mode": "autonomous", "overlay_enabled": True},
+        )
+        assert res_start.status_code == 200
+        assert _wait_until(lambda: client.get("/api/status").json()["telemetry"]["frame_id"] >= 3)
+
+        # Snapshot JPEG works
+        snap = client.get("/api/snapshot.jpg")
+        assert snap.status_code == 200
+        assert snap.headers["content-type"] == "image/jpeg"
+        assert snap.content.startswith(b"\xff\xd8")
+
+        # Manual input & Reset endpoints
+        assert client.post("/api/manual", json={"forward": True, "left": False, "right": False, "brake": False}).status_code == 200
+        assert client.post("/api/reset").status_code == 200
+
+        # Emergency stop
+        res_estop = client.post("/api/estop")
+        assert res_estop.status_code == 200
+        assert res_estop.json()["state"] == "estopped"

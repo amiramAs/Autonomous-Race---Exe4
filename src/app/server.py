@@ -1,0 +1,144 @@
+"""FastAPI server exposing the Unified Web Control Center REST API and live MJPEG stream."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from src.app.engine import AppSessionManager
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class SettingsPayload(BaseModel):
+    """Partial configuration update payload accepted by /api/settings and /api/start."""
+
+    source_mode: str | None = None
+    drive_mode: str | None = None
+    overlay_enabled: bool | None = None
+    track_path: str | None = None
+    theme: str | None = None
+    video_path: str | None = None
+    loop_video: bool | None = None
+    record_enabled: bool | None = None
+    record_name: str | None = None
+    manual_target_speed: float | None = None
+    car_config_path: str | None = None
+    car_dry_run: bool | None = None
+    sim_fps: float | None = None
+
+
+class ManualInputPayload(BaseModel):
+    """Keyboard/touch manual driving control state."""
+
+    forward: bool = False
+    brake: bool = False
+    left: bool = False
+    right: bool = False
+
+
+def create_app(manager: AppSessionManager | None = None) -> FastAPI:
+    """Create and configure the FastAPI application bound to an AppSessionManager."""
+    session_manager = manager or AppSessionManager()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            session_manager.shutdown()
+
+    app = FastAPI(title="Autonomous Race — Unified Control Center", version="1.0.0", lifespan=lifespan)
+    app.state.manager = session_manager
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/options")
+    async def get_options() -> dict[str, Any]:
+        return session_manager.get_options()
+
+    @app.get("/api/status")
+    async def get_status() -> dict[str, Any]:
+        return session_manager.get_status()
+
+    @app.post("/api/settings")
+    async def update_settings(payload: SettingsPayload) -> dict[str, Any]:
+        try:
+            updates = payload.model_dump(exclude_none=True)
+            return session_manager.update_settings(updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/start")
+    async def start_session(payload: SettingsPayload | None = None) -> dict[str, Any]:
+        try:
+            updates = payload.model_dump(exclude_none=True) if payload is not None else None
+            return session_manager.start(updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/stop")
+    async def stop_session() -> dict[str, Any]:
+        return session_manager.stop()
+
+    @app.post("/api/estop")
+    async def emergency_stop() -> dict[str, Any]:
+        return session_manager.emergency_stop()
+
+    @app.post("/api/reset")
+    async def reset_session() -> dict[str, Any]:
+        return session_manager.reset_session()
+
+    @app.post("/api/manual")
+    async def manual_control(payload: ManualInputPayload) -> dict[str, bool]:
+        session_manager.set_manual_input(
+            forward=payload.forward,
+            brake=payload.brake,
+            left=payload.left,
+            right=payload.right,
+        )
+        return {"ok": True}
+
+    @app.get("/api/snapshot.jpg")
+    async def snapshot() -> Response:
+        jpeg = session_manager.get_latest_jpeg()
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @app.get("/stream.mjpg")
+    async def mjpeg_stream(request: Request) -> StreamingResponse:
+        async def frame_generator():
+            last_seq = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                last_seq, jpeg = await asyncio.to_thread(session_manager.wait_for_next_jpeg, last_seq, 0.4)
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                )
+                yield header + jpeg + b"\r\n"
+
+        return StreamingResponse(
+            frame_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    return app

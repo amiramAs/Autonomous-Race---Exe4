@@ -58,10 +58,12 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [x] **G1** Live real-time demo of Overlay (yellow centerline + cyan borders + `wheel` & `speed` %) on lecturer's real FPV videos (`py -m src.telemetry.passive`).
 - [x] **G2** Full autonomous lap demo on the realistic FPV simulator without leaving the lane (`py -m src.autonomy.demo_sim`).
 
-### M4 — Physical Car Driver & KISS Web App *(Components 4 & 5 | Guidelines #4–5, Req #2)*
-- [ ] **4.1** Physical RC car adapter (`src/car/`): threaded latest-frame RTSP reader (no buffer lag) + ~20Hz UDP heartbeat control sender (based on `naomital/my-car-control`) + automatic fail-safe stop on exit/disconnect.
-- [ ] **4.2** Sim-to-Real calibration config: per-car steering trim, deadzone, and throttle scaling in YAML/JSON so core algorithm code stays unchanged.
+### M4 — Physical Car Driver, KISS Web App & Post-Calibration Optimization *(Components 4 & 5 | Guidelines #4–5, Req #2, To-Do #7)*
+- [x] **4.1** Physical RC car adapter (`src/car/`): threaded latest-frame RTSP reader (no buffer lag) + ~20Hz UDP heartbeat control sender (based on `naomital/my-car-control`) + automatic fail-safe stop on exit/disconnect.
+- [ ] **4.2** Sim-to-Real calibration & simulator physics alignment: per-car steering trim, deadzone, and throttle scaling in YAML/JSON + measure real RC car max speed, turning radius, and command latency to align `CarPhysicsConfig` with the physical car.
 - [ ] **4.3** KISS Smartphone Web App (`src/app/`): mobile-friendly web UI showing live video + overlay, Start / Stop / Emergency Stop buttons, mode selector (`sim` / `passive` / `real`), and basic telemetry for non-CS students.
+- [ ] **4.4** Automatic controller optimization (post-real-car calibration): run automated parameter optimization on the reality-calibrated simulator (across all tracks with latency/noise and lateral safety margins) to maximize laps/minute, save tuned controller config, and verify measurable lap-time gain on the physical car.
+- [x] **4.5** Unified Web Control Center GUI (`src/app/`): single browser-based dashboard (PC & smartphone) unifying Simulator, Real Car, and Recording modes with Autonomous/Manual switching, live Overlay on/off toggle, Simulator track & theme selectors, video playback picker, and race recording (`original.mp4`, `overlay.mp4`, `commands.csv`).
 
 ### M5 — Testing Strategy, Races, Class Demo & Summary *(To-Do #8, #9, #10, #11)*
 - [ ] **5.1** Testing strategy & automated suite (`docs/testing-strategy.md` + `tests/`): unit tests, multi-track sim regressions, bad-frame injection tests, and FPS/latency checks.

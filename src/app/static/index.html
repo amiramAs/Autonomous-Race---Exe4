@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Autonomous Race — Control Center</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="stateDot"></div>
+      <div>
+        <h1>Autonomous Race</h1>
+        <span class="subtitle">Unified Control Center</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="badge badge-neutral" id="statusBadge">IDLE</span>
+      <span class="badge badge-rec hidden" id="recBadge"><span class="rec-dot"></span>REC</span>
+      <button class="btn btn-estop btn-estop-header" id="btnEstopTop" type="button" title="Emergency Stop (Esc)">
+        E-STOP
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left / Primary Column: Live Stream + Telemetry + Manual Pad -->
+    <section class="viewport-column">
+      <div class="video-card">
+        <div class="video-wrapper">
+          <img id="videoStream" src="/stream.mjpg" alt="Live FPV Stream" />
+          <div class="video-pills">
+            <span class="pill" id="pillMode">SIM • AUTO</span>
+            <span class="pill" id="pillOverlay">OVERLAY ON</span>
+            <span class="pill" id="pillFps">0.0 FPS</span>
+          </div>
+          <div class="offtrack-banner hidden" id="offTrackBanner">OFF TRACK</div>
+        </div>
+        <div class="error-banner hidden" id="errorBanner"></div>
+      </div>
+
+      <!-- Telemetry Bar -->
+      <div class="card telemetry-card">
+        <div class="gauges-row">
+          <div class="gauge-block">
+            <div class="gauge-head">
+              <span class="gauge-label">Wheel Steering</span>
+              <span class="gauge-val" id="telWheelText">50.0% (CENTER)</span>
+            </div>
+            <div class="wheel-track">
+              <div class="wheel-center-tick"></div>
+              <div class="wheel-fill" id="telWheelFill"></div>
+              <div class="wheel-knob" id="telWheelKnob"></div>
+            </div>
+          </div>
+
+          <div class="gauge-block">
+            <div class="gauge-head">
+              <span class="gauge-label">Throttle Speed</span>
+              <span class="gauge-val" id="telSpeedText">0.0%</span>
+            </div>
+            <div class="speed-track">
+              <div class="speed-fill" id="telSpeedFill"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric">
+            <span class="metric-label">Frame</span>
+            <span class="metric-val" id="telFrameStatus">OK</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Track / Source</span>
+            <span class="metric-val" id="telTrackName">—</span>
+          </div>
+          <div class="metric" id="metricLap">
+            <span class="metric-label">Lap</span>
+            <span class="metric-val" id="telLap">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Elapsed</span>
+            <span class="metric-val" id="telTime">0.0s</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Lateral Offset</span>
+            <span class="metric-val" id="telLat">0.00</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">FPS</span>
+            <span class="metric-val" id="telFps">0.0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Manual Driving Pad (shown in Manual mode for Simulator & Real Car) -->
+      <div class="card manual-card hidden" id="manualCard">
+        <div class="card-header-row">
+          <div>
+            <h2>Manual Drive Controls</h2>
+            <p class="hint">Hold <strong>W/A/S/D</strong> or <strong>Arrow Keys</strong>, <strong>Space</strong> to brake — or hold buttons below</p>
+          </div>
+          <div class="speed-slider-wrap">
+            <label for="manualSpeedRange">Max Speed: <strong id="manualSpeedVal">60%</strong></label>
+            <input type="range" id="manualSpeedRange" min="10" max="100" step="5" value="60" />
+          </div>
+        </div>
+
+        <div class="dpad-grid">
+          <div class="dpad-spacer"></div>
+          <button class="dpad-btn" data-key="forward" type="button">
+            <span class="dpad-arrow">&#9650;</span>
+            <span class="dpad-sub">W / Gas</span>
+          </button>
+          <div class="dpad-spacer"></div>
+
+          <button class="dpad-btn" data-key="left" type="button">
+            <span class="dpad-arrow">&#9664;</span>
+            <span class="dpad-sub">A / Left</span>
+          </button>
+          <button class="dpad-btn dpad-brake" data-key="brake" type="button">
+            <span class="dpad-arrow">&#9632;</span>
+            <span class="dpad-sub">Space / Brake</span>
+          </button>
+          <button class="dpad-btn" data-key="right" type="button">
+            <span class="dpad-arrow">&#9654;</span>
+            <span class="dpad-sub">D / Right</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Unified Controls -->
+    <aside class="controls-column">
+      <!-- Primary Run Actions -->
+      <div class="card actions-card">
+        <div class="action-buttons">
+          <button class="btn btn-start" id="btnStart" type="button">Start</button>
+          <button class="btn btn-stop" id="btnStop" type="button" disabled>Stop</button>
+          <button class="btn btn-secondary" id="btnReset" type="button" title="Reset car / video (R)">Reset</button>
+        </div>
+        <button class="btn btn-estop btn-estop-full" id="btnEstopPanel" type="button">
+          EMERGENCY STOP (Esc)
+        </button>
+      </div>
+
+      <!-- Mode Selection Card -->
+      <div class="card">
+        <h2>Source Mode</h2>
+        <div class="segmented" id="sourceModeGroup">
+          <button class="seg-btn active" data-source="sim" type="button">Simulator</button>
+          <button class="seg-btn" data-source="real" type="button">Real Car</button>
+          <button class="seg-btn" data-source="recording" type="button">Recording</button>
+        </div>
+
+        <h2 class="mt-md">Drive Mode</h2>
+        <div class="segmented" id="driveModeGroup">
+          <button class="seg-btn active" data-drive="autonomous" type="button">Autonomous</button>
+          <button class="seg-btn" data-drive="manual" type="button">Manual</button>
+        </div>
+        <p class="hint hidden" id="recordingDriveNote">Recording mode evaluates recorded video open-loop (autonomous perception + control).</p>
+
+        <div class="toggle-row mt-md">
+          <div>
+            <div class="toggle-title">Vision Overlay</div>
+            <div class="hint">Centerline, lane borders &amp; HUD (Shortcut: O)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleOverlay" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Simulator Settings -->
+      <div class="card" id="panelSim">
+        <h2>Simulator Track</h2>
+        <div class="track-grid" id="trackGrid"></div>
+
+        <h2 class="mt-md">Surface Theme</h2>
+        <div class="segmented" id="themeGroup">
+          <button class="seg-btn active" data-theme="dark_mat" type="button">Dark Mat</button>
+          <button class="seg-btn" data-theme="pink_board" type="button">Pink Board</button>
+          <button class="seg-btn" data-theme="white_board" type="button">White Board</button>
+        </div>
+      </div>
+
+      <!-- Real Car Settings -->
+      <div class="card hidden" id="panelReal">
+        <h2>Physical RC Car</h2>
+        <div class="info-box" id="carCalInfo">
+          Loading calibration...
+        </div>
+        <div class="toggle-row mt-sm">
+          <div>
+            <div class="toggle-title">Dry-Run Mode</div>
+            <div class="hint">Stream video &amp; overlay without sending UDP motor commands</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleDryRun" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Recording Playback Settings -->
+      <div class="card hidden" id="panelRecording">
+        <div class="card-header-row">
+          <h2>Recorded Video</h2>
+          <button class="btn btn-xs btn-secondary" id="btnRefreshVideos" type="button">Refresh</button>
+        </div>
+        <select id="videoSelect" class="input-field"></select>
+        <input
+          type="text"
+          id="videoPathCustom"
+          class="input-field mt-sm"
+          placeholder="Or enter relative/full video path..."
+        />
+        <div class="toggle-row mt-sm">
+          <div>
+            <div class="toggle-title">Loop Playback</div>
+            <div class="hint">Restart video automatically at end of file</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleLoopVideo" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Race Recording Card -->
+      <div class="card">
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">Record Session</div>
+            <div class="hint">Save original.mp4, overlay.mp4 &amp; commands.csv</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleRecord" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <input
+          type="text"
+          id="recordNameInput"
+          class="input-field mt-sm"
+          placeholder="Optional folder name (auto-timestamp if blank)"
+        />
+        <div class="rec-path hidden" id="recPathBox"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
