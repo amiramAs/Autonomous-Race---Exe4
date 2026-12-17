@@ -135,6 +135,29 @@ def test_sharp_90_deg_corner_reaches_full_steering_lock_and_syncs_executed_speed
     assert cmd_l.wheel <= 10.0
 
 
+def test_asymmetric_corner_braking_and_calm_straight_vs_snappy_corner() -> None:
+    cfg = PurePursuitConfig(delay_compensation_s=0.0)
+    ctrl = PurePursuitController(cfg)
+
+    # Accelerate cleanly on straight
+    straight = LaneState(is_valid=True, lateral_offset=0.0, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=1.0)
+    for _ in range(15):
+        cmd_s = ctrl.compute(straight, dt=0.04)
+    assert cmd_s.speed > 65.0
+
+    # Sudden sharp corner ahead -> asymmetric brake_ema_alpha drops speed sharply on the VERY FIRST frame
+    sharp_corner = LaneState(is_valid=True, lateral_offset=0.0, heading_error=-0.95, curvature=0.85, lookahead_offset=0.75, confidence=0.95)
+    cmd_brake = ctrl.compute(sharp_corner, dt=0.04)
+    assert cmd_brake.speed < cmd_s.speed - 18.0
+    assert cmd_brake.wheel > 62.0
+
+    # Small straight-line correction stays calm (corner_intensity == 0)
+    ctrl.reset()
+    tiny_err = LaneState(is_valid=True, lateral_offset=-0.05, heading_error=-0.05, curvature=0.05, lookahead_offset=0.05, confidence=1.0)
+    cmd_tiny = ctrl.compute(tiny_err, dt=0.04)
+    assert abs(cmd_tiny.wheel - WHEEL_CENTER) < 4.0
+
+
 def test_controller_yaml_roundtrip_and_rate_limiting(tmp_path: Path) -> None:
     cfg = PurePursuitConfig(steering_gain=1.23, error_kd=0.08, steer_rate_limit=200.0)
     out = tmp_path / "controller.yaml"

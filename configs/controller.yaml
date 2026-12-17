@@ -10,12 +10,15 @@ error_kd: 0.0
 steering_gain: 2.8
 steer_expo: 0.50
 steer_ema_alpha: 0.45
-steer_rate_limit: 260.0
+steer_rate_limit: 340.0
 min_speed_pct: 38.0
 max_speed_pct: 70.0
 speed_curvature_gain: 2.0
 speed_steer_gain: 1.6
-speed_ema_alpha: 0.35
+speed_heading_gain: 1.4
+speed_ema_alpha: 0.30
+brake_ema_alpha: 0.90
+corner_turnin_gain: 0.45
 max_invalid_coast_frames: 5
 invalid_speed_decay: 0.80
 delay_compensation_s: 0.40

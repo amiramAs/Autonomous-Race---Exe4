@@ -30,12 +30,15 @@ class PurePursuitConfig:
     steering_gain: float = 2.8
     steer_expo: float = 0.50
     steer_ema_alpha: float = 0.45
-    steer_rate_limit: float = 260.0
+    steer_rate_limit: float = 340.0
     min_speed_pct: float = 38.0
     max_speed_pct: float = 70.0
     speed_curvature_gain: float = 2.0
     speed_steer_gain: float = 1.6
-    speed_ema_alpha: float = 0.35
+    speed_heading_gain: float = 1.4
+    speed_ema_alpha: float = 0.30
+    brake_ema_alpha: float = 0.90
+    corner_turnin_gain: float = 0.45
     max_invalid_coast_frames: int = 5
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
@@ -173,16 +176,24 @@ class PurePursuitController(Controller):
 
         self._consecutive_invalid = 0
 
-        # Adaptive lookahead distance in the delayed camera frame
+        # Detect true upcoming corner intensity in [0, 1] (stays 0.0 on straights/small corrections!)
+        look_abs = abs(state.lookahead_offset) if state.lookahead_offset is not None else 0.0
+        corner_signal = max(max(0.0, state.curvature), abs(state.heading_error) * 0.85, look_abs)
+        corner_intensity = max(0.0, min(1.0, (corner_signal - 0.45) / 0.50))
+
+        # Adaptive lookahead distance (shortens slightly inside sharp corners for full-lock authority)
         speed_frac = self._last_speed / 100.0
-        ld = max(0.12, cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac)
+        ld_base = cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac
+        ld = max(0.14, ld_base * (1.0 - 0.25 * corner_intensity))
 
         # Compute target lateral position x_target (meters, +right / -left of car nose at t - delay)
+        # On real corners, add early heading-based turn-in without sensitizing straight-line corrections
+        eff_heading_gain = cfg.heading_gain * (1.0 + 1.2 * corner_intensity * cfg.corner_turnin_gain)
         if state.lookahead_offset is not None:
             x_target = (
                 state.lookahead_offset * cfg.lookahead_lateral_scale_m
                 - state.lateral_offset * cfg.lateral_centering_gain
-                - cfg.heading_gain * math.sin(state.heading_error)
+                - eff_heading_gain * math.sin(state.heading_error)
             )
         else:
             x_target = -state.lateral_offset * 0.22 - ld * math.sin(state.heading_error)
@@ -195,9 +206,14 @@ class PurePursuitController(Controller):
             x_obs = x_target
         self._last_x_target = x_target
 
-        # Smith Predictor: transform delayed lookahead target (ld, x_obs) into predicted current car frame
+        # Smith Predictor: transform delayed lookahead target (ld, x_obs) into predicted current car frame.
+        # Taper slightly at extreme full-lock corners so prediction never caps a 90-deg turn below 100%.
         pred_s, pred_l, pred_yaw = self._predict_pose_over_delay()
         if abs(pred_s) > 1e-6 or abs(pred_l) > 1e-6 or abs(pred_yaw) > 1e-6:
+            lock_taper = 1.0 - 0.35 * max(0.0, min(1.0, (look_abs - 0.70) / 0.35))
+            pred_s *= lock_taper
+            pred_l *= lock_taper
+            pred_yaw *= lock_taper
             ds = ld - pred_s
             dl = x_obs - pred_l
             cos_y = math.cos(pred_yaw)
@@ -215,30 +231,36 @@ class PurePursuitController(Controller):
         delta_rad = math.atan((2.0 * cfg.wheelbase_m * math.sin(alpha)) / max(ld_eff, 0.10))
 
         max_steer_rad = math.radians(cfg.max_steer_deg)
-        steer_linear = (delta_rad / max(max_steer_rad, 1e-4)) * cfg.steering_gain
-        # RC Expo shaping: calm around center (suppresses latency wobble), full lock on tight turns
-        expo = max(0.0, min(0.90, cfg.steer_expo))
+        corner_boost = 1.0 + cfg.corner_turnin_gain * corner_intensity
+        steer_linear = (delta_rad / max(max_steer_rad, 1e-4)) * cfg.steering_gain * corner_boost
+        # RC Expo shaping: calm around center on straights, less expo during committed corners
+        expo = max(0.0, min(0.90, cfg.steer_expo * (1.0 - 0.50 * corner_intensity)))
         mag = abs(steer_linear)
         shaped_mag = (1.0 - expo) * mag + expo * (mag * mag)
         steer_norm = math.copysign(shaped_mag, steer_linear)
         raw_wheel = max(0.0, min(100.0, WHEEL_CENTER + steer_norm * 50.0))
 
-        # EMA smoothing + steering rate limiter (prevents violent 0<->100% chatter)
-        ema_wheel = cfg.steer_ema_alpha * raw_wheel + (1.0 - cfg.steer_ema_alpha) * self._last_wheel
+        # EMA smoothing + hard rate limit: smooth on straights, snappy commit on real corners
+        eff_ema = cfg.steer_ema_alpha + (0.70 - cfg.steer_ema_alpha) * corner_intensity
+        ema_wheel = eff_ema * raw_wheel + (1.0 - eff_ema) * self._last_wheel
         max_step = cfg.steer_rate_limit * dt_safe
         wheel = max(self._last_wheel - max_step, min(self._last_wheel + max_step, ema_wheel))
 
-        # Dynamic speed control: fast on straights, smooth corner slowdown sized for loop delay
+        # Dynamic speed control: fast on straights, INSTANT pre-corner braking, smooth exit acceleration
         steer_effort = abs(wheel - WHEEL_CENTER) / 50.0
         curve_penalty = math.exp(-cfg.speed_curvature_gain * (max(0.0, state.curvature) ** 1.3))
         steer_penalty = math.exp(-cfg.speed_steer_gain * (steer_effort ** 1.4))
+        hdg_excess = max(0.0, abs(state.heading_error) - 0.35)
+        heading_penalty = math.exp(-cfg.speed_heading_gain * hdg_excess)
         lat_penalty = (
             1.0 if abs(state.lateral_offset) < 0.50 else max(0.55, 1.0 - 0.5 * (abs(state.lateral_offset) - 0.50))
         )
 
-        speed_factor = min(curve_penalty, steer_penalty) * lat_penalty
+        speed_factor = min(curve_penalty, steer_penalty, heading_penalty) * lat_penalty
         target_speed = cfg.min_speed_pct + (cfg.max_speed_pct - cfg.min_speed_pct) * speed_factor
-        speed = cfg.speed_ema_alpha * target_speed + (1.0 - cfg.speed_ema_alpha) * self._last_speed
+        # Asymmetric speed filter: brake immediately when approaching a corner, accelerate smoothly out
+        spd_alpha = cfg.brake_ema_alpha if target_speed < self._last_speed else cfg.speed_ema_alpha
+        speed = spd_alpha * target_speed + (1.0 - spd_alpha) * self._last_speed
 
         self._last_wheel = wheel
         self._last_speed = speed
