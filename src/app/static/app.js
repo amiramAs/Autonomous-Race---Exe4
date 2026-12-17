@@ -182,6 +182,16 @@
       btn.classList.toggle("active", btn.dataset.theme === cfg.theme);
     });
 
+    // Sync Simulator Delay slider & presets (100-1000 ms)
+    const simDelay = Math.round(cfg.sim_delay_ms ?? 400);
+    if (document.activeElement !== $("simDelayRange")) {
+      $("simDelayRange").value = String(simDelay);
+      $("simDelayVal").textContent = `${simDelay} ms`;
+    }
+    document.querySelectorAll("#simDelayPresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.delay) === simDelay);
+    });
+
     // Sync checkboxes & inputs (avoid clobbering while user types)
     $("toggleOverlay").checked = Boolean(cfg.overlay_enabled);
     $("toggleDryRun").checked = Boolean(cfg.car_dry_run);
@@ -492,6 +502,23 @@
 
     $("manualSpeedRange").addEventListener("change", (e) => {
       applySettings({ manual_target_speed: Number(e.target.value) });
+    });
+
+    $("simDelayRange").addEventListener("input", (e) => {
+      $("simDelayVal").textContent = `${e.target.value} ms`;
+    });
+
+    $("simDelayRange").addEventListener("change", (e) => {
+      applySettings({ sim_delay_ms: Number(e.target.value) });
+    });
+
+    document.querySelectorAll("#simDelayPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = Number(btn.dataset.delay);
+        $("simDelayRange").value = String(val);
+        $("simDelayVal").textContent = `${val} ms`;
+        applySettings({ sim_delay_ms: val });
+      });
     });
 
     // Pointer hold events for touch/mouse D-pad (supports multi-touch on smartphones!)

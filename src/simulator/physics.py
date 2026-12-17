@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from src.core.models import WHEEL_CENTER, ControlCommand
 from src.simulator.track import wrap_angle
@@ -12,14 +12,14 @@ from src.simulator.track import wrap_angle
 
 @dataclass(frozen=True)
 class CarPhysicsConfig:
-    """Physical parameters tuned to a real mini WiFi FPV RC car."""
+    """RC car physical parameters (4 cm wheelbase + measured ~400 ms end-to-end WiFi/RTSP delay)."""
 
-    wheelbase_m: float = 0.14
+    wheelbase_m: float = 0.04
     max_speed_mps: float = 0.75
     max_steer_deg: float = 20.0
-    throttle_tau_s: float = 0.18
-    steer_tau_s: float = 0.09
-    command_latency_steps: int = 1
+    throttle_tau_s: float = 0.16
+    steer_tau_s: float = 0.08
+    command_latency_steps: int = 10  # ~400 ms at 25 FPS (measured E2E delay on new car: 380-450 ms)
 
 
 @dataclass
@@ -49,6 +49,16 @@ class CarPhysics:
         self._cmd_queue.clear()
         for _ in range(max(0, self.config.command_latency_steps)):
             self._cmd_queue.append(ControlCommand.stop())
+
+    def set_command_latency_steps(self, steps: int) -> None:
+        """Resize the command delay queue live without resetting car pose."""
+        target = max(0, int(steps))
+        self.config = replace(self.config, command_latency_steps=target)
+        while len(self._cmd_queue) > target:
+            self._cmd_queue.popleft()
+        pad_cmd = self._cmd_queue[0] if self._cmd_queue else ControlCommand.stop()
+        while len(self._cmd_queue) < target:
+            self._cmd_queue.appendleft(pad_cmd)
 
     def step(self, command: ControlCommand, dt: float) -> CarState:
         """Advance car dynamics by dt seconds under the given ControlCommand."""

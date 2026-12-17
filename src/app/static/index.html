@@ -198,6 +198,20 @@
           <button class="seg-btn" data-theme="pink_board" type="button">Pink Board</button>
           <button class="seg-btn" data-theme="white_board" type="button">White Board</button>
         </div>
+
+        <div class="auto-speed-box mt-md" id="simDelayBox">
+          <div class="auto-speed-head">
+            <span class="toggle-title">Simulated Delay</span>
+            <strong class="auto-speed-val" id="simDelayVal">400 ms</strong>
+          </div>
+          <input type="range" id="simDelayRange" class="range-full" min="100" max="1000" step="20" value="400" />
+          <div class="speed-presets" id="simDelayPresets">
+            <button class="preset-btn" data-delay="200" type="button">200ms</button>
+            <button class="preset-btn active" data-delay="400" type="button">400ms</button>
+            <button class="preset-btn" data-delay="700" type="button">700ms</button>
+            <button class="preset-btn" data-delay="1000" type="button">1000ms</button>
+          </div>
+        </div>
       </div>
 
       <!-- Real Car Settings -->

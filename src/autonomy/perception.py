@@ -154,11 +154,12 @@ class ContrastLanePerception(Perception):
         return self._polarity
 
     def _compute_contrast_map(self, bgr_roi: np.ndarray, gray_roi: np.ndarray) -> tuple[np.ndarray, float]:
-        """Compute non-negative local horizontal contrast map highlighting lane lines on any surface."""
+        """Compute non-negative 2D local contrast map highlighting both vertical AND horizontal corner lines."""
         polarity = self._detect_polarity(gray_roi)
         kx = self.config.bg_blur_kernel_x | 1
+        ky = 15  # 2D kernel preserves horizontal 90-degree corner dashes and borders!
         gray_f = gray_roi.astype(np.float32)
-        bg = cv2.GaussianBlur(gray_f, (kx, 1), 0)
+        bg = cv2.GaussianBlur(gray_f, (kx, ky), 0)
 
         if polarity == "bright_on_dark":
             resp = np.maximum(0.0, gray_f - bg)
@@ -519,7 +520,42 @@ class ContrastLanePerception(Perception):
         ys_arr = np.array(fused_y, dtype=np.float64)
         ws_arr = np.array(fused_w, dtype=np.float64)
 
-        deg = 2 if len(fused_x) >= 5 else 1
+        # Corner-extension scan: if the road bends sharply (90-deg turn) near the top of the detected
+        # centerline, look horizontally across the top band to capture horizontal dashes going left/right.
+        top_idx = int(np.argmin(ys_arr))
+        top_x = float(xs_arr[top_idx])
+        top_y = float(ys_arr[top_idx])
+        if top_y < roi_h * 0.55 and top_y > roi_h * 0.12:
+            band_y0 = max(int(roi_h * 0.14), int(round(top_y - 6)))
+            band_y1 = min(roi_h, int(round(top_y + 7)))
+            # Only extend into the open corner side (avoid crossing a solid border that blocks one side)
+            left_blocked = left_b is not None and left_b.y_top <= top_y + 6.0 and left_b.x_at_y(top_y) < top_x - 8.0
+            right_blocked = right_b is not None and right_b.y_top <= top_y + 6.0 and right_b.x_at_y(top_y) > top_x + 8.0
+            # Check horizontal dash energy to the left vs. right of top_x inside the upper turn band
+            span_px = int(proc_w * 0.35)
+            l_x0 = max(0, int(round(top_x - span_px)))
+            l_x1 = max(l_x0 + 1, int(round(top_x - 14)))
+            r_x0 = min(proc_w - 1, int(round(top_x + 14)))
+            r_x1 = min(proc_w, int(round(top_x + span_px)))
+            left_hits = resp_map[band_y0:band_y1, l_x0:l_x1] > thresh
+            right_hits = resp_map[band_y0:band_y1, r_x0:r_x1] > thresh
+            left_cols = int(np.any(left_hits, axis=0).sum()) if not left_blocked else 0
+            right_cols = int(np.any(right_hits, axis=0).sum()) if not right_blocked else 0
+            # Clear asymmetric horizontal corner turn (one side blocked/empty, other side has dashes!)
+            if right_cols >= 12 and right_cols > left_cols * 1.8:
+                col_idx = np.flatnonzero(np.any(right_hits, axis=0))
+                ext_x = float(r_x0 + np.median(col_idx))
+                xs_arr = np.append(xs_arr, ext_x)
+                ys_arr = np.append(ys_arr, max(2.0, top_y - 4.0))
+                ws_arr = np.append(ws_arr, 1.35)
+            elif left_cols >= 12 and left_cols > right_cols * 1.8:
+                col_idx = np.flatnonzero(np.any(left_hits, axis=0))
+                ext_x = float(l_x0 + np.median(col_idx))
+                xs_arr = np.append(xs_arr, ext_x)
+                ys_arr = np.append(ys_arr, max(2.0, top_y - 4.0))
+                ws_arr = np.append(ws_arr, 1.35)
+
+        deg = 2 if len(xs_arr) >= 5 else 1
         poly = np.poly1d(np.polyfit(ys_arr, xs_arr, deg=deg, w=ws_arr))
 
         sample_ys = np.linspace(float(ys_arr.max()), float(ys_arr.min()), 12)

@@ -1,99 +1,224 @@
-"""Pure Pursuit steering + dynamic curvature-adaptive speed controller (FR-CTL-01..03)."""
+"""Delay-compensated Pure Pursuit (Smith Predictor) + dynamic curvature-adaptive speed controller."""
 
 from __future__ import annotations
 
+from collections import deque
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import yaml
 
 from src.core.interfaces import Controller
 from src.core.models import WHEEL_CENTER, ControlCommand, LaneState
 
+DEFAULT_CONTROLLER_CONFIG_PATH = Path("configs/controller.yaml")
+
 
 @dataclass(frozen=True)
 class PurePursuitConfig:
-    """Parameters for Pure Pursuit steering and dynamic speed modulation."""
+    """Delay-compensated Pure Pursuit parameters tuned for real-world WiFi/RTSP latency (~400 ms)."""
 
-    wheelbase_m: float = 0.14
+    wheelbase_m: float = 0.04
     max_steer_deg: float = 20.0
-    lookahead_min_m: float = 0.28
-    lookahead_max_m: float = 0.46
-    lookahead_lateral_scale_m: float = 0.56  # Converts normalized lookahead_offset to meters
-    lateral_centering_gain: float = 0.20  # Extra centering pull to hug centerline cleanly
-    steering_gain: float = 1.45
-    steer_ema_alpha: float = 0.72  # Responsive steering on tight 90/180-deg corners
-    min_speed_pct: float = 42.0
-    max_speed_pct: float = 95.0
-    speed_curvature_gain: float = 2.4
-    speed_steer_gain: float = 1.9
-    speed_ema_alpha: float = 0.40
+    lookahead_min_m: float = 0.24
+    lookahead_max_m: float = 0.38
+    lookahead_lateral_scale_m: float = 0.30
+    lateral_centering_gain: float = 0.06
+    heading_gain: float = 0.0
+    error_kd: float = 0.0
+    steering_gain: float = 1.0
+    steer_expo: float = 0.25
+    steer_ema_alpha: float = 0.45
+    steer_rate_limit: float = 260.0
+    min_speed_pct: float = 38.0
+    max_speed_pct: float = 70.0
+    speed_curvature_gain: float = 2.0
+    speed_steer_gain: float = 1.6
+    speed_ema_alpha: float = 0.35
     max_invalid_coast_frames: int = 5
     invalid_speed_decay: float = 0.80
+    # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
+    delay_compensation_s: float = 0.40
+    delay_comp_gain: float = 0.80
+    predicted_max_speed_mps: float = 0.75
+
+
+def load_controller_config(path: str | Path = DEFAULT_CONTROLLER_CONFIG_PATH) -> PurePursuitConfig:
+    """Load PurePursuitConfig from YAML, falling back to dataclass defaults for omitted fields."""
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        return PurePursuitConfig()
+    with cfg_path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    defaults = asdict(PurePursuitConfig())
+    merged = {k: type(v)(data[k]) if k in data else v for k, v in defaults.items()}
+    return PurePursuitConfig(**merged)
+
+
+def save_controller_config(path: str | Path, config: PurePursuitConfig) -> None:
+    """Persist PurePursuitConfig cleanly to YAML."""
+    cfg_path = Path(path)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {k: (round(v, 5) if isinstance(v, float) else v) for k, v in asdict(config).items()}
+    with cfg_path.open("w", encoding="utf-8") as fh:
+        yaml.safe_dump(payload, fh, sort_keys=False)
 
 
 class PurePursuitController(Controller):
-    """Computes smooth wheel and dynamic speed commands via geometric Pure Pursuit."""
+    """Computes smooth, delay-compensated wheel and dynamic speed commands via Pure Pursuit."""
 
     def __init__(self, config: PurePursuitConfig | None = None) -> None:
-        self.config = config or PurePursuitConfig()
+        self.config = config if config is not None else load_controller_config()
         self._last_wheel: float = WHEEL_CENTER
         self._last_speed: float = 0.0
+        self._last_x_target: float | None = None
         self._consecutive_invalid: int = 0
+        self._cmd_history: deque[tuple[float, ControlCommand]] = deque()
 
     def reset(self) -> None:
-        """Reset smoothing filters and invalid-frame counter."""
+        """Reset smoothing filters, command history, derivative history, and invalid-frame counter."""
         self._last_wheel = WHEEL_CENTER
         self._last_speed = 0.0
+        self._last_x_target = None
         self._consecutive_invalid = 0
+        self._cmd_history.clear()
+
+    def _record_command(self, cmd: ControlCommand, dt: float) -> None:
+        """Append sent command to the rolling delay buffer, pruning entries older than the delay window."""
+        self._cmd_history.append((dt, cmd))
+        max_window = max(0.0, self.config.delay_compensation_s) + 0.08
+        total_t = sum(entry_dt for entry_dt, _ in self._cmd_history)
+        while len(self._cmd_history) > 1 and total_t - self._cmd_history[0][0] > max_window:
+            old_dt, _ = self._cmd_history.popleft()
+            total_t -= old_dt
+
+    def _predict_pose_over_delay(self) -> tuple[float, float, float]:
+        """Roll forward kinematic bicycle pose (ds_forward, dl_right, dyaw_cw) over in-flight commands.
+
+        Starting from (0, 0, 0) at camera capture time (t - delay), integrates the commands
+        already transmitted during the last `delay_compensation_s` seconds to estimate where
+        the car is right now (t).
+        """
+        cfg = self.config
+        delay_s = max(0.0, cfg.delay_compensation_s)
+        gain = max(0.0, min(1.0, cfg.delay_comp_gain))
+        if delay_s <= 1e-4 or gain <= 1e-4 or not self._cmd_history:
+            return 0.0, 0.0, 0.0
+
+        # Collect the most recent slice totaling up to `delay_s` seconds, in chronological order
+        window: list[tuple[float, ControlCommand]] = []
+        remaining = delay_s
+        for entry_dt, cmd in reversed(self._cmd_history):
+            if remaining <= 1e-6:
+                break
+            use_dt = min(entry_dt, remaining)
+            window.append((use_dt, cmd))
+            remaining -= use_dt
+        window.reverse()
+
+        max_steer_rad = math.radians(cfg.max_steer_deg)
+        wheelbase = max(cfg.wheelbase_m, 1e-3)
+        max_v = max(0.05, cfg.predicted_max_speed_mps)
+
+        s = 0.0
+        lat = 0.0
+        yaw = 0.0
+        for step_dt, cmd in window:
+            v = (cmd.speed / 100.0) * max_v
+            steer_rad = ((cmd.wheel - WHEEL_CENTER) / 50.0) * max_steer_rad
+            yaw_rate = (v / wheelbase) * math.tan(steer_rad)
+            mid_yaw = yaw + 0.5 * yaw_rate * step_dt
+            s += v * math.cos(mid_yaw) * step_dt
+            lat += v * math.sin(mid_yaw) * step_dt
+            yaw += yaw_rate * step_dt
+
+        return s * gain, lat * gain, yaw * gain
 
     def compute(self, state: LaneState, dt: float) -> ControlCommand:
-        """Compute next ControlCommand from LaneState using Pure Pursuit + dynamic speed."""
+        """Compute next ControlCommand from LaneState using delay-compensated Pure Pursuit."""
         cfg = self.config
+        dt_safe = max(1e-3, float(dt))
 
         # Safe fallback policy on rejected / invalid frames (FR-CTL-02)
         if not state.is_valid:
             self._consecutive_invalid += 1
+            self._last_x_target = None
             if self._consecutive_invalid > cfg.max_invalid_coast_frames:
                 self._last_wheel = WHEEL_CENTER
                 self._last_speed = 0.0
-                return ControlCommand.stop()
-            # Hold last smoothed steering and decay speed safely during brief dropout
+                stop_cmd = ControlCommand.stop()
+                self._record_command(stop_cmd, dt_safe)
+                return stop_cmd
             self._last_speed *= cfg.invalid_speed_decay
-            return ControlCommand(wheel=self._last_wheel, speed=self._last_speed)
+            coast_cmd = ControlCommand(wheel=self._last_wheel, speed=self._last_speed)
+            self._record_command(coast_cmd, dt_safe)
+            return coast_cmd
 
         self._consecutive_invalid = 0
 
-        # Adaptive lookahead distance increases with current speed
+        # Adaptive lookahead distance in the delayed camera frame
         speed_frac = self._last_speed / 100.0
-        ld = cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac
-        ld = max(0.15, ld)
+        ld = max(0.12, cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac)
 
-        # Compute target lateral position x_target (meters, +right / -left of car nose)
+        # Compute target lateral position x_target (meters, +right / -left of car nose at t - delay)
         if state.lookahead_offset is not None:
             x_target = (
                 state.lookahead_offset * cfg.lookahead_lateral_scale_m
                 - state.lateral_offset * cfg.lateral_centering_gain
+                - cfg.heading_gain * math.sin(state.heading_error)
             )
         else:
-            # Ground-truth / analytic fallback using lateral_offset and heading_error
             x_target = -state.lateral_offset * 0.22 - ld * math.sin(state.heading_error)
 
-        # Classic Pure Pursuit steering law: delta = atan(2 * L * sin(alpha) / L_d)
-        alpha = math.atan2(x_target, ld)
-        delta_rad = math.atan((2.0 * cfg.wheelbase_m * math.sin(alpha)) / ld)
+        # Optional derivative damping term
+        if self._last_x_target is not None and cfg.error_kd > 0.0:
+            dx_dt = max(-4.0, min(4.0, (x_target - self._last_x_target) / dt_safe))
+            x_obs = x_target + cfg.error_kd * dx_dt
+        else:
+            x_obs = x_target
+        self._last_x_target = x_target
+
+        # Smith Predictor: transform delayed lookahead target (ld, x_obs) into predicted current car frame
+        pred_s, pred_l, pred_yaw = self._predict_pose_over_delay()
+        if abs(pred_s) > 1e-6 or abs(pred_l) > 1e-6 or abs(pred_yaw) > 1e-6:
+            ds = ld - pred_s
+            dl = x_obs - pred_l
+            cos_y = math.cos(pred_yaw)
+            sin_y = math.sin(pred_yaw)
+            s_eff = max(0.10, ds * cos_y + dl * sin_y)
+            x_eff = -ds * sin_y + dl * cos_y
+            ld_eff = math.hypot(s_eff, x_eff)
+        else:
+            s_eff = ld
+            x_eff = x_obs
+            ld_eff = ld
+
+        # Pure Pursuit steering law on the current-frame target (s_eff, x_eff)
+        alpha = math.atan2(x_eff, s_eff)
+        delta_rad = math.atan((2.0 * cfg.wheelbase_m * math.sin(alpha)) / max(ld_eff, 0.10))
 
         max_steer_rad = math.radians(cfg.max_steer_deg)
-        steer_norm = (delta_rad / max(max_steer_rad, 1e-4)) * cfg.steering_gain
-        raw_wheel = WHEEL_CENTER + steer_norm * 50.0
-        raw_wheel = max(0.0, min(100.0, raw_wheel))
+        steer_linear = (delta_rad / max(max_steer_rad, 1e-4)) * cfg.steering_gain
+        # RC Expo shaping: calm around center (suppresses latency wobble), full lock on tight turns
+        expo = max(0.0, min(0.90, cfg.steer_expo))
+        mag = abs(steer_linear)
+        shaped_mag = (1.0 - expo) * mag + expo * (mag * mag)
+        steer_norm = math.copysign(shaped_mag, steer_linear)
+        raw_wheel = max(0.0, min(100.0, WHEEL_CENTER + steer_norm * 50.0))
 
-        # Smooth steering command
-        wheel = cfg.steer_ema_alpha * raw_wheel + (1.0 - cfg.steer_ema_alpha) * self._last_wheel
+        # EMA smoothing + steering rate limiter (prevents violent 0<->100% chatter)
+        ema_wheel = cfg.steer_ema_alpha * raw_wheel + (1.0 - cfg.steer_ema_alpha) * self._last_wheel
+        max_step = cfg.steer_rate_limit * dt_safe
+        wheel = max(self._last_wheel - max_step, min(self._last_wheel + max_step, ema_wheel))
 
-        # Dynamic speed control: fast on straights, slows down smoothly for curves & off-center recovery
+        # Dynamic speed control: fast on straights, smooth corner slowdown sized for loop delay
         steer_effort = abs(wheel - WHEEL_CENTER) / 50.0
         curve_penalty = math.exp(-cfg.speed_curvature_gain * (max(0.0, state.curvature) ** 1.3))
         steer_penalty = math.exp(-cfg.speed_steer_gain * (steer_effort ** 1.4))
-        lat_penalty = 1.0 if abs(state.lateral_offset) < 0.50 else max(0.55, 1.0 - 0.5 * (abs(state.lateral_offset) - 0.50))
+        lat_penalty = (
+            1.0 if abs(state.lateral_offset) < 0.50 else max(0.55, 1.0 - 0.5 * (abs(state.lateral_offset) - 0.50))
+        )
 
         speed_factor = min(curve_penalty, steer_penalty) * lat_penalty
         target_speed = cfg.min_speed_pct + (cfg.max_speed_pct - cfg.min_speed_pct) * speed_factor
@@ -101,4 +226,6 @@ class PurePursuitController(Controller):
 
         self._last_wheel = wheel
         self._last_speed = speed
-        return ControlCommand(wheel=wheel, speed=speed)
+        cmd = ControlCommand(wheel=wheel, speed=speed)
+        self._record_command(cmd, dt_safe)
+        return cmd

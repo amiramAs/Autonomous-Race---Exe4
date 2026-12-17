@@ -34,6 +34,7 @@ class SettingsPayload(BaseModel):
     car_config_path: str | None = None
     car_dry_run: bool | None = None
     sim_fps: float | None = None
+    sim_delay_ms: int | None = None
 
 
 class ManualInputPayload(BaseModel):

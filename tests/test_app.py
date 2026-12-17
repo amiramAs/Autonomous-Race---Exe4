@@ -351,10 +351,19 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
         assert res_start.json()["config"]["auto_speed_pct"] == 60.0
         assert _wait_until(lambda: client.get("/api/status").json()["telemetry"]["frame_id"] >= 3)
 
-        # Update autonomous speed live via REST API
+        # Update autonomous speed & simulator delay live via REST API
         res_spd = client.post("/api/settings", json={"auto_speed_pct": 80})
         assert res_spd.status_code == 200
         assert res_spd.json()["config"]["auto_speed_pct"] == 80.0
+        assert res_spd.json()["config"]["sim_delay_ms"] == 400
+
+        assert client.post("/api/settings", json={"sim_delay_ms": 50}).json()["config"]["sim_delay_ms"] == 100
+        assert client.post("/api/settings", json={"sim_delay_ms": 1500}).json()["config"]["sim_delay_ms"] == 1000
+        res_delay = client.post("/api/settings", json={"sim_delay_ms": 700})
+        assert res_delay.status_code == 200
+        assert res_delay.json()["config"]["sim_delay_ms"] == 700
+        prev_fid = client.get("/api/status").json()["telemetry"]["frame_id"]
+        assert _wait_until(lambda: client.get("/api/status").json()["telemetry"]["frame_id"] >= prev_fid + 2)
 
         # Snapshot JPEG works
         snap = client.get("/api/snapshot.jpg")

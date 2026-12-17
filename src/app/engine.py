@@ -28,7 +28,7 @@ from src.car.protocol import CarProtocolConfig
 from src.car.video_source import RtspVideoSource
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
-from src.simulator import SUPPORTED_THEMES, FpvSimulator, TrackTheme
+from src.simulator import SUPPORTED_THEMES, CarPhysicsConfig, FpvSimulator, TrackTheme
 from src.simulator.manual import update_manual_controls
 from src.telemetry import OverlayRenderer, RaceRecorder, VideoFileSource
 
@@ -58,6 +58,7 @@ class SessionConfig:
     car_config_path: str = "configs/car_calibration.yaml"
     car_dry_run: bool = False
     sim_fps: float = 25.0
+    sim_delay_ms: int = 400
 
 
 @dataclass
@@ -170,12 +171,14 @@ class AppSessionManager:
         self._active_track_name: str = ""
         self._active_recording_dir: str | None = None
         self._active_actuator: CarActuator | None = None
+        self._active_calibration: CarCalibration | None = None
 
         # Pending live commands applied safely inside the worker loop
         self._pending_reset: bool = False
         self._pending_track_reload: bool = False
         self._pending_theme_change: bool = False
         self._pending_drive_mode_change: bool = False
+        self._pending_delay_change: bool = False
 
         # Frame broadcast buffer
         self._latest_jpeg: bytes = _render_idle_frame()
@@ -381,9 +384,35 @@ class AppSessionManager:
             if "sim_fps" in updates and updates["sim_fps"] is not None:
                 cfg.sim_fps = max(5.0, min(60.0, float(updates["sim_fps"])))
 
+            if "sim_delay_ms" in updates and updates["sim_delay_ms"] is not None:
+                new_delay = max(100, min(1000, int(round(float(updates["sim_delay_ms"])))))
+                if new_delay != cfg.sim_delay_ms:
+                    cfg.sim_delay_ms = new_delay
+                    if running and cfg.source_mode == "sim":
+                        self._pending_delay_change = True
+
         if must_stop_running:
             self.stop()
         return self.get_status()
+
+    @staticmethod
+    def _direct_real_manual_command(
+        *,
+        forward: bool,
+        brake: bool,
+        left: bool,
+        right: bool,
+        target_speed: float,
+    ) -> ControlCommand:
+        """Immediate zero-ramp manual command for physical RC car control (eliminates virtual ramp lag)."""
+        speed = 0.0 if (brake or not forward) else max(0.0, min(100.0, float(target_speed)))
+        if left and not right:
+            wheel = 0.0
+        elif right and not left:
+            wheel = 100.0
+        else:
+            wheel = WHEEL_CENTER
+        return ControlCommand(wheel=wheel, speed=speed)
 
     def set_manual_input(
         self,
@@ -393,15 +422,41 @@ class AppSessionManager:
         left: bool = False,
         right: bool = False,
     ) -> None:
-        """Update keyboard/touch manual control state and refresh dead-man timestamp."""
+        """Update keyboard/touch manual control state and immediately transmit UDP in real-car manual mode."""
+        fwd, brk, lft, rgt = bool(forward), bool(brake), bool(left), bool(right)
+        immediate_actuator: CarActuator | None = None
+        immediate_cmd: ControlCommand | None = None
+
         with self._lock:
             self._manual = ManualInputState(
-                forward=bool(forward),
-                brake=bool(brake),
-                left=bool(left),
-                right=bool(right),
+                forward=fwd,
+                brake=brk,
+                left=lft,
+                right=rgt,
                 updated_at=time.monotonic(),
             )
+            if (
+                self._state == "running"
+                and self._config.source_mode == "real"
+                and self._config.drive_mode == "manual"
+                and self._active_actuator is not None
+                and self._active_calibration is not None
+            ):
+                raw_cmd = self._direct_real_manual_command(
+                    forward=fwd,
+                    brake=brk,
+                    left=lft,
+                    right=rgt,
+                    target_speed=self._config.manual_target_speed,
+                )
+                immediate_cmd = self._active_calibration.scale_command(raw_cmd)
+                immediate_actuator = self._active_actuator
+
+        if immediate_actuator is not None and immediate_cmd is not None:
+            try:
+                immediate_actuator.send(immediate_cmd)
+            except Exception:
+                pass
 
     def reset_session(self) -> dict[str, Any]:
         """Request resetting the simulator car to the start line and resetting controller state."""
@@ -424,6 +479,7 @@ class AppSessionManager:
             self._pending_track_reload = False
             self._pending_theme_change = False
             self._pending_drive_mode_change = False
+            self._pending_delay_change = False
             self._manual = ManualInputState()
             self._telemetry = TelemetrySnapshot()
             self._last_error = None
@@ -475,7 +531,7 @@ class AppSessionManager:
         self.stop(render_idle=False)
         with self._lock:
             self._state = "estopped"
-        self._publish_jpeg(_render_idle_frame("EMERGENCY STOP", "Motors stopped safely — press Start when ready"))
+        self._publish_jpeg(_render_idle_frame("EMERGENCY STOP", "Motors stopped safely - press Start when ready"))
         return self.get_status()
 
     def shutdown(self) -> None:
@@ -557,14 +613,19 @@ class AppSessionManager:
         controller = self._controller_factory()
         overlay = OverlayRenderer()
 
+        def _delay_steps(delay_ms: int, fps: float) -> int:
+            return max(1, int(round((float(delay_ms) / 1000.0) * float(fps))))
+
         def _create_sim() -> FpvSimulator:
             with self._lock:
                 tpath = self._resolve_path(self._config.track_path)
                 theme = self._config.theme
                 fps = self._config.sim_fps
+                delay_ms = self._config.sim_delay_ms
             if not tpath.exists():
                 raise FileNotFoundError(f"Track file not found: {tpath}")
-            s = FpvSimulator.from_track_file(tpath, theme=theme, fps=fps)
+            phys_cfg = CarPhysicsConfig(command_latency_steps=_delay_steps(delay_ms, fps))
+            s = FpvSimulator.from_track_file(tpath, theme=theme, fps=fps, physics_config=phys_cfg)
             with self._lock:
                 self._active_track_name = s.track.name
             return s
@@ -594,11 +655,14 @@ class AppSessionManager:
                     do_theme = self._pending_theme_change
                     do_reset = self._pending_reset
                     do_dmode = self._pending_drive_mode_change
+                    do_delay = self._pending_delay_change
                     new_theme = self._config.theme
+                    new_delay_ms = self._config.sim_delay_ms
                     self._pending_track_reload = False
                     self._pending_theme_change = False
                     self._pending_reset = False
                     self._pending_drive_mode_change = False
+                    self._pending_delay_change = False
 
                 if do_reload:
                     sim.close()
@@ -613,6 +677,9 @@ class AppSessionManager:
                     sim.set_theme(new_theme)
                     if hasattr(perception, "reset"):
                         perception.reset()
+
+                if do_delay:
+                    sim.physics.set_command_latency_steps(_delay_steps(new_delay_ms, sim.fps))
 
                 if do_reset:
                     sim.reset()
@@ -707,7 +774,10 @@ class AppSessionManager:
 
         with self._lock:
             self._active_actuator = actuator
+            self._active_calibration = cal
 
+        consecutive_timeouts = 0
+        reconnect_attempts = 0
         try:
             with source, actuator:
                 dt = 1.0 / max(source.fps, 1.0)
@@ -737,9 +807,26 @@ class AppSessionManager:
                     frame = source.read()
                     if frame is None:
                         actuator.stop()
-                        if not self._stop_event.is_set():
-                            raise RuntimeError("RTSP video stream disconnected — fail-safe stop engaged.")
-                        break
+                        if self._stop_event.is_set():
+                            break
+                        if isinstance(source, RtspVideoSource):
+                            if source.is_alive and consecutive_timeouts < 2:
+                                consecutive_timeouts += 1
+                                continue
+                            if reconnect_attempts < 2:
+                                reconnect_attempts += 1
+                                consecutive_timeouts = 0
+                                try:
+                                    source.close()
+                                    if reconnect_attempts == 2:
+                                        source.backend = "opencv"
+                                    source.open()
+                                    continue
+                                except Exception:
+                                    pass
+                        raise RuntimeError("RTSP video stream disconnected - fail-safe stop engaged.")
+
+                    consecutive_timeouts = 0
 
                     need_perception = (drive_mode == "autonomous") or overlay_on or (recorder is not None)
                     state = perception.process(frame) if need_perception else LaneState(is_valid=True, confidence=1.0)
@@ -748,17 +835,14 @@ class AppSessionManager:
                         raw_cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
                     else:
                         fwd, brk, lft, rgt = self._read_manual_flags()
-                        manual_wheel, manual_speed = update_manual_controls(
-                            manual_wheel,
-                            manual_speed,
+                        raw_cmd = self._direct_real_manual_command(
                             forward=fwd,
                             brake=brk,
                             left=lft,
                             right=rgt,
-                            dt=dt,
                             target_speed=target_speed,
                         )
-                        raw_cmd = ControlCommand(wheel=manual_wheel, speed=manual_speed)
+                        manual_wheel, manual_speed = raw_cmd.wheel, raw_cmd.speed
 
                     cmd = cal.scale_command(raw_cmd)
                     actuator.send(cmd)
@@ -788,6 +872,9 @@ class AppSessionManager:
 
                     self._update_telemetry(frame, state, cmd, ema_fps)
         finally:
+            with self._lock:
+                self._active_actuator = None
+                self._active_calibration = None
             if recorder is not None:
                 recorder.close()
             try:

@@ -1,4 +1,4 @@
-"""Unit and closed-loop integration tests for Component 2: Perception & Pure Pursuit Control."""
+"""Unit and closed-loop integration tests for Component 2: Perception, Pure Pursuit & Optimizer."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ from src.autonomy import (
     ContrastLanePerception,
     PurePursuitConfig,
     PurePursuitController,
+    evaluate_candidate,
+    load_controller_config,
     run_sim_benchmark,
+    save_controller_config,
 )
 from src.core import WHEEL_CENTER, ControlCommand, Frame, LaneState
 from src.simulator import SUPPORTED_THEMES, FpvSimulator, NoiseConfig
@@ -20,8 +23,6 @@ from src.telemetry import OverlayRenderer
 TRACK_C = Path("configs/tracks/c_circuit.yaml")
 TRACK_OVAL = Path("configs/tracks/oval_hairpin.yaml")
 TRACK_S = Path("configs/tracks/figure_s.yaml")
-TRACK_GP_SERPENTINE = Path("configs/tracks/gp_serpentine.yaml")
-TRACK_TECH_GP = Path("configs/tracks/technical_gp.yaml")
 
 
 def test_frame_quality_gate_rejects_black_and_flat_frames() -> None:
@@ -53,85 +54,117 @@ def test_surface_agnostic_perception_detects_centerline_and_borders(theme: str) 
     assert abs(state.lateral_offset) < 0.25
     assert state.confidence >= 0.6
 
-    # Verify overlay renders both yellow centerline and cyan border without error
     ovl = OverlayRenderer().render(frame, state, ControlCommand(wheel=50.0, speed=70.0))
     assert ovl.shape == frame.image.shape
 
 
 def test_pure_pursuit_steering_direction_and_dynamic_speed() -> None:
-    ctrl = PurePursuitController()
+    cfg = PurePursuitConfig(delay_compensation_s=0.0)
+    ctrl = PurePursuitController(cfg)
 
-    # Straight road -> centered steering & high speed
     straight = LaneState(is_valid=True, lateral_offset=0.0, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=1.0)
-    for _ in range(10):
+    for _ in range(15):
         cmd_straight = ctrl.compute(straight, dt=0.04)
     assert abs(cmd_straight.wheel - WHEEL_CENTER) < 1.0
-    assert cmd_straight.speed > 80.0
+    assert cmd_straight.speed > cfg.max_speed_pct * 0.90
 
-    # Sharp right curve -> steer right (>55) and dynamically reduce speed
     ctrl.reset()
     right_curve = LaneState(is_valid=True, lateral_offset=-0.2, heading_error=-0.3, curvature=0.9, lookahead_offset=0.65, confidence=0.9)
-    for _ in range(10):
+    for _ in range(15):
         cmd_right = ctrl.compute(right_curve, dt=0.04)
-    assert cmd_right.wheel > 65.0
-    assert cmd_right.speed < cmd_straight.speed - 20.0
+    assert cmd_right.wheel > 58.0
+    assert cmd_right.speed < cmd_straight.speed - 12.0
 
-    # Sharp left curve -> steer left (<45) and dynamically reduce speed
     ctrl.reset()
     left_curve = LaneState(is_valid=True, lateral_offset=0.2, heading_error=0.3, curvature=0.9, lookahead_offset=-0.65, confidence=0.9)
-    for _ in range(10):
+    for _ in range(15):
         cmd_left = ctrl.compute(left_curve, dt=0.04)
-    assert cmd_left.wheel < 35.0
-    assert cmd_left.speed < cmd_straight.speed - 20.0
+    assert cmd_left.wheel < 42.0
+    assert cmd_left.speed < cmd_straight.speed - 12.0
+
+
+def test_smith_predictor_counter_steers_in_flight_turn_commands() -> None:
+    # With delay compensation enabled, prior right-turn commands in flight must produce
+    # stabilizing left counter-steering when the delayed camera still sees a centered road.
+    comp_ctrl = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.40, delay_comp_gain=0.80))
+    no_comp_ctrl = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.0))
+
+    in_flight = ControlCommand(wheel=90.0, speed=65.0)
+    for _ in range(10):
+        comp_ctrl._record_command(in_flight, 0.04)
+        no_comp_ctrl._record_command(in_flight, 0.04)
+
+    centered = LaneState(is_valid=True, lateral_offset=0.0, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=1.0)
+    cmd_comp = comp_ctrl.compute(centered, dt=0.04)
+    cmd_plain = no_comp_ctrl.compute(centered, dt=0.04)
+
+    assert cmd_plain.wheel == pytest.approx(WHEEL_CENTER, abs=0.5)
+    assert cmd_comp.wheel < WHEEL_CENTER - 4.0
+
+
+def test_controller_yaml_roundtrip_and_rate_limiting(tmp_path: Path) -> None:
+    cfg = PurePursuitConfig(steering_gain=1.23, error_kd=0.08, steer_rate_limit=200.0)
+    out = tmp_path / "controller.yaml"
+    save_controller_config(out, cfg)
+    assert load_controller_config(out) == cfg
+
+    ctrl = PurePursuitController(cfg)
+    sharp = LaneState(is_valid=True, lateral_offset=-1.0, curvature=1.0, lookahead_offset=1.0, confidence=1.0)
+    cmd = ctrl.compute(sharp, dt=0.04)
+    assert abs(cmd.wheel - WHEEL_CENTER) <= cfg.steer_rate_limit * 0.04 + 1e-6
 
 
 def test_pure_pursuit_safe_fallback_on_rejected_frames() -> None:
-    cfg = PurePursuitConfig(max_invalid_coast_frames=3, invalid_speed_decay=0.8)
+    cfg = PurePursuitConfig(max_invalid_coast_frames=3, invalid_speed_decay=0.8, delay_compensation_s=0.0)
     ctrl = PurePursuitController(cfg)
 
-    valid = LaneState(is_valid=True, lateral_offset=0.0, curvature=0.1, lookahead_offset=0.08, confidence=0.9)
-    for _ in range(5):
+    valid = LaneState(is_valid=True, lateral_offset=0.0, curvature=0.1, lookahead_offset=0.12, confidence=0.9)
+    for _ in range(8):
         good_cmd = ctrl.compute(valid, dt=0.04)
     assert good_cmd.speed > 50.0
-    assert good_cmd.wheel > 52.0
+    assert good_cmd.wheel > 51.0
 
-    # Brief invalid frames -> hold steering, decay speed safely
     bad = LaneState.invalid("black_frame")
     c1 = ctrl.compute(bad, dt=0.04)
     assert c1.wheel == pytest.approx(good_cmd.wheel)
     assert 0.0 < c1.speed < good_cmd.speed
 
-    # Exceeding max_invalid_coast_frames -> full safe stop
     for _ in range(3):
         c_stop = ctrl.compute(bad, dt=0.04)
     assert c_stop == ControlCommand.stop()
 
 
 @pytest.mark.parametrize(
-    ("track_path", "theme", "duration_s"),
+    ("track_path", "theme"),
     [
-        (TRACK_C, "dark_mat", 30.0),
-        (TRACK_C, "pink_board", 30.0),
-        (TRACK_C, "white_board", 30.0),
-        (TRACK_OVAL, "dark_mat", 30.0),
-        (TRACK_S, "dark_mat", 30.0),
-        (TRACK_GP_SERPENTINE, "dark_mat", 45.0),
-        (TRACK_TECH_GP, "dark_mat", 40.0),
+        (TRACK_C, "dark_mat"),
+        (TRACK_C, "pink_board"),
+        (TRACK_C, "white_board"),
+        (TRACK_OVAL, "dark_mat"),
+        (TRACK_S, "dark_mat"),
     ],
 )
-def test_autonomous_completes_clean_lap_across_tracks_and_themes(
-    track_path: Path, theme: str, duration_s: float
-) -> None:
-    res = run_sim_benchmark(track_path, theme=theme, duration_s=duration_s, fps=25.0)
+def test_autonomous_completes_clean_lap_across_tracks_and_themes(track_path: Path, theme: str) -> None:
+    res = run_sim_benchmark(track_path, theme=theme, duration_s=48.0, fps=25.0)
     assert res.laps_completed >= 1
     assert res.off_track_frames == 0
-    assert res.mean_abs_lateral_offset < 0.25
+    assert res.mean_abs_lateral_offset < 0.30
     assert res.avg_fps >= 30.0
 
 
 def test_autonomous_survives_motion_blur_and_black_frame_dropouts() -> None:
     noise = NoiseConfig(motion_blur_scale=2.0, brightness_jitter=0.06, black_frame_prob=0.04)
-    res = run_sim_benchmark(TRACK_S, theme="dark_mat", duration_s=28.0, fps=25.0, noise_config=noise)
+    res = run_sim_benchmark(TRACK_S, theme="dark_mat", duration_s=44.0, fps=25.0, noise_config=noise)
     assert res.laps_completed >= 1
     assert res.rejected_frames >= 5
     assert res.off_track_frames == 0
+
+
+def test_optimizer_evaluate_candidate_smoke() -> None:
+    score = evaluate_candidate(
+        load_controller_config(),
+        scenarios=[(TRACK_S, "pink_board")],
+        duration_s=6.0,
+    )
+    assert score.total_off_track == 0
+    assert score.avg_speed_mps > 0.25

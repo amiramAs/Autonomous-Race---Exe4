@@ -83,7 +83,7 @@ def test_physics_steering_direction_and_latency() -> None:
     # Third step receives the delayed right-turn command -> moves forward and turns right (+heading, +y)
     for _ in range(10):
         state = phys.step(ControlCommand(wheel=100.0, speed=100.0), dt=0.04)
-    assert state.speed_mps > 0.5
+    assert state.speed_mps > cfg.max_speed_mps * 0.90
     assert state.heading > 0.1
     assert state.y > 0.01
 
@@ -93,6 +93,14 @@ def test_physics_steering_direction_and_latency() -> None:
         state = phys.step(ControlCommand(wheel=0.0, speed=100.0), dt=0.04)
     assert state.heading < -0.1
     assert state.y < -0.01
+
+    # Live latency resize preserves queue length cleanly
+    phys.set_command_latency_steps(10)
+    assert phys.config.command_latency_steps == 10
+    assert len(phys._cmd_queue) == 10
+    phys.set_command_latency_steps(3)
+    assert phys.config.command_latency_steps == 3
+    assert len(phys._cmd_queue) == 3
 
 
 def test_simulator_renders_all_three_themes_with_distinct_surfaces() -> None:
@@ -134,10 +142,10 @@ def test_simulator_perturbations_black_frame_and_motion_blur() -> None:
     assert frame_black is not None
     assert int(frame_black.image.max()) == 0
 
-    # Motion blur reduces sharpness when turning hard
+    # Motion blur reduces sharpness when turning hard (step past command latency so car is actively turning)
     sim_clean = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=0.0))
     sim_blur = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=4.0))
-    for _ in range(8):
+    for _ in range(18):
         f_clean, _ = sim_clean.step(ControlCommand(wheel=95.0, speed=80.0))
         f_blur, _ = sim_blur.step(ControlCommand(wheel=95.0, speed=80.0))
     assert f_clean is not None and f_blur is not None
