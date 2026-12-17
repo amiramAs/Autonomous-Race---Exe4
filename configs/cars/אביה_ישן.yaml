@@ -23,4 +23,4 @@ throttle:
   min_forward: 134
   max_forward: 160
   invert: false
-  speed_scale: 0.7
+  speed_scale: 1.0

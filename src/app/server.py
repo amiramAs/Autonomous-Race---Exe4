@@ -44,14 +44,25 @@ class SteerTestPayload(BaseModel):
     steer_byte: int
 
 
+class ThrottleTestPayload(BaseModel):
+    """Short safe throttle pulse test payload (always auto-stops)."""
+
+    throttle_byte: int
+    duration_s: float = 0.25
+
+
 class CarCalibrationSavePayload(BaseModel):
-    """Save steering calibration to the active config or a new named preset."""
+    """Save steering & throttle calibration to the active config or a new named preset."""
 
     preset_name: str | None = None
     steering_center: int
     steering_min: int
     steering_max: int
     invert_steering: bool = False
+    throttle_min_forward: int | None = None
+    throttle_max_forward: int | None = None
+    invert_throttle: bool | None = None
+    speed_scale: float | None = None
 
 
 class ManualInputPayload(BaseModel):
@@ -143,6 +154,15 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/car/calibration/test-throttle")
+    async def test_car_throttle(payload: ThrottleTestPayload) -> dict[str, Any]:
+        try:
+            return session_manager.test_car_throttle(payload.throttle_byte, duration_s=payload.duration_s)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/car/calibration/save")
     async def save_car_calibration(payload: CarCalibrationSavePayload) -> dict[str, Any]:
         try:
@@ -152,6 +172,10 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
                 steering_min=payload.steering_min,
                 steering_max=payload.steering_max,
                 invert_steering=payload.invert_steering,
+                throttle_min_forward=payload.throttle_min_forward,
+                throttle_max_forward=payload.throttle_max_forward,
+                invert_throttle=payload.invert_throttle,
+                speed_scale=payload.speed_scale,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

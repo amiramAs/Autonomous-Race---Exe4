@@ -705,6 +705,11 @@ body {
   font-size: 0.73rem;
 }
 
+.cal-divider {
+  border-top: 1px solid var(--border);
+  opacity: 0.8;
+}
+
 .cal-save-row {
   display: flex;
   gap: 6px;

@@ -16,7 +16,7 @@ class CarCalibration:
     """Complete per-car hardware protocol + Sim-to-Real scaling calibration."""
 
     protocol: CarProtocolConfig
-    speed_scale: float = 0.70
+    speed_scale: float = 1.0
 
     def scale_command(self, command: ControlCommand) -> ControlCommand:
         """Apply global speed_scale to an autonomous ControlCommand without changing core autonomy."""
@@ -57,7 +57,7 @@ def load_car_calibration(path: str | Path) -> CarCalibration:
         heartbeat_hz=float(proto.get("heartbeat_hz", 20.0)),
         stop_burst_count=int(proto.get("stop_burst_count", 3)),
     )
-    speed_scale = max(0.1, min(1.5, float(throt.get("speed_scale", 0.70))))
+    speed_scale = max(0.1, min(1.5, float(throt.get("speed_scale", 1.0))))
     return CarCalibration(protocol=protocol, speed_scale=speed_scale)
 
 

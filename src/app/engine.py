@@ -289,6 +289,7 @@ class AppSessionManager:
             "throttle_stop": p.throttle_stop,
             "throttle_min_forward": p.throttle_min_forward,
             "throttle_max_forward": p.throttle_max_forward,
+            "invert_throttle": p.invert_throttle,
         }
 
     def get_car_calibration(self) -> dict[str, Any]:
@@ -340,6 +341,75 @@ class AppSessionManager:
             "packet_hex": pkt.hex(" "),
         }
 
+    def test_car_throttle(
+        self,
+        throttle_byte: int,
+        *,
+        duration_s: float = 0.25,
+        steer_byte: int | None = None,
+        send_udp: bool = True,
+    ) -> dict[str, Any]:
+        """Safely transmit a short forward throttle pulse and always follow with a neutral stop burst."""
+        clamped_throttle = max(0, min(255, int(throttle_byte)))
+        pulse_s = max(0.05, min(1.0, float(duration_s)))
+        with self._lock:
+            running = self._worker is not None and self._worker.is_alive()
+            if running and self._config.source_mode == "real" and self._config.drive_mode == "autonomous":
+                raise RuntimeError("Stop autonomous driving before calibrating throttle.")
+            cal_path = self._config.car_config_path
+            dry_run = self._config.car_dry_run
+            active_actuator = self._active_actuator
+
+        cal = self._load_calibration(cal_path)
+        clamped_steer = max(0, min(255, int(steer_byte))) if steer_byte is not None else cal.protocol.steering_center
+        pulse_pkt = build_udp_packet(clamped_steer, clamped_throttle, cal.protocol)
+        stop_pkt = build_udp_packet(cal.protocol.steering_center, cal.protocol.throttle_stop, cal.protocol)
+
+        if send_udp and not dry_run:
+            if isinstance(active_actuator, WifiCarActuator):
+                try:
+                    with active_actuator._lock:
+                        active_actuator._latest_packet = pulse_pkt
+                    active_actuator._transmit(pulse_pkt)
+                    if clamped_throttle != cal.protocol.throttle_stop:
+                        time.sleep(pulse_s)
+                finally:
+                    with active_actuator._lock:
+                        active_actuator._latest_packet = stop_pkt
+                    for i in range(max(1, cal.protocol.stop_burst_count)):
+                        active_actuator._transmit(stop_pkt)
+                        if i + 1 < cal.protocol.stop_burst_count:
+                            time.sleep(0.01)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                addr = (cal.protocol.car_ip, cal.protocol.control_port)
+                try:
+                    end_t = time.perf_counter() + pulse_s
+                    while True:
+                        sock.sendto(pulse_pkt, addr)
+                        if clamped_throttle == cal.protocol.throttle_stop or time.perf_counter() >= end_t:
+                            break
+                        time.sleep(0.04)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        for i in range(max(1, cal.protocol.stop_burst_count)):
+                            sock.sendto(stop_pkt, addr)
+                            if i + 1 < cal.protocol.stop_burst_count:
+                                time.sleep(0.01)
+                    except OSError:
+                        pass
+                    sock.close()
+
+        return {
+            "ok": True,
+            "steer_byte": clamped_steer,
+            "throttle_byte": clamped_throttle,
+            "duration_s": round(pulse_s, 3),
+            "packet_hex": pulse_pkt.hex(" "),
+        }
+
     def save_car_calibration_preset(
         self,
         *,
@@ -348,8 +418,12 @@ class AppSessionManager:
         steering_min: int,
         steering_max: int,
         invert_steering: bool = False,
+        throttle_min_forward: int | None = None,
+        throttle_max_forward: int | None = None,
+        invert_throttle: bool | None = None,
+        speed_scale: float | None = None,
     ) -> dict[str, Any]:
-        """Validate and persist steering calibration to a named preset (configs/cars/<name>.yaml) or active file."""
+        """Validate and persist steering/throttle calibration to a named preset or active file."""
         s_min = max(0, min(255, int(steering_min)))
         s_max = max(0, min(255, int(steering_max)))
         s_center = max(0, min(255, int(steering_center)))
@@ -360,14 +434,32 @@ class AppSessionManager:
             curr_path_str = self._config.car_config_path
 
         base_cal = self._load_calibration(curr_path_str)
+        t_min = (
+            max(0, min(255, int(throttle_min_forward)))
+            if throttle_min_forward is not None
+            else base_cal.protocol.throttle_min_forward
+        )
+        t_max = (
+            max(0, min(255, int(throttle_max_forward)))
+            if throttle_max_forward is not None
+            else base_cal.protocol.throttle_max_forward
+        )
+        if t_min >= t_max:
+            raise ValueError(f"throttle_min_forward ({t_min}) must be less than throttle_max_forward ({t_max}).")
+        t_inv = bool(invert_throttle) if invert_throttle is not None else base_cal.protocol.invert_throttle
+        new_scale = max(0.1, min(1.5, float(speed_scale))) if speed_scale is not None else base_cal.speed_scale
+
         updated_proto = replace(
             base_cal.protocol,
             steering_center=s_center,
             steering_min=s_min,
             steering_max=s_max,
             invert_steering=bool(invert_steering),
+            throttle_min_forward=t_min,
+            throttle_max_forward=t_max,
+            invert_throttle=t_inv,
         )
-        updated_cal = CarCalibration(protocol=updated_proto, speed_scale=base_cal.speed_scale)
+        updated_cal = CarCalibration(protocol=updated_proto, speed_scale=new_scale)
 
         raw_name = (preset_name or "").strip()
         if raw_name:

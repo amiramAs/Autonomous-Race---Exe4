@@ -107,12 +107,23 @@
     const minVal = Number(cal.steering_min ?? 64);
     const maxVal = Number(cal.steering_max ?? 192);
     const invert = Boolean(cal.invert_steering);
+    const tStop = Number(cal.throttle_stop ?? 128);
+    const tMin = Number(cal.throttle_min_forward ?? 134);
+    const tMax = Number(cal.throttle_max_forward ?? 160);
+    const tInvert = Boolean(cal.invert_throttle);
+    const scalePct = Math.round(Number(cal.speed_scale ?? 1.0) * 100);
     state.calDraft = {
       testByte: center,
       center,
       min: minVal,
       max: maxVal,
       invert,
+      tStop,
+      tTestByte: tMin,
+      tMin,
+      tMax,
+      tInvert,
+      scalePct,
     };
     renderCalibrationDraft(cal);
   }
@@ -127,12 +138,39 @@
     $("calCenterVal").textContent = String(d.center);
     $("calMaxVal").textContent = String(d.max);
     $("calInvertSteer").checked = Boolean(d.invert);
+
+    const tHex = d.tTestByte.toString(16).toUpperCase().padStart(2, "0");
+    $("calThrottleRange").value = String(d.tTestByte);
+    $("calThrottleVal").textContent = `${d.tTestByte} (0x${tHex})`;
+    $("calThrotMinVal").textContent = String(d.tMin);
+    $("calThrotMaxVal").textContent = String(d.tMax);
+    $("calInvertThrottle").checked = Boolean(d.tInvert);
+    $("calSpeedScaleRange").value = String(d.scalePct);
+    $("calSpeedScaleVal").textContent = `${d.scalePct}%`;
+
     $("carCalInfo").innerHTML = [
       `Config : ${cal.path || "configs/car_calibration.yaml"}`,
       `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
       `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
-      `Scale  : ${Math.round((cal.speed_scale ?? 0.7) * 100)}% max throttle`,
+      `Speed  : min=${d.tMin} | max=${d.tMax} | scale=${d.scalePct}%${d.tInvert ? " (INV)" : ""}`,
     ].join("<br>");
+  }
+
+  async function sendThrottlePulse(byteVal, durationS = 0.25) {
+    const d = state.calDraft;
+    const clamped = Math.max(0, Math.min(255, Math.round(Number(byteVal))));
+    const wireByte = d.tInvert && clamped !== d.tStop
+      ? Math.max(0, Math.min(255, 2 * d.tStop - clamped))
+      : clamped;
+    try {
+      await apiPost("/api/car/calibration/test-throttle", {
+        throttle_byte: wireByte,
+        duration_s: durationS,
+      });
+      showError(null);
+    } catch (err) {
+      showError(err.message);
+    }
   }
 
   async function sendSteerTestByte(byteVal) {
@@ -541,7 +579,7 @@
       sendSteerTestByte(Number(e.target.value));
     });
 
-    document.querySelectorAll(".cal-nudge-row [data-nudge]").forEach((btn) => {
+    document.querySelectorAll("#steerNudgeRow [data-nudge]").forEach((btn) => {
       btn.addEventListener("click", () => {
         sendSteerTestByte(state.calDraft.testByte + Number(btn.dataset.nudge));
       });
@@ -571,6 +609,46 @@
       renderCalibrationDraft();
     });
 
+    $("calThrottleRange").addEventListener("input", (e) => {
+      state.calDraft.tTestByte = Math.max(128, Math.min(200, Number(e.target.value)));
+      renderCalibrationDraft();
+    });
+
+    document.querySelectorAll("#throttleNudgeRow [data-nudge]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.calDraft.tTestByte = Math.max(128, Math.min(200, state.calDraft.tTestByte + Number(btn.dataset.nudge)));
+        renderCalibrationDraft();
+      });
+    });
+
+    $("btnCalTestThrottle").addEventListener("click", () => {
+      sendThrottlePulse(state.calDraft.tTestByte, 0.25);
+    });
+
+    $("btnCalStopThrottle").addEventListener("click", () => {
+      sendThrottlePulse(state.calDraft.tStop, 0.05);
+    });
+
+    $("btnSetThrotMin").addEventListener("click", () => {
+      state.calDraft.tMin = state.calDraft.tTestByte;
+      renderCalibrationDraft();
+    });
+
+    $("btnSetThrotMax").addEventListener("click", () => {
+      state.calDraft.tMax = state.calDraft.tTestByte;
+      renderCalibrationDraft();
+    });
+
+    $("calSpeedScaleRange").addEventListener("input", (e) => {
+      state.calDraft.scalePct = Math.max(50, Math.min(100, Number(e.target.value)));
+      renderCalibrationDraft();
+    });
+
+    $("calInvertThrottle").addEventListener("change", (e) => {
+      state.calDraft.tInvert = e.target.checked;
+      renderCalibrationDraft();
+    });
+
     $("btnSaveCarPreset").addEventListener("click", async () => {
       const msgEl = $("calSaveMsg");
       try {
@@ -580,6 +658,10 @@
           steering_min: state.calDraft.min,
           steering_max: state.calDraft.max,
           invert_steering: state.calDraft.invert,
+          throttle_min_forward: state.calDraft.tMin,
+          throttle_max_forward: state.calDraft.tMax,
+          invert_throttle: state.calDraft.tInvert,
+          speed_scale: state.calDraft.scalePct / 100.0,
         });
         if (res.options) renderOptions(res.options);
         if (res.status) renderStatus(res.status);

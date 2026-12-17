@@ -26,4 +26,4 @@ throttle:
   min_forward: 134     # 0x86 default gentle forward
   max_forward: 160     # 0xA0 default forward cap
   invert: false
-  speed_scale: 0.70
+  speed_scale: 1.0

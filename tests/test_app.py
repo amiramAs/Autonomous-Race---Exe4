@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from src.app import AppSessionManager, create_app
@@ -434,6 +435,49 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
         reloaded = client.get("/api/car/calibration").json()["calibration"]
         assert reloaded["steering_center"] == 124
         assert reloaded["invert_steering"] is True
+        assert reloaded["speed_scale"] == pytest.approx(1.0)
+
+        # Short throttle pulse test (dry_run does not block or send UDP)
+        pulse_res = client.post("/api/car/calibration/test-throttle", json={"throttle_byte": 146, "duration_s": 0.25})
+        assert pulse_res.status_code == 200
+        assert pulse_res.json()["throttle_byte"] == 146
+        assert pulse_res.json()["duration_s"] == pytest.approx(0.25)
+
+        # Reject invalid throttle bounds (min >= max)
+        bad_t = client.post(
+            "/api/car/calibration/save",
+            json={
+                "preset_name": "bad_t",
+                "steering_center": 128,
+                "steering_min": 64,
+                "steering_max": 192,
+                "throttle_min_forward": 165,
+                "throttle_max_forward": 150,
+            },
+        )
+        assert bad_t.status_code == 400
+
+        # Save throttle bounds + speed_scale and reload
+        save_t = client.post(
+            "/api/car/calibration/save",
+            json={
+                "preset_name": "car_blue",
+                "steering_center": 124,
+                "steering_min": 72,
+                "steering_max": 184,
+                "invert_steering": True,
+                "throttle_min_forward": 138,
+                "throttle_max_forward": 172,
+                "invert_throttle": True,
+                "speed_scale": 0.85,
+            },
+        )
+        assert save_t.status_code == 200
+        reloaded_t = client.get("/api/car/calibration").json()["calibration"]
+        assert reloaded_t["throttle_min_forward"] == 138
+        assert reloaded_t["throttle_max_forward"] == 172
+        assert reloaded_t["invert_throttle"] is True
+        assert reloaded_t["speed_scale"] == pytest.approx(0.85)
 
 
 def test_missing_video_file_reports_clean_error() -> None:
