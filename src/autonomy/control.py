@@ -21,14 +21,14 @@ class PurePursuitConfig:
 
     wheelbase_m: float = 0.04
     max_steer_deg: float = 19.0
-    lookahead_min_m: float = 0.16
-    lookahead_max_m: float = 0.24
-    lookahead_lateral_scale_m: float = 0.24
-    lateral_centering_gain: float = 0.06
-    heading_gain: float = 0.08
+    lookahead_min_m: float = 0.148
+    lookahead_max_m: float = 0.148
+    lookahead_lateral_scale_m: float = 0.142
+    lateral_centering_gain: float = 0.030
+    heading_gain: float = 0.012
     error_kd: float = 0.0
-    steering_gain: float = 2.4
-    steer_expo: float = 0.45
+    steering_gain: float = 1.35
+    steer_expo: float = 0.48
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
     min_speed_pct: float = 28.0
@@ -38,13 +38,13 @@ class PurePursuitConfig:
     speed_heading_gain: float = 1.5
     speed_ema_alpha: float = 0.30
     brake_ema_alpha: float = 0.90
-    corner_turnin_gain: float = 0.45
+    corner_turnin_gain: float = 0.55
     max_invalid_coast_frames: int = 5
     hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.40
-    delay_comp_gain: float = 0.65
+    delay_comp_gain: float = 1.0
     predicted_max_speed_mps: float = 0.40
 
 
@@ -191,16 +191,17 @@ class PurePursuitController(Controller):
         # Detect true upcoming corner intensity in [0, 1] (stays 0.0 on straights/small corrections!)
         look_abs = abs(state.lookahead_offset) if state.lookahead_offset is not None else 0.0
         corner_signal = max(max(0.0, state.curvature), abs(state.heading_error) * 0.85, look_abs)
-        corner_intensity = max(0.0, min(1.0, (corner_signal - 0.45) / 0.50))
+        corner_intensity = max(0.0, min(1.0, (corner_signal - 0.50) / 0.45))
 
-        # Adaptive lookahead distance (shortens slightly inside sharp corners for full-lock authority)
+        # True ground-plane lookahead distance (meters) matching perception.lookahead_row_ratio
+        # (for 3cm camera height, 88-deg HFOV, -0.8-deg pitch, row_ratio=0.34 -> Z ~ 0.148m, X_half ~ 0.142m).
+        # Keeping (ld, x_target) in true physical meters ensures the Smith Predictor cancels 1:1 delay.
         speed_frac = self._last_speed / 100.0
-        ld_base = cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac
-        ld = max(0.14, ld_base * (1.0 - 0.25 * corner_intensity))
+        ld = cfg.lookahead_min_m + (cfg.lookahead_max_m - cfg.lookahead_min_m) * speed_frac
 
-        # Compute target lateral position x_target (meters, +right / -left of car nose at t - delay)
-        # On real corners, add early heading-based turn-in without sensitizing straight-line corrections
-        eff_heading_gain = cfg.heading_gain * (1.0 + 1.2 * corner_intensity * cfg.corner_turnin_gain)
+        # Compute target lateral position x_target (meters, +right / -left of car nose at t - delay).
+        # On real corners, add early heading-based turn-in without sensitizing straight-line corrections.
+        eff_heading_gain = cfg.heading_gain + 0.072 * corner_intensity * cfg.corner_turnin_gain
         if state.lookahead_offset is not None:
             x_target = (
                 state.lookahead_offset * cfg.lookahead_lateral_scale_m
@@ -208,7 +209,7 @@ class PurePursuitController(Controller):
                 - eff_heading_gain * math.sin(state.heading_error)
             )
         else:
-            x_target = -state.lateral_offset * 0.22 - ld * math.sin(state.heading_error)
+            x_target = -state.lateral_offset * 0.07 - ld * math.sin(state.heading_error)
 
         # Optional derivative damping term
         if self._last_x_target is not None and cfg.error_kd > 0.0:
@@ -219,10 +220,10 @@ class PurePursuitController(Controller):
         self._last_x_target = x_target
 
         # Smith Predictor: transform delayed lookahead target (ld, x_obs) into predicted current car frame.
-        # Taper slightly at extreme full-lock corners so prediction never caps a 90-deg turn below 100%.
+        # Taper slightly only at extreme full-lock hairpins so prediction never caps a 90/180-deg turn below 100%.
         pred_s, pred_l, pred_yaw = self._predict_pose_over_delay()
         if abs(pred_s) > 1e-6 or abs(pred_l) > 1e-6 or abs(pred_yaw) > 1e-6:
-            lock_taper = 1.0 - 0.35 * max(0.0, min(1.0, (look_abs - 0.70) / 0.35))
+            lock_taper = 1.0 - 0.25 * max(0.0, min(1.0, (look_abs - 0.70) / 0.30))
             pred_s *= lock_taper
             pred_l *= lock_taper
             pred_yaw *= lock_taper
@@ -230,11 +231,12 @@ class PurePursuitController(Controller):
             dl = x_obs - pred_l
             cos_y = math.cos(pred_yaw)
             sin_y = math.sin(pred_yaw)
-            s_eff = max(0.08, ds * cos_y + dl * sin_y)
+            s_eff = max(0.07, ds * cos_y + dl * sin_y)
             x_eff = -ds * sin_y + dl * cos_y
-            # Sign-lock guard: when the camera clearly sees the road off to one side (|look| > 0.30),
-            # prediction may damp the turn toward straight (0.0), NEVER invert it into the opposite ditch!
-            if (look_abs > 0.30 or abs(x_obs) > 0.06) and (x_obs * x_eff < 0.0):
+            # Sign-lock guard: ONLY on extreme hairpins (|look| > 0.80) prevent inverting steering into the
+            # opposite ditch. On straights and normal corners (|look| <= 0.80), allow early counter-steering
+            # across zero so the Smith Predictor damps overshoot instead of oscillating!
+            if look_abs > 0.80 and (x_obs * x_eff < 0.0):
                 x_eff = 0.0
             ld_eff = math.hypot(s_eff, x_eff)
         else:
@@ -244,20 +246,20 @@ class PurePursuitController(Controller):
 
         # Pure Pursuit steering law on the current-frame target (s_eff, x_eff)
         alpha = math.atan2(x_eff, s_eff)
-        delta_rad = math.atan((2.0 * cfg.wheelbase_m * math.sin(alpha)) / max(ld_eff, 0.10))
+        delta_rad = math.atan((2.0 * cfg.wheelbase_m * math.sin(alpha)) / max(ld_eff, 0.11))
 
         max_steer_rad = math.radians(cfg.max_steer_deg)
         corner_boost = 1.0 + cfg.corner_turnin_gain * corner_intensity
         steer_linear = (delta_rad / max(max_steer_rad, 1e-4)) * cfg.steering_gain * corner_boost
         # RC Expo shaping: calm around center on straights, less expo during committed corners
-        expo = max(0.0, min(0.90, cfg.steer_expo * (1.0 - 0.50 * corner_intensity)))
+        expo = max(0.0, min(0.90, cfg.steer_expo * (1.0 - 0.55 * corner_intensity)))
         mag = abs(steer_linear)
         shaped_mag = (1.0 - expo) * mag + expo * (mag * mag)
         steer_norm = math.copysign(shaped_mag, steer_linear)
         raw_wheel = max(0.0, min(100.0, WHEEL_CENTER + steer_norm * 50.0))
 
         # EMA smoothing + hard rate limit: smooth on straights, snappy commit on real corners
-        eff_ema = cfg.steer_ema_alpha + (0.70 - cfg.steer_ema_alpha) * corner_intensity
+        eff_ema = cfg.steer_ema_alpha + (0.65 - cfg.steer_ema_alpha) * corner_intensity
         ema_wheel = eff_ema * raw_wheel + (1.0 - eff_ema) * self._last_wheel
         max_step = cfg.steer_rate_limit * dt_safe
         wheel = max(self._last_wheel - max_step, min(self._last_wheel + max_step, ema_wheel))
