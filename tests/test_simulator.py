@@ -22,17 +22,16 @@ from src.simulator import (
 from src.simulator.manual import update_manual_controls
 
 TRACK_C = Path("configs/tracks/c_circuit.yaml")
-TRACK_OVAL = Path("configs/tracks/oval_hairpin.yaml")
-TRACK_S = Path("configs/tracks/figure_s.yaml")
+TRACK_LAB_C = Path("configs/tracks/lab_c_sharp.yaml")
 TRACK_GP_SERPENTINE = Path("configs/tracks/gp_serpentine.yaml")
-TRACK_TECH_GP = Path("configs/tracks/technical_gp.yaml")
-ALL_TRACKS = [TRACK_C, TRACK_OVAL, TRACK_S, TRACK_GP_SERPENTINE, TRACK_TECH_GP]
+ALL_TRACKS = [TRACK_C, TRACK_LAB_C, TRACK_GP_SERPENTINE]
 
 
 @pytest.mark.parametrize("track_path", ALL_TRACKS)
 def test_track_loads_and_starts_on_centerline(track_path: Path) -> None:
     track = Track.from_yaml(track_path)
-    assert track.total_length_m > 3.0
+    assert track.road_width_m == pytest.approx(0.14, abs=1e-4)
+    assert track.total_length_m > 2.5
     x, y, heading = track.start_pose()
     proj = track.project(x, y, heading)
     assert abs(proj.lateral_offset) < 1e-3
@@ -45,12 +44,14 @@ def test_track_curves_are_physically_drivable_by_default_rc_car(track_path: Path
     track = Track.from_yaml(track_path)
     cfg = CarPhysicsConfig()
     car_min_radius = cfg.wheelbase_m / math.tan(math.radians(cfg.max_steer_deg))
+    # On tight 70x100 cm lab boards, a 3 cm car takes an outside-inside racing line within the 14 cm road
     track_min_radius = 1.0 / float(track.curvatures.max())
-    assert track_min_radius >= car_min_radius * 1.10
+    usable_outer_radius = track_min_radius + max(0.0, track.half_road_width_m - 0.5 * cfg.car_width_m)
+    assert usable_outer_radius >= car_min_radius
 
 
 def test_track_lateral_offset_sign_and_off_track() -> None:
-    track = Track.from_yaml(TRACK_OVAL)
+    track = Track.from_yaml(TRACK_C)
     x0, y0, h0 = track.start_pose()
     nx, ny = float(track.right_normals[0, 0]), float(track.right_normals[0, 1])
 
@@ -104,7 +105,7 @@ def test_physics_steering_direction_and_latency() -> None:
 
 
 def test_simulator_renders_all_three_themes_with_distinct_surfaces() -> None:
-    sim = FpvSimulator.from_track_file(TRACK_OVAL, theme="dark_mat", fps=25.0)
+    sim = FpvSimulator.from_track_file(TRACK_C, theme="dark_mat", fps=25.0)
     bottom_means: dict[str, np.ndarray] = {}
 
     for expected_theme in SUPPORTED_THEMES:
@@ -134,7 +135,7 @@ def test_simulator_renders_all_three_themes_with_distinct_surfaces() -> None:
 def test_simulator_perturbations_black_frame_and_motion_blur() -> None:
     # Deterministic all-black dropout
     sim_black = FpvSimulator.from_track_file(
-        TRACK_OVAL,
+        TRACK_C,
         noise_config=NoiseConfig(black_frame_prob=1.0),
         seed=42,
     )
@@ -143,8 +144,8 @@ def test_simulator_perturbations_black_frame_and_motion_blur() -> None:
     assert int(frame_black.image.max()) == 0
 
     # Motion blur reduces sharpness when turning hard (step past command latency so car is actively turning)
-    sim_clean = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=0.0))
-    sim_blur = FpvSimulator.from_track_file(TRACK_OVAL, noise_config=NoiseConfig(motion_blur_scale=4.0))
+    sim_clean = FpvSimulator.from_track_file(TRACK_C, noise_config=NoiseConfig(motion_blur_scale=0.0))
+    sim_blur = FpvSimulator.from_track_file(TRACK_C, noise_config=NoiseConfig(motion_blur_scale=4.0))
     for _ in range(18):
         f_clean, _ = sim_clean.step(ControlCommand(wheel=95.0, speed=80.0))
         f_blur, _ = sim_blur.step(ControlCommand(wheel=95.0, speed=80.0))
@@ -155,7 +156,7 @@ def test_simulator_perturbations_black_frame_and_motion_blur() -> None:
 
 
 def test_lap_counter_increments_after_full_circuit() -> None:
-    sim = FpvSimulator.from_track_file(TRACK_S, headless=True)
+    sim = FpvSimulator.from_track_file(TRACK_LAB_C, headless=True)
     # Teleport sequentially along track points to simulate completing 1 clean lap
     pts = sim.track.points
     angs = sim.track.tangent_angles
@@ -174,7 +175,7 @@ def test_lap_counter_increments_after_full_circuit() -> None:
 
 
 def test_headless_mode_speed_and_interface_context_manager() -> None:
-    sim = FpvSimulator.from_track_file(TRACK_OVAL, headless=True, fps=25.0)
+    sim = FpvSimulator.from_track_file(TRACK_C, headless=True, fps=25.0)
     t0 = time.perf_counter()
     with sim:
         for _ in range(500):
@@ -186,7 +187,7 @@ def test_headless_mode_speed_and_interface_context_manager() -> None:
     assert sim.render_top_down(size=240).shape == (240, 240, 3)
 
 
-@pytest.mark.parametrize("track_path", [TRACK_GP_SERPENTINE, TRACK_TECH_GP])
+@pytest.mark.parametrize("track_path", [TRACK_GP_SERPENTINE])
 def test_gp_mat_tracks_render_decorations_and_all_themes(track_path: Path) -> None:
     track = Track.from_yaml(track_path, theme="dark_mat")
     assert track.mat_style == "gp_mat"

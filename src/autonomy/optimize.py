@@ -129,9 +129,9 @@ def optimize_controller(
     """Run randomized + local refinement search on the reality-calibrated simulator."""
     rng = np.random.default_rng(seed)
     eval_scenarios = scenarios or [
-        (Path("configs/tracks/c_circuit.yaml"), "pink_board"),
-        (Path("configs/tracks/c_circuit.yaml"), "dark_mat"),
-        (Path("configs/tracks/oval_hairpin.yaml"), "dark_mat"),
+        (Path("configs/tracks/c_circuit.yaml"), "white_board"),
+        (Path("configs/tracks/lab_c_sharp.yaml"), "pink_board"),
+        (Path("configs/tracks/gp_serpentine.yaml"), "dark_mat"),
     ]
     phys = physics_config or CarPhysicsConfig()
 

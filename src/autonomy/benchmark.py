@@ -130,10 +130,8 @@ def main() -> None:
         nargs="+",
         default=[
             "configs/tracks/c_circuit.yaml",
-            "configs/tracks/oval_hairpin.yaml",
-            "configs/tracks/figure_s.yaml",
+            "configs/tracks/lab_c_sharp.yaml",
             "configs/tracks/gp_serpentine.yaml",
-            "configs/tracks/technical_gp.yaml",
         ],
     )
     parser.add_argument("--real-videos", nargs="*", default=[], help="Optional real FPV videos to evaluate passively.")

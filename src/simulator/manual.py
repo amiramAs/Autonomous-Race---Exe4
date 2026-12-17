@@ -4,7 +4,7 @@ Hold keys to drive; releasing keys smoothly returns throttle to 0% and steering 
 HUD text is drawn at native 1:1 window pixels with High-DPI awareness for razor-sharp rendering.
 
 Usage:
-    py -m src.simulator.manual --track configs/tracks/oval_hairpin.yaml --theme dark_mat --speed 60
+    py -m src.simulator.manual --track configs/tracks/c_circuit.yaml --theme white_board --speed 60
 """
 
 from __future__ import annotations
@@ -186,8 +186,8 @@ def run_manual_simulator(
     fps: float = 25.0,
     blur: float = 0.0,
     target_speed: float = 60.0,
-    max_speed_mps: float = 0.75,
-    max_steer_deg: float = 20.0,
+    max_speed_mps: float = 0.40,
+    max_steer_deg: float = 19.0,
     display_height: int = 450,
 ) -> None:
     """Launch crisp 1:1 High-DPI interactive window for hold-to-drive manual RC driving."""
@@ -284,8 +284,8 @@ def main() -> None:
     parser.add_argument("--theme", choices=SUPPORTED_THEMES, default="dark_mat", help="Visual track surface theme.")
     parser.add_argument("--fps", type=float, default=25.0, help="Simulation frame rate.")
     parser.add_argument("--speed", type=float, default=60.0, help="Target manual drive speed %% (10..100).")
-    parser.add_argument("--max-speed", type=float, default=0.75, help="Car physical max speed in m/s (at 100%%).")
-    parser.add_argument("--max-steer", type=float, default=20.0, help="Car max front wheel steering angle in degrees.")
+    parser.add_argument("--max-speed", type=float, default=0.40, help="Car physical max speed in m/s (at 100%%).")
+    parser.add_argument("--max-steer", type=float, default=19.0, help="Car max front wheel steering angle in degrees.")
     parser.add_argument("--blur", type=float, default=0.0, help="Motion blur scale (e.g. 2.5 for realistic turn blur).")
     parser.add_argument("--height", type=int, default=450, help="Native viewport height in pixels (crisp 1:1 DPI).")
     args = parser.parse_args()

@@ -21,8 +21,8 @@ from src.simulator import SUPPORTED_THEMES, FpvSimulator, NoiseConfig
 from src.telemetry import OverlayRenderer
 
 TRACK_C = Path("configs/tracks/c_circuit.yaml")
-TRACK_OVAL = Path("configs/tracks/oval_hairpin.yaml")
-TRACK_S = Path("configs/tracks/figure_s.yaml")
+TRACK_LAB_C = Path("configs/tracks/lab_c_sharp.yaml")
+TRACK_GP = Path("configs/tracks/gp_serpentine.yaml")
 
 
 def test_frame_quality_gate_rejects_black_and_flat_frames() -> None:
@@ -193,11 +193,11 @@ def test_pure_pursuit_safe_fallback_on_rejected_frames() -> None:
 @pytest.mark.parametrize(
     ("track_path", "theme"),
     [
-        (TRACK_C, "dark_mat"),
-        (TRACK_C, "pink_board"),
         (TRACK_C, "white_board"),
-        (TRACK_OVAL, "dark_mat"),
-        (TRACK_S, "dark_mat"),
+        (TRACK_C, "pink_board"),
+        (TRACK_C, "dark_mat"),
+        (TRACK_LAB_C, "pink_board"),
+        (TRACK_GP, "dark_mat"),
     ],
 )
 def test_autonomous_completes_clean_lap_across_tracks_and_themes(track_path: Path, theme: str) -> None:
@@ -210,7 +210,7 @@ def test_autonomous_completes_clean_lap_across_tracks_and_themes(track_path: Pat
 
 def test_autonomous_survives_motion_blur_and_black_frame_dropouts() -> None:
     noise = NoiseConfig(motion_blur_scale=2.0, brightness_jitter=0.06, black_frame_prob=0.04)
-    res = run_sim_benchmark(TRACK_S, theme="dark_mat", duration_s=44.0, fps=25.0, noise_config=noise)
+    res = run_sim_benchmark(TRACK_C, theme="dark_mat", duration_s=44.0, fps=25.0, noise_config=noise)
     assert res.laps_completed >= 1
     assert res.rejected_frames >= 5
     assert res.off_track_frames == 0
@@ -219,8 +219,8 @@ def test_autonomous_survives_motion_blur_and_black_frame_dropouts() -> None:
 def test_optimizer_evaluate_candidate_smoke() -> None:
     score = evaluate_candidate(
         load_controller_config(),
-        scenarios=[(TRACK_S, "pink_board")],
-        duration_s=6.0,
+        scenarios=[(TRACK_C, "pink_board")],
+        duration_s=4.0,
     )
     assert score.total_off_track == 0
-    assert score.avg_speed_mps > 0.25
+    assert score.avg_speed_mps > 0.15

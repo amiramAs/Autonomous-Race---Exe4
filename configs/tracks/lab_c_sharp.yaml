@@ -1,0 +1,49 @@
+name: lab_c_sharp
+description: Sharp 70x100 cm lab pink-board C-circuit with tight 90-deg elbows and narrow 180-deg hairpins
+road_width_m: 0.44
+mat_margin_m: 0.14
+pixels_per_meter: 420
+dash_length_m: 0.08
+dash_gap_m: 0.07
+smooth_sigma: 9.0
+# Authored in standard 0.44 m road units (auto-scaled to exact 0.14 m = 14 cm road -> ~70 x 100 cm board!)
+# Clockwise travel starting on lower-left straight going UP
+waypoints:
+  # Left straight going UP
+  - [0.36, 2.40]
+  - [0.36, 1.55]
+  - [0.36, 0.72]
+  # Sharp top-left 90-deg elbow
+  - [0.42, 0.46]
+  - [0.68, 0.36]
+  # Top straight going RIGHT
+  - [1.22, 0.36]
+  - [1.56, 0.36]
+  # Tight top-right 180-deg hairpin (narrow pink tongue)
+  - [1.80, 0.46]
+  - [1.86, 0.68]
+  - [1.78, 0.90]
+  - [1.52, 0.99]
+  # Upper inner straight going LEFT
+  - [1.24, 1.00]
+  # Sharp inner-top 90-deg left turn
+  - [1.02, 1.12]
+  - [0.96, 1.38]
+  # Middle inner straight going DOWN
+  - [0.96, 1.76]
+  # Sharp inner-bottom 90-deg left turn
+  - [1.02, 2.02]
+  - [1.24, 2.14]
+  # Lower inner straight going RIGHT
+  - [1.52, 2.15]
+  # Tight bottom-right 180-deg hairpin
+  - [1.78, 2.24]
+  - [1.86, 2.46]
+  - [1.80, 2.68]
+  - [1.56, 2.78]
+  # Bottom straight going LEFT
+  - [1.22, 2.78]
+  - [0.68, 2.78]
+  # Sharp bottom-left 90-deg elbow
+  - [0.42, 2.68]
+  - [0.36, 2.48]

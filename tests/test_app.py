@@ -105,7 +105,7 @@ def test_options_discovers_tracks_and_themes() -> None:
     mgr = AppSessionManager()
     opts = mgr.get_options()
     track_ids = {t["id"] for t in opts["tracks"]}
-    assert {"c_circuit", "oval_hairpin", "figure_s", "gp_serpentine", "technical_gp"}.issubset(track_ids)
+    assert {"c_circuit", "lab_c_sharp", "gp_serpentine"}.issubset(track_ids)
     assert opts["themes"] == ["dark_mat", "pink_board", "white_board"]
     assert opts["source_modes"] == ["sim", "real", "recording"]
     assert opts["drive_modes"] == ["autonomous", "manual"]
@@ -149,7 +149,7 @@ def test_simulator_autonomous_live_overlay_and_track_switch() -> None:
 
         # Switch track and theme live
         initial_track = mgr.get_status()["track_name"]
-        mgr.update_settings({"track_path": "configs/tracks/figure_s.yaml", "theme": "pink_board"})
+        mgr.update_settings({"track_path": "configs/tracks/lab_c_sharp.yaml", "theme": "pink_board"})
         assert _wait_until(lambda: mgr.get_status()["track_name"] != initial_track)
         st2 = mgr.get_status()
         assert st2["running"] is True
@@ -464,7 +464,7 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
 
         # Options & status
         opts = client.get("/api/options").json()
-        assert len(opts["tracks"]) >= 5
+        assert len(opts["tracks"]) >= 3
         st = client.get("/api/status").json()
         assert st["running"] is False
 

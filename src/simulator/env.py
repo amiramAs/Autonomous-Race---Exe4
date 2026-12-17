@@ -184,4 +184,12 @@ class FpvSimulator(VideoSource, CarActuator):
     def render_top_down(self, size: int = 360) -> np.ndarray:
         """Render a top-down minimap showing the track and current car pose."""
         s = self.physics.state
-        return self.track.render_top_down(s.x, s.y, s.heading, size=size)
+        cfg = self.physics.config
+        return self.track.render_top_down(
+            s.x,
+            s.y,
+            s.heading,
+            size=size,
+            car_length_m=cfg.car_length_m,
+            car_width_m=cfg.car_width_m,
+        )

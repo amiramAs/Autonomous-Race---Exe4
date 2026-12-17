@@ -13,25 +13,26 @@ from src.simulator.track import Track
 
 @dataclass(frozen=True)
 class CameraConfig:
-    """FPV camera geometry tuned to match the real mini RC car videos (16:9, low roof mount)."""
+    """FPV camera geometry calibrated from real mini RC car videos (H=3 cm, ~88 deg H-FOV, horizon ~51%)."""
 
     width: int = 640
     height: int = 360
-    fov_h_deg: float = 105.0
-    cam_height_m: float = 0.085
-    pitch_deg: float = -2.0  # Slightly upward so horizon sits at ~52% of frame height
+    fov_h_deg: float = 88.0   # Computed from real 90-deg turn shift (~521 px / (pi/2) -> f=331.5 px)
+    cam_height_m: float = 0.03  # 3.0 cm measured camera lens center height above floor
+    pitch_deg: float = -0.8   # Nearly level, horizon sits at ~51.3% of frame height (measured 50.6-51.4%)
     roll_deg: float = 0.0
 
 
 @dataclass(frozen=True)
 class NoiseConfig:
-    """Optional realism perturbations for robustness testing."""
+    """Realistic FPV camera softness, motion blur, and sensor noise matching real RTSP footage."""
 
-    motion_blur_scale: float = 0.0  # e.g. 2.5 => realistic horizontal blur proportional to |yaw_rate|
-    brightness_jitter: float = 0.0  # e.g. 0.08 => +/-8% exposure jitter
-    gaussian_noise_std: float = 0.0  # e.g. 4.0 => subtle sensor grain
-    black_frame_prob: float = 0.0  # Probability of emitting a corrupted all-black frame
-    roll_jitter_deg: float = 0.0  # Subtle mat ripple / bump roll jitter
+    lens_blur_sigma: float = 0.55    # Matches real 640x360 RTSP road Laplacian variance (~350-450 vs ~1380 sharp)
+    motion_blur_scale: float = 1.5   # Horizontal turn blur proportional to |yaw_rate|
+    brightness_jitter: float = 0.02  # Subtle +/-2% auto-exposure flicker
+    gaussian_noise_std: float = 2.0  # Subtle CMOS/H.264 grain
+    black_frame_prob: float = 0.0    # Probability of emitting a corrupted all-black frame
+    roll_jitter_deg: float = 0.0     # Subtle mat ripple / bump roll jitter
 
 
 class FpvRenderer:
@@ -156,6 +157,9 @@ class FpvRenderer:
             return np.zeros_like(img)
 
         out = img
+        if self.noise.lens_blur_sigma > 0.0:
+            out = cv2.GaussianBlur(out, (0, 0), sigmaX=self.noise.lens_blur_sigma, sigmaY=self.noise.lens_blur_sigma)
+
         if self.noise.motion_blur_scale > 0.0:
             ksize = int(round(abs(yaw_rate_rps) * self.noise.motion_blur_scale))
             if ksize >= 3:

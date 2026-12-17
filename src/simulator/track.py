@@ -153,17 +153,48 @@ class Track:
         self.mat_height_px = int(math.ceil((self.y_max - self.y_min) * self.ppm))
 
         self._mat_cache: dict[TrackTheme, np.ndarray] = {}
+        self._world_scale: float = 1.0
+
+    def apply_world_scale(self, scale: float) -> None:
+        """Uniformly scale track geometry into true 1:1 physical meters while keeping mat textures proportional."""
+        s = float(scale)
+        if s <= 0.0 or abs(s - 1.0) < 1e-6:
+            return
+        # Pre-cache or lazily render using inverse scale inside get_mat_image(); simplest is to scale metrics
+        # and adjust ppm inversely so (x - x_min) * ppm maps identically to mat pixel coordinates.
+        self._render_ppm = getattr(self, "_render_ppm", self.ppm)
+        self._world_scale *= s
+        self.road_width_m *= s
+        self.half_road_width_m *= s
+        self.mat_margin_m *= s
+        self.dash_length_m *= s
+        self.dash_gap_m *= s
+        self.points = self.points * s
+        self.arc_lengths = self.arc_lengths * s
+        self.total_length_m *= s
+        self.curvatures = self.curvatures / s
+        self.x_min *= s
+        self.x_max *= s
+        self.y_min *= s
+        self.y_max *= s
+        self.ppm = self.ppm / s
 
     @classmethod
-    def from_yaml(cls, path: str | Path, theme: TrackTheme = "dark_mat") -> Track:
-        """Load a Track definition from a YAML config file."""
+    def from_yaml(
+        cls,
+        path: str | Path,
+        theme: TrackTheme = "dark_mat",
+        target_road_width_m: float | None = 0.14,
+    ) -> Track:
+        """Load a Track definition from a YAML config file, scaled to true 1:1 physical road width (default 14 cm)."""
         cfg_path = Path(path)
         with cfg_path.open("r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
-        return cls(
+        raw_road_w = float(data.get("road_width_m", 0.42))
+        track = cls(
             name=str(data.get("name", cfg_path.stem)),
             waypoints=np.asarray(data["waypoints"], dtype=np.float64),
-            road_width_m=float(data.get("road_width_m", 0.42)),
+            road_width_m=raw_road_w,
             mat_margin_m=float(data.get("mat_margin_m", 0.55)),
             pixels_per_meter=int(data.get("pixels_per_meter", 450)),
             dash_length_m=float(data.get("dash_length_m", 0.08)),
@@ -173,6 +204,11 @@ class Track:
             mat_style=str(data.get("mat_style", "classic")),  # type: ignore[arg-type]
             decorations=data.get("decorations") or {},
         )
+        if target_road_width_m is not None and raw_road_w > 1e-6 and abs(raw_road_w - target_road_width_m) > 1e-4:
+            # Render the initial mat texture at author coordinates first so all artwork/curbs/lines
+            # stay proportional, then apply uniform metric scaling via `world_scale`.
+            track.apply_world_scale(float(target_road_width_m) / raw_road_w)
+        return track
 
     def start_pose(self) -> tuple[float, float, float]:
         """Return (x, y, heading_rad) at the start line (s = 0)."""
@@ -218,18 +254,26 @@ class Track:
         """Return (and cache) the high-resolution top-down BGR mat texture for the given theme."""
         selected = theme or self.theme
         if selected not in self._mat_cache:
-            if selected == "dark_mat":
-                self._mat_cache[selected] = self._render_dark_mat()
-            elif selected == "pink_board":
-                self._mat_cache[selected] = self._render_drawn_board(
-                    board_bgr=(123, 76, 145), line_bgr=(30, 10, 32)
-                )
-            elif selected == "white_board":
-                self._mat_cache[selected] = self._render_drawn_board(
-                    board_bgr=(232, 232, 232), line_bgr=(28, 28, 28)
-                )
-            else:
-                raise ValueError(f"Unsupported theme {selected!r}")
+            # Render in unscaled author coordinates so artwork/decorations/curbs stay strictly proportional
+            saved_scale = self._world_scale
+            if abs(saved_scale - 1.0) > 1e-6:
+                self.apply_world_scale(1.0 / saved_scale)
+            try:
+                if selected == "dark_mat":
+                    self._mat_cache[selected] = self._render_dark_mat()
+                elif selected == "pink_board":
+                    self._mat_cache[selected] = self._render_drawn_board(
+                        board_bgr=(123, 76, 145), line_bgr=(30, 10, 32)
+                    )
+                elif selected == "white_board":
+                    self._mat_cache[selected] = self._render_drawn_board(
+                        board_bgr=(232, 232, 232), line_bgr=(28, 28, 28)
+                    )
+                else:
+                    raise ValueError(f"Unsupported theme {selected!r}")
+            finally:
+                if abs(saved_scale - 1.0) > 1e-6:
+                    self.apply_world_scale(saved_scale)
         return self._mat_cache[selected]
 
     def floor_border_bgr(self, theme: TrackTheme | None = None) -> tuple[int, int, int]:
@@ -488,6 +532,8 @@ class Track:
         car_y: float,
         car_heading: float,
         size: int = 360,
+        car_length_m: float = 0.065,
+        car_width_m: float = 0.03,
     ) -> np.ndarray:
         """Render a compact top-down debug/minimap view with car pose indicator."""
         mat = self.get_mat_image()
@@ -501,16 +547,19 @@ class Track:
         oy = (size - new_h) // 2
         canvas[oy : oy + new_h, ox : ox + new_w] = resized
 
-        # Draw car arrow in top-down space
+        # Draw car footprint / arrow scaled to physical car dimensions (with minimum visibility floor)
         u_m, v_m = self.world_to_mat_px(car_x, car_y)
         cx = ox + u_m * scale
         cy = oy + v_m * scale
         fwd = np.array([math.cos(car_heading), math.sin(car_heading)])
         right = np.array([-math.sin(car_heading), math.cos(car_heading)])
 
-        nose = np.array([cx, cy]) + fwd * 12.0
-        rear_l = np.array([cx, cy]) - fwd * 8.0 - right * 6.0
-        rear_r = np.array([cx, cy]) - fwd * 8.0 + right * 6.0
+        px_per_m = self.ppm * scale
+        half_l = max(8.0, 0.5 * car_length_m * px_per_m)
+        half_w = max(5.0, 0.5 * car_width_m * px_per_m)
+        nose = np.array([cx, cy]) + fwd * half_l
+        rear_l = np.array([cx, cy]) - fwd * (half_l * 0.85) - right * half_w
+        rear_r = np.array([cx, cy]) - fwd * (half_l * 0.85) + right * half_w
         tri = np.round(np.vstack([nose, rear_l, rear_r])).astype(np.int32)
         cv2.fillConvexPoly(canvas, tri, (0, 220, 255), lineType=cv2.LINE_AA)
         cv2.polylines(canvas, [tri], isClosed=True, color=(20, 20, 20), thickness=1, lineType=cv2.LINE_AA)
