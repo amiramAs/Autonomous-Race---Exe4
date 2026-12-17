@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -102,6 +102,12 @@ class PurePursuitController(Controller):
         if self._cmd_history:
             last_dt, _ = self._cmd_history[-1]
             self._cmd_history[-1] = (last_dt, cmd)
+
+    def set_delay_compensation(self, delay_s: float) -> None:
+        """Update delay_compensation_s live (e.g. after startup pulse measurement) and clear history."""
+        clamped = max(0.0, min(1.0, float(delay_s)))
+        self.config = replace(self.config, delay_compensation_s=clamped)
+        self._cmd_history.clear()
 
     def _predict_pose_over_delay(self) -> tuple[float, float, float]:
         """Roll forward kinematic bicycle pose (ds_forward, dl_right, dyaw_cw) over in-flight commands.

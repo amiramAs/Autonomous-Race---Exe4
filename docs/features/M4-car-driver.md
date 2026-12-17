@@ -43,4 +43,7 @@
 - **Web App & Simulator Responsiveness (`src/app/`, `src/simulator/physics.py`)**:
   - Immediate zero-ramp UDP dispatch inside `set_manual_input()` for `REAL • MANUAL` mode, plus resilient RTSP hiccup recovery/auto-reconnect in `_loop_real_car()`.
   - Added live **Simulated Delay (`sim_delay_ms`: `100–1000 ms`, default `400 ms`)** slider and presets to the Web Simulator UI (`CarPhysics.set_command_latency_steps()`).
-- **Tests**: `pytest tests/test_car.py tests/test_app.py -v` -> **`19 passed`**.
+  - **Auto-Delay Startup Pulse (`measure_startup_delay_s`)**: Automatically runs one short forward pulse at the start of every real-car autonomous run (toggleable via `Auto-Measure Delay on Start`, default ON) and dynamically adapts `PurePursuitController`'s delay-compensation buffer (`delay_compensation_s` / frame count) to the active car.
+  - **Web Steering Calibration & Per-Car Presets (`configs/cars/*.yaml`)**: Interactive steering byte tester (`POST /api/car/calibration/test`, motor stays at neutral `0x80`), one-click Left / Center / Right limit capture + Invert toggle, and named preset save/load selector (`POST /api/car/calibration/save`) for rotating lab cars.
+  - **Default Recording ON for Real Car Mode**: Switching Web UI to `Real Car` automatically enables session recording (`original.mp4`, `overlay.mp4`, `commands.csv`).
+- **Tests**: `pytest tests/test_car.py tests/test_app.py -v` -> **`22 passed`**.

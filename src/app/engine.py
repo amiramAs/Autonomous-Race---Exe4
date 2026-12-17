@@ -10,9 +10,10 @@ Unifies Simulator, Real Car, and Recording (Passive) modes behind one engine wit
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -23,8 +24,9 @@ import yaml
 
 from src.autonomy import ContrastLanePerception, PurePursuitController
 from src.car.actuator import WifiCarActuator
-from src.car.calibration import CarCalibration, load_car_calibration
-from src.car.protocol import CarProtocolConfig
+from src.car.calibration import CarCalibration, load_car_calibration, save_car_calibration
+from src.car.measure_delay import measure_startup_delay_s
+from src.car.protocol import CarProtocolConfig, build_udp_packet
 from src.car.video_source import RtspVideoSource
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
@@ -57,6 +59,7 @@ class SessionConfig:
     manual_target_speed: float = 60.0
     car_config_path: str = "configs/car_calibration.yaml"
     car_dry_run: bool = False
+    auto_delay_calibration: bool = True
     sim_fps: float = 25.0
     sim_delay_ms: int = 400
 
@@ -88,6 +91,8 @@ class TelemetrySnapshot:
     lateral_offset: float | None = None
     speed_mps: float | None = None
     is_off_track: bool = False
+    measured_delay_ms: float | None = None
+    delay_frames: int | None = None
 
 
 def _encode_jpeg(image: np.ndarray, quality: int = 82) -> bytes:
@@ -247,8 +252,155 @@ class AppSessionManager:
             return load_car_calibration(cfg_path)
         return CarCalibration(protocol=CarProtocolConfig())
 
+    def _discover_car_presets(self) -> list[dict[str, str]]:
+        """Discover default car calibration plus named presets in configs/cars/*.yaml."""
+        presets: list[dict[str, str]] = [
+            {
+                "id": "default",
+                "name": "Default (car_calibration)",
+                "path": "configs/car_calibration.yaml",
+            }
+        ]
+        cars_dir = self.project_root / "configs" / "cars"
+        if cars_dir.exists():
+            for p in sorted(cars_dir.glob("*.yaml")):
+                presets.append(
+                    {
+                        "id": p.stem,
+                        "name": p.stem,
+                        "path": self._to_rel_posix(p),
+                    }
+                )
+        return presets
+
+    @staticmethod
+    def _serialize_calibration(cal: CarCalibration, path_str: str) -> dict[str, Any]:
+        p = cal.protocol
+        return {
+            "path": path_str,
+            "car_ip": p.car_ip,
+            "control_port": p.control_port,
+            "rtsp_url": p.rtsp_url,
+            "speed_scale": cal.speed_scale,
+            "steering_center": p.steering_center,
+            "steering_min": p.steering_min,
+            "steering_max": p.steering_max,
+            "invert_steering": p.invert_steering,
+            "throttle_stop": p.throttle_stop,
+            "throttle_min_forward": p.throttle_min_forward,
+            "throttle_max_forward": p.throttle_max_forward,
+        }
+
+    def get_car_calibration(self) -> dict[str, Any]:
+        """Return active physical car calibration fields and available presets."""
+        with self._lock:
+            cal_path = self._config.car_config_path
+        cal = self._load_calibration(cal_path)
+        return {
+            "calibration": self._serialize_calibration(cal, cal_path),
+            "car_presets": self._discover_car_presets(),
+        }
+
+    def test_car_steering(self, steer_byte: int, *, send_udp: bool = True) -> dict[str, Any]:
+        """Safely transmit a steering-only (neutral throttle 0x80) UDP test packet to the physical car."""
+        clamped_steer = max(0, min(255, int(steer_byte)))
+        with self._lock:
+            running = self._worker is not None and self._worker.is_alive()
+            if running and self._config.source_mode == "real" and self._config.drive_mode == "autonomous":
+                raise RuntimeError("Stop autonomous driving before calibrating steering.")
+            cal_path = self._config.car_config_path
+            dry_run = self._config.car_dry_run
+            active_actuator = self._active_actuator
+
+        cal = self._load_calibration(cal_path)
+        pkt = build_udp_packet(clamped_steer, cal.protocol.throttle_stop, cal.protocol)
+
+        if send_udp and not dry_run:
+            if isinstance(active_actuator, WifiCarActuator):
+                with active_actuator._lock:
+                    active_actuator._latest_packet = pkt
+                active_actuator._transmit(pkt)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    addr = (cal.protocol.car_ip, cal.protocol.control_port)
+                    for i in range(3):
+                        sock.sendto(pkt, addr)
+                        if i < 2:
+                            time.sleep(0.01)
+                except OSError:
+                    pass
+                finally:
+                    sock.close()
+
+        return {
+            "ok": True,
+            "steer_byte": clamped_steer,
+            "throttle_byte": cal.protocol.throttle_stop,
+            "packet_hex": pkt.hex(" "),
+        }
+
+    def save_car_calibration_preset(
+        self,
+        *,
+        preset_name: str | None = None,
+        steering_center: int,
+        steering_min: int,
+        steering_max: int,
+        invert_steering: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and persist steering calibration to a named preset (configs/cars/<name>.yaml) or active file."""
+        s_min = max(0, min(255, int(steering_min)))
+        s_max = max(0, min(255, int(steering_max)))
+        s_center = max(0, min(255, int(steering_center)))
+        if s_min >= s_max:
+            raise ValueError(f"steering_min ({s_min}) must be less than steering_max ({s_max}).")
+
+        with self._lock:
+            curr_path_str = self._config.car_config_path
+
+        base_cal = self._load_calibration(curr_path_str)
+        updated_proto = replace(
+            base_cal.protocol,
+            steering_center=s_center,
+            steering_min=s_min,
+            steering_max=s_max,
+            invert_steering=bool(invert_steering),
+        )
+        updated_cal = CarCalibration(protocol=updated_proto, speed_scale=base_cal.speed_scale)
+
+        raw_name = (preset_name or "").strip()
+        if raw_name:
+            safe_name = "".join(c if (c.isalnum() or c in "-_") else "_" for c in raw_name).strip("_")
+            if not safe_name:
+                raise ValueError("Preset name must contain letters or digits.")
+            if safe_name.lower() == "default":
+                out_path = self.project_root / "configs" / "car_calibration.yaml"
+            else:
+                out_path = self.project_root / "configs" / "cars" / f"{safe_name}.yaml"
+        else:
+            out_path = self._resolve_path(curr_path_str)
+
+        save_car_calibration(out_path, updated_cal)
+        rel_path = self._to_rel_posix(out_path)
+
+        with self._lock:
+            self._config.car_config_path = rel_path
+            if self._active_calibration is not None:
+                self._active_calibration = updated_cal
+            if isinstance(self._active_actuator, WifiCarActuator):
+                self._active_actuator.config = updated_proto
+
+        return {
+            "ok": True,
+            "path": rel_path,
+            "calibration": self._serialize_calibration(updated_cal, rel_path),
+            "options": self.get_options(),
+            "status": self.get_status(),
+        }
+
     def get_options(self) -> dict[str, Any]:
-        """Return selectable tracks, themes, recorded videos, and car calibration info."""
+        """Return selectable tracks, themes, recorded videos, and car calibration presets."""
         with self._lock:
             cal_path = self._config.car_config_path
         cal = self._load_calibration(cal_path)
@@ -258,13 +410,8 @@ class AppSessionManager:
             "tracks": self._discover_tracks(),
             "themes": list(SUPPORTED_THEMES),
             "videos": self._discover_videos(),
-            "calibration": {
-                "path": cal_path,
-                "car_ip": cal.protocol.car_ip,
-                "control_port": cal.protocol.control_port,
-                "rtsp_url": cal.protocol.rtsp_url,
-                "speed_scale": cal.speed_scale,
-            },
+            "car_presets": self._discover_car_presets(),
+            "calibration": self._serialize_calibration(cal, cal_path),
         }
 
     def get_status(self) -> dict[str, Any]:
@@ -316,6 +463,9 @@ class AppSessionManager:
                     raise ValueError(f"Unsupported source_mode: {mode!r}")
                 if mode != cfg.source_mode:
                     cfg.source_mode = mode  # type: ignore[assignment]
+                    # Default recording ON when entering Real Car mode, OFF when leaving (unless explicitly set)
+                    if "record_enabled" not in updates or updates["record_enabled"] is None:
+                        cfg.record_enabled = mode == "real"
                     if running:
                         must_stop_running = True
 
@@ -372,7 +522,14 @@ class AppSessionManager:
                 cfg.manual_target_speed = max(10.0, min(100.0, val))
 
             if "car_config_path" in updates and updates["car_config_path"] is not None:
-                cfg.car_config_path = str(updates["car_config_path"]).strip() or "configs/car_calibration.yaml"
+                new_cal_path = str(updates["car_config_path"]).strip() or "configs/car_calibration.yaml"
+                if new_cal_path != cfg.car_config_path:
+                    cfg.car_config_path = new_cal_path
+                    if running and cfg.source_mode == "real":
+                        new_cal = self._load_calibration(new_cal_path)
+                        self._active_calibration = new_cal
+                        if isinstance(self._active_actuator, WifiCarActuator):
+                            self._active_actuator.config = new_cal.protocol
 
             if "car_dry_run" in updates and updates["car_dry_run"] is not None:
                 dry = bool(updates["car_dry_run"])
@@ -380,6 +537,9 @@ class AppSessionManager:
                     cfg.car_dry_run = dry
                     if running and cfg.source_mode == "real":
                         must_stop_running = True
+
+            if "auto_delay_calibration" in updates and updates["auto_delay_calibration"] is not None:
+                cfg.auto_delay_calibration = bool(updates["auto_delay_calibration"])
 
             if "sim_fps" in updates and updates["sim_fps"] is not None:
                 cfg.sim_fps = max(5.0, min(60.0, float(updates["sim_fps"])))
@@ -777,6 +937,8 @@ class AppSessionManager:
         with self._lock:
             self._active_actuator = actuator
             self._active_calibration = cal
+            init_drive_mode = self._config.drive_mode
+            want_auto_delay = self._config.auto_delay_calibration
 
         consecutive_timeouts = 0
         reconnect_attempts = 0
@@ -784,6 +946,42 @@ class AppSessionManager:
             with source, actuator:
                 dt = 1.0 / max(source.fps, 1.0)
                 ema_fps = source.fps
+
+                # Optional single-pulse end-to-end delay calibration at start of real autonomous run
+                if init_drive_mode == "autonomous" and not dry_run and want_auto_delay and not self._stop_event.is_set():
+                    def _show_delay_cal_frame(cal_frame: Frame, banner: str) -> None:
+                        ovl = overlay.render(
+                            cal_frame,
+                            LaneState(is_valid=True, confidence=1.0),
+                            ControlCommand.stop(),
+                            measured_fps=source.fps,
+                            mode=banner,
+                            elapsed_time=cal_frame.timestamp,
+                        )
+                        self._publish_jpeg(_encode_jpeg(_resize_to_height(ovl, self.video_display_height)))
+
+                    measured_s = measure_startup_delay_s(
+                        source,
+                        actuator,
+                        pulse_speed=85.0,
+                        stop_event=self._stop_event,
+                        on_frame=_show_delay_cal_frame,
+                    )
+                    if measured_s is not None:
+                        if hasattr(controller, "set_delay_compensation"):
+                            controller.set_delay_compensation(measured_s)
+                        delay_ms = round(measured_s * 1000.0, 1)
+                        d_frames = max(1, int(round(measured_s * source.fps)))
+                        with self._lock:
+                            self._telemetry.measured_delay_ms = delay_ms
+                            self._telemetry.delay_frames = d_frames
+                        print(f"[AutoDelay] Measured E2E delay = {delay_ms:.0f} ms (~{d_frames} frames at {source.fps:.1f} FPS)")
+                    else:
+                        default_d = getattr(getattr(controller, "config", None), "delay_compensation_s", 0.40)
+                        d_frames = max(1, int(round(float(default_d) * source.fps)))
+                        with self._lock:
+                            self._telemetry.measured_delay_ms = round(float(default_d) * 1000.0, 1)
+                            self._telemetry.delay_frames = d_frames
 
                 while not self._stop_event.is_set():
                     t0 = time.perf_counter()
@@ -846,7 +1044,9 @@ class AppSessionManager:
                         )
                         manual_wheel, manual_speed = raw_cmd.wheel, raw_cmd.speed
 
-                    cmd = cal.scale_command(raw_cmd)
+                    with self._lock:
+                        active_cal = self._active_calibration or cal
+                    cmd = active_cal.scale_command(raw_cmd)
                     if drive_mode == "autonomous" and hasattr(controller, "notify_executed_command"):
                         controller.notify_executed_command(cmd)
                     actuator.send(cmd)
@@ -984,6 +1184,8 @@ class AppSessionManager:
         gt: GroundTruth | None = None,
     ) -> None:
         with self._lock:
+            prev_delay_ms = self._telemetry.measured_delay_ms
+            prev_delay_frames = self._telemetry.delay_frames
             self._telemetry = TelemetrySnapshot(
                 fps=round(fps, 1),
                 frame_id=frame.frame_id,
@@ -997,5 +1199,7 @@ class AppSessionManager:
                 lateral_offset=round(gt.lateral_offset, 3) if gt is not None else round(state.lateral_offset, 3),
                 speed_mps=round(gt.speed, 2) if gt is not None else None,
                 is_off_track=bool(gt.is_off_track) if gt is not None else False,
+                measured_delay_ms=prev_delay_ms,
+                delay_frames=prev_delay_frames,
             )
 

@@ -26,7 +26,9 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import shutil
+import threading
 import time
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -36,7 +38,8 @@ from src.car.calibration import CarCalibration, load_car_calibration
 from src.car.protocol import CarProtocolConfig
 from src.car.video_source import VALID_RTSP_BACKENDS, VALID_RTSP_TRANSPORTS, RtspVideoSource
 from src.core.display import enable_high_dpi
-from src.core.models import ControlCommand
+from src.core.interfaces import CarActuator, VideoSource
+from src.core.models import ControlCommand, Frame
 
 WINDOW_NAME = "Autonomous Race - Latency & Delay Measurement"
 PANEL_W = 560
@@ -89,6 +92,84 @@ class MotionSpikeDetector:
     def is_motion_detected(self, frame_diff: float) -> bool:
         """Return True when frame_diff exceeds the stationary noise threshold."""
         return float(frame_diff) >= self.threshold
+
+
+def measure_startup_delay_s(
+    source: VideoSource,
+    actuator: CarActuator,
+    *,
+    pulse_speed: float = 85.0,
+    baseline_frames: int = 6,
+    max_wait_s: float = 0.85,
+    settle_frames: int = 4,
+    min_delay_s: float = 0.12,
+    max_delay_s: float = 0.75,
+    stop_event: threading.Event | None = None,
+    on_frame: Callable[[Frame, str], None] | None = None,
+) -> float | None:
+    """Measure real-car end-to-end loop delay via a single brief startup pulse.
+
+    1. Stops the car and collects `baseline_frames` stationary frames to learn sensor noise.
+    2. Fires one short forward pulse at `t_send` and watches for the first moving frame at `t_seen`.
+    3. Immediately stops the car, lets it settle briefly, and returns clamped `(t_seen - t_send)` in seconds,
+       or `None` if no motion was detected before `max_wait_s` or `stop_event` was triggered.
+    """
+    detector = MotionSpikeDetector(baseline_window=max(6, baseline_frames), min_abs_diff=3.0, sigma_multiplier=4.5)
+    actuator.stop()
+    prev_img: np.ndarray | None = None
+
+    # 1. Stationary baseline
+    for _ in range(max(2, int(baseline_frames))):
+        if stop_event is not None and stop_event.is_set():
+            actuator.stop()
+            return None
+        frame = source.read()
+        if frame is None:
+            actuator.stop()
+            return None
+        if prev_img is not None:
+            detector.update_baseline(compute_frame_diff(prev_img, frame.image))
+        prev_img = frame.image
+        if on_frame is not None:
+            on_frame(frame, "DELAY CHECK: BASELINE...")
+
+    if prev_img is None:
+        return None
+
+    # 2. Single short forward pulse -> detect first moving frame
+    t_send = time.perf_counter()
+    measured_s: float | None = None
+    try:
+        actuator.send(ControlCommand(wheel=50.0, speed=max(20.0, min(100.0, float(pulse_speed)))))
+        while (time.perf_counter() - t_send) < max_wait_s:
+            if stop_event is not None and stop_event.is_set():
+                return None
+            frame = source.read()
+            if frame is None:
+                return None
+            diff = compute_frame_diff(prev_img, frame.image)
+            prev_img = frame.image
+            if on_frame is not None:
+                on_frame(frame, "DELAY CHECK: PULSE...")
+            if detector.is_motion_detected(diff):
+                raw_s = time.perf_counter() - t_send
+                measured_s = max(min_delay_s, min(max_delay_s, raw_s))
+                break
+    finally:
+        actuator.stop()
+
+    # 3. Brief settle while stopped so autonomous control begins cleanly
+    for _ in range(max(0, int(settle_frames))):
+        if stop_event is not None and stop_event.is_set():
+            break
+        frame = source.read()
+        if frame is None:
+            break
+        if on_frame is not None:
+            label = f"DELAY MEASURED: {int(round(measured_s * 1000))}ms" if measured_s is not None else "DELAY: DEFAULT"
+            on_frame(frame, label)
+
+    return measured_s
 
 
 def _fit_frame_to_panel(image: np.ndarray, width: int = PANEL_W, height: int = PANEL_H) -> np.ndarray:

@@ -254,16 +254,23 @@ def test_recording_mode_playback_and_race_recorder_triplet(tmp_path: Path) -> No
         mgr.shutdown()
 
 
-def test_real_car_mode_manual_and_emergency_stop_failsafe() -> None:
+def test_real_car_mode_manual_and_emergency_stop_failsafe(tmp_path: Path) -> None:
     fake_source = _FakeVideoSource(max_frames=None, fps=30.0)
     mock_actuator = _MockActuator()
 
     mgr = AppSessionManager(
+        project_root=tmp_path,
         real_source_factory=lambda _cal: fake_source,
         real_actuator_factory=lambda _cal, _dry: mock_actuator,
         manual_timeout_s=0.5,
     )
     try:
+        # Switching to Real Car defaults record_enabled=True; switching back to sim resets it to False
+        st_real = mgr.update_settings({"source_mode": "real"})
+        assert st_real["config"]["record_enabled"] is True
+        st_sim = mgr.update_settings({"source_mode": "sim"})
+        assert st_sim["config"]["record_enabled"] is False
+
         mgr.start(
             {
                 "source_mode": "real",
@@ -272,6 +279,7 @@ def test_real_car_mode_manual_and_emergency_stop_failsafe() -> None:
                 "manual_target_speed": 80.0,
             }
         )
+        assert mgr.get_status()["config"]["record_enabled"] is True
         assert _wait_until(lambda: len(mock_actuator.commands) >= 2)
 
         mgr.set_manual_input(forward=True, left=True)
@@ -287,16 +295,24 @@ def test_real_car_mode_manual_and_emergency_stop_failsafe() -> None:
         mgr.shutdown()
 
 
-def test_real_car_disconnect_triggers_failsafe_stop() -> None:
+def test_real_car_disconnect_triggers_failsafe_stop(tmp_path: Path) -> None:
     fake_source = _FakeVideoSource(max_frames=2, fps=30.0)
     mock_actuator = _MockActuator()
 
     mgr = AppSessionManager(
+        project_root=tmp_path,
         real_source_factory=lambda _cal: fake_source,
         real_actuator_factory=lambda _cal, _dry: mock_actuator,
     )
     try:
-        mgr.start({"source_mode": "real", "drive_mode": "autonomous"})
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "autonomous",
+                "auto_delay_calibration": False,
+                "record_enabled": False,
+            }
+        )
         assert _wait_until(lambda: not mgr.get_status()["running"], timeout=3.0)
         st = mgr.get_status()
         assert st["state"] == "error"
@@ -304,6 +320,120 @@ def test_real_car_disconnect_triggers_failsafe_stop() -> None:
         assert mock_actuator.stop_calls >= 1
     finally:
         mgr.shutdown()
+
+
+def test_real_car_auto_delay_pulse_updates_controller_and_telemetry(tmp_path: Path) -> None:
+    base = np.full((180, 320, 3), (50, 50, 54), dtype=np.uint8)
+    cv2.rectangle(base, (90, 40), (230, 150), (235, 235, 235), -1)
+    moved = np.roll(base, shift=24, axis=1)
+
+    class _PulseVideoSource(_FakeVideoSource):
+        def __init__(self) -> None:
+            super().__init__(max_frames=None, fps=25.0)
+            self.pulse_fid: int | None = None
+
+        def read(self) -> Frame | None:
+            time.sleep(0.02)
+            img = moved if (self.pulse_fid is not None and self._fid >= self.pulse_fid + 3) else base
+            fid = self._fid
+            self._fid += 1
+            return Frame(image=img.copy(), frame_id=fid, timestamp=fid / self._fps, fps=self._fps)
+
+    src = _PulseVideoSource()
+
+    class _PulseMockActuator(_MockActuator):
+        def send(self, command: ControlCommand) -> None:
+            super().send(command)
+            if command.speed > 0.0 and src.pulse_fid is None:
+                src.pulse_fid = src._fid
+
+    act = _PulseMockActuator()
+    created_controllers = []
+
+    from src.autonomy import PurePursuitController
+
+    def _ctrl_factory() -> PurePursuitController:
+        c = PurePursuitController()
+        created_controllers.append(c)
+        return c
+
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: src,
+        real_actuator_factory=lambda _cal, _dry: act,
+        controller_factory=_ctrl_factory,
+    )
+    try:
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "autonomous",
+                "auto_delay_calibration": True,
+                "record_enabled": False,
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["measured_delay_ms"] is not None, timeout=4.0)
+        tel = mgr.get_status()["telemetry"]
+        assert 120.0 <= tel["measured_delay_ms"] <= 750.0
+        assert tel["delay_frames"] >= 3
+        assert created_controllers
+        assert created_controllers[0].config.delay_compensation_s == round(tel["measured_delay_ms"] / 1000.0, 4) or (
+            abs(created_controllers[0].config.delay_compensation_s - tel["measured_delay_ms"] / 1000.0) < 0.01
+        )
+    finally:
+        mgr.shutdown()
+
+
+def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) -> None:
+    mgr = AppSessionManager(project_root=tmp_path)
+    mgr.update_settings({"car_dry_run": True})
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        cal_res = client.get("/api/car/calibration")
+        assert cal_res.status_code == 200
+        assert cal_res.json()["calibration"]["steering_center"] == 128
+
+        # Steering-only test packet keeps throttle safely at neutral 0x80
+        test_res = client.post("/api/car/calibration/test", json={"steer_byte": 152})
+        assert test_res.status_code == 200
+        assert test_res.json()["steer_byte"] == 152
+        assert test_res.json()["throttle_byte"] == 0x80
+
+        # Invalid min >= max rejected cleanly
+        bad_res = client.post(
+            "/api/car/calibration/save",
+            json={"preset_name": "bad", "steering_center": 128, "steering_min": 180, "steering_max": 100},
+        )
+        assert bad_res.status_code == 400
+
+        # Save named preset -> persists YAML and appears in selectable car_presets
+        save_res = client.post(
+            "/api/car/calibration/save",
+            json={
+                "preset_name": "car_blue",
+                "steering_center": 124,
+                "steering_min": 72,
+                "steering_max": 184,
+                "invert_steering": True,
+            },
+        )
+        assert save_res.status_code == 200
+        body = save_res.json()
+        assert body["path"] == "configs/cars/car_blue.yaml"
+        assert (tmp_path / "configs" / "cars" / "car_blue.yaml").exists()
+        assert body["calibration"]["steering_center"] == 124
+        assert body["calibration"]["steering_min"] == 72
+        assert body["calibration"]["steering_max"] == 184
+        assert body["calibration"]["invert_steering"] is True
+
+        preset_ids = [p["id"] for p in body["options"]["car_presets"]]
+        assert "car_blue" in preset_ids
+
+        # Reloading via GET /api/car/calibration returns the active saved preset
+        reloaded = client.get("/api/car/calibration").json()["calibration"]
+        assert reloaded["steering_center"] == 124
+        assert reloaded["invert_steering"] is True
 
 
 def test_missing_video_file_reports_clean_error() -> None:

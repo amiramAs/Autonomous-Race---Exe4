@@ -19,6 +19,7 @@ import cv2
 from src.autonomy import ContrastLanePerception, PurePursuitController
 from src.car.actuator import WifiCarActuator
 from src.car.calibration import CarCalibration, load_car_calibration
+from src.car.measure_delay import measure_startup_delay_s
 from src.car.protocol import CarProtocolConfig
 from src.car.video_source import RtspVideoSource
 from src.core.display import enable_high_dpi
@@ -56,6 +57,7 @@ class RealCarRunner:
         show: bool = True,
         display_height: int = 540,
         max_frames: int | None = None,
+        auto_delay_calibration: bool = True,
     ) -> int:
         """Run the closed-loop real-car pipeline with automatic fail-safe stop on exit or stream loss."""
         self.controller.reset()
@@ -64,6 +66,7 @@ class RealCarRunner:
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
 
         frames_processed = 0
+        delay_calibrated = False
         recorder: RaceRecorder | None = None
         try:
             with self.source, self.actuator:
@@ -74,6 +77,13 @@ class RealCarRunner:
                     recorder.open()
 
                 while max_frames is None or frames_processed < max_frames:
+                    if armed and auto_delay_calibration and not delay_calibrated and not getattr(self.actuator, "dry_run", False):
+                        delay_calibrated = True
+                        measured_s = measure_startup_delay_s(self.source, self.actuator, pulse_speed=85.0)
+                        if measured_s is not None and hasattr(self.controller, "set_delay_compensation"):
+                            self.controller.set_delay_compensation(measured_s)
+                            d_frames = max(1, int(round(measured_s * self.source.fps)))
+                            print(f"[AutoDelay] Measured {measured_s * 1000:.0f} ms (~{d_frames} frames)")
                     t0 = time.perf_counter()
                     frame = self.source.read()
                     if frame is None:
@@ -154,6 +164,7 @@ def main() -> None:
     parser.add_argument("--output", default=None, help="Optional directory to save original.mp4, overlay.mp4, commands.csv.")
     parser.add_argument("--armed", action="store_true", help="Start driving immediately (default starts in safe STANDBY).")
     parser.add_argument("--dry-run", action="store_true", help="Do not transmit UDP packets (safe video/CV check).")
+    parser.add_argument("--no-auto-delay", action="store_true", help="Skip the 1-pulse startup delay calibration.")
     parser.add_argument("--no-show", action="store_true", help="Disable live preview window.")
     args = parser.parse_args()
 
@@ -173,7 +184,12 @@ def main() -> None:
         actuator=WifiCarActuator(proto, dry_run=args.dry_run),
         speed_scale=speed_scale,
     )
-    count = runner.run(armed=args.armed, output_dir=args.output, show=not args.no_show)
+    count = runner.run(
+        armed=args.armed,
+        output_dir=args.output,
+        show=not args.no_show,
+        auto_delay_calibration=not args.no_auto_delay,
+    )
     print(f"RealCarRunner exited safely after {count} frame(s).")
 
 

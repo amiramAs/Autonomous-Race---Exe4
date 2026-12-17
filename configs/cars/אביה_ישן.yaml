@@ -1,0 +1,26 @@
+network:
+  car_ip: 172.16.11.1
+  control_port: 23458
+  rtsp_url: rtsp://172.16.11.1/live/ch00_1
+protocol:
+  base_packet_hex: ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99
+  steering_offset: 9
+  throttle_offset: 10
+  checksum_offset: 14
+  checksum_input_offsets:
+  - 9
+  - 10
+  - 11
+  heartbeat_hz: 20.0
+  stop_burst_count: 3
+steering:
+  center: 128
+  min: 58
+  max: 202
+  invert: false
+throttle:
+  stop: 128
+  min_forward: 134
+  max_forward: 160
+  invert: false
+  speed_scale: 0.7

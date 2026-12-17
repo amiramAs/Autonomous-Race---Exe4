@@ -216,10 +216,29 @@
 
       <!-- Real Car Settings -->
       <div class="card hidden" id="panelReal">
-        <h2>Physical RC Car</h2>
-        <div class="info-box" id="carCalInfo">
+        <div class="card-header-row">
+          <h2>Physical RC Car</h2>
+          <button class="btn btn-xs btn-secondary" id="btnRefreshCarPresets" type="button">Refresh</button>
+        </div>
+
+        <label class="field-label" for="carPresetSelect">Car Preset</label>
+        <select id="carPresetSelect" class="input-field"></select>
+
+        <div class="info-box mt-sm" id="carCalInfo">
           Loading calibration...
         </div>
+
+        <div class="toggle-row mt-sm">
+          <div>
+            <div class="toggle-title">Auto-Measure Delay on Start</div>
+            <div class="hint" id="autoDelayStatus">1 short wheel pulse sets delay buffer automatically</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleAutoDelay" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
         <div class="toggle-row mt-sm">
           <div>
             <div class="toggle-title">Dry-Run Mode</div>
@@ -229,6 +248,59 @@
             <input type="checkbox" id="toggleDryRun" />
             <span class="slider"></span>
           </label>
+        </div>
+
+        <!-- Interactive Steering Calibration & Preset Saver -->
+        <div class="cal-box mt-md" id="steerCalBox">
+          <div class="auto-speed-head">
+            <span class="toggle-title">Steering Calibration</span>
+            <strong class="auto-speed-val" id="calTestVal">128 (0x80)</strong>
+          </div>
+          <p class="hint">Moves front wheels only (motor stays OFF). Find Center, Left &amp; Right limits, then save a preset.</p>
+
+          <input type="range" id="calSteerRange" class="range-full mt-sm" min="32" max="224" step="1" value="128" />
+
+          <div class="cal-nudge-row mt-sm">
+            <button class="preset-btn" data-nudge="-4" type="button">-4</button>
+            <button class="preset-btn" data-nudge="-1" type="button">-1</button>
+            <button class="preset-btn" id="btnCalTestCenter" type="button">Center</button>
+            <button class="preset-btn" data-nudge="1" type="button">+1</button>
+            <button class="preset-btn" data-nudge="4" type="button">+4</button>
+          </div>
+
+          <div class="cal-capture-row mt-sm">
+            <button class="btn btn-xs btn-secondary" id="btnSetLeft" type="button">
+              Set Left (<span id="calMinVal">64</span>)
+            </button>
+            <button class="btn btn-xs btn-secondary" id="btnSetCenter" type="button">
+              Set Center (<span id="calCenterVal">128</span>)
+            </button>
+            <button class="btn btn-xs btn-secondary" id="btnSetRight" type="button">
+              Set Right (<span id="calMaxVal">192</span>)
+            </button>
+          </div>
+
+          <div class="toggle-row mt-sm">
+            <div>
+              <div class="toggle-title">Invert Steering</div>
+              <div class="hint">Swap left &amp; right direction</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="calInvertSteer" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="cal-save-row mt-sm">
+            <input
+              type="text"
+              id="calPresetName"
+              class="input-field"
+              placeholder="Preset name (e.g. car_01) or blank=update"
+            />
+            <button class="btn btn-xs btn-start" id="btnSaveCarPreset" type="button">Save</button>
+          </div>
+          <div class="cal-save-msg hidden" id="calSaveMsg"></div>
         </div>
       </div>
 

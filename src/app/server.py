@@ -33,8 +33,25 @@ class SettingsPayload(BaseModel):
     manual_target_speed: float | None = None
     car_config_path: str | None = None
     car_dry_run: bool | None = None
+    auto_delay_calibration: bool | None = None
     sim_fps: float | None = None
     sim_delay_ms: int | None = None
+
+
+class SteerTestPayload(BaseModel):
+    """Single safe steering-only (neutral throttle) byte test payload."""
+
+    steer_byte: int
+
+
+class CarCalibrationSavePayload(BaseModel):
+    """Save steering calibration to the active config or a new named preset."""
+
+    preset_name: str | None = None
+    steering_center: int
+    steering_min: int
+    steering_max: int
+    invert_steering: bool = False
 
 
 class ManualInputPayload(BaseModel):
@@ -112,6 +129,32 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
             right=payload.right,
         )
         return {"ok": True}
+
+    @app.get("/api/car/calibration")
+    async def get_car_calibration() -> dict[str, Any]:
+        return session_manager.get_car_calibration()
+
+    @app.post("/api/car/calibration/test")
+    async def test_car_steering(payload: SteerTestPayload) -> dict[str, Any]:
+        try:
+            return session_manager.test_car_steering(payload.steer_byte)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/car/calibration/save")
+    async def save_car_calibration(payload: CarCalibrationSavePayload) -> dict[str, Any]:
+        try:
+            return session_manager.save_car_calibration_preset(
+                preset_name=payload.preset_name,
+                steering_center=payload.steering_center,
+                steering_min=payload.steering_min,
+                steering_max=payload.steering_max,
+                invert_steering=payload.invert_steering,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/snapshot.jpg")
     async def snapshot() -> Response:

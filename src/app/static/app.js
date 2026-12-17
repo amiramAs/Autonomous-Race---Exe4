@@ -4,10 +4,11 @@
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    options: { tracks: [], themes: [], videos: [], calibration: {} },
+    options: { tracks: [], themes: [], videos: [], car_presets: [], calibration: {} },
     status: null,
     manual: { forward: false, brake: false, left: false, right: false },
     manualTimer: null,
+    calDraft: { testByte: 128, center: 128, min: 64, max: 192, invert: false },
   };
 
   // --- API Helpers ---
@@ -84,14 +85,66 @@
       if (prevVal) videoSelect.value = prevVal;
     }
 
-    // Real Car Calibration info
-    const cal = opts.calibration || {};
+    // Real Car Presets & Calibration info
+    const presetSelect = $("carPresetSelect");
+    const activeCalPath = opts.calibration?.path || state.status?.config?.car_config_path || "configs/car_calibration.yaml";
+    presetSelect.innerHTML = "";
+    for (const preset of opts.car_presets || []) {
+      const opt = document.createElement("option");
+      opt.value = preset.path;
+      opt.textContent = preset.name;
+      presetSelect.appendChild(opt);
+    }
+    if ([...presetSelect.options].some((o) => o.value === activeCalPath)) {
+      presetSelect.value = activeCalPath;
+    }
+
+    syncCalibrationDraft(opts.calibration || {});
+  }
+
+  function syncCalibrationDraft(cal) {
+    const center = Number(cal.steering_center ?? 128);
+    const minVal = Number(cal.steering_min ?? 64);
+    const maxVal = Number(cal.steering_max ?? 192);
+    const invert = Boolean(cal.invert_steering);
+    state.calDraft = {
+      testByte: center,
+      center,
+      min: minVal,
+      max: maxVal,
+      invert,
+    };
+    renderCalibrationDraft(cal);
+  }
+
+  function renderCalibrationDraft(calOverride = null) {
+    const cal = calOverride || state.options.calibration || {};
+    const d = state.calDraft;
+    const hex = d.testByte.toString(16).toUpperCase().padStart(2, "0");
+    $("calSteerRange").value = String(d.testByte);
+    $("calTestVal").textContent = `${d.testByte} (0x${hex})`;
+    $("calMinVal").textContent = String(d.min);
+    $("calCenterVal").textContent = String(d.center);
+    $("calMaxVal").textContent = String(d.max);
+    $("calInvertSteer").checked = Boolean(d.invert);
     $("carCalInfo").innerHTML = [
       `Config : ${cal.path || "configs/car_calibration.yaml"}`,
       `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
-      `RTSP   : ${cal.rtsp_url || "rtsp://172.16.11.1/live/ch00_1"}`,
+      `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
       `Scale  : ${Math.round((cal.speed_scale ?? 0.7) * 100)}% max throttle`,
     ].join("<br>");
+  }
+
+  async function sendSteerTestByte(byteVal) {
+    const clamped = Math.max(32, Math.min(224, Math.round(Number(byteVal))));
+    state.calDraft.testByte = clamped;
+    renderCalibrationDraft();
+    try {
+      await apiPost("/api/car/calibration/test", { steer_byte: clamped });
+      showError(null);
+    } catch (err) {
+      showError(err.message);
+    }
   }
 
   // --- Render Status & Telemetry ---
@@ -195,8 +248,21 @@
     // Sync checkboxes & inputs (avoid clobbering while user types)
     $("toggleOverlay").checked = Boolean(cfg.overlay_enabled);
     $("toggleDryRun").checked = Boolean(cfg.car_dry_run);
+    $("toggleAutoDelay").checked = cfg.auto_delay_calibration !== false;
     $("toggleLoopVideo").checked = Boolean(cfg.loop_video);
     $("toggleRecord").checked = Boolean(cfg.record_enabled);
+    if (tel.measured_delay_ms != null) {
+      const fTxt = tel.delay_frames != null ? ` (${tel.delay_frames} frames)` : "";
+      $("autoDelayStatus").textContent = `Measured: ${Math.round(tel.measured_delay_ms)} ms${fTxt}`;
+    } else {
+      $("autoDelayStatus").textContent = "1 short wheel pulse sets delay buffer automatically";
+    }
+    const presetSel = $("carPresetSelect");
+    if (document.activeElement !== presetSel && cfg.car_config_path) {
+      if ([...presetSel.options].some((o) => o.value === cfg.car_config_path)) {
+        presetSel.value = cfg.car_config_path;
+      }
+    }
     if (document.activeElement !== $("manualSpeedRange")) {
       const spd = Math.round(cfg.manual_target_speed ?? 60);
       $("manualSpeedRange").value = String(spd);
@@ -448,6 +514,83 @@
 
     $("toggleDryRun").addEventListener("change", (e) => {
       applySettings({ car_dry_run: e.target.checked });
+    });
+
+    $("toggleAutoDelay").addEventListener("change", (e) => {
+      applySettings({ auto_delay_calibration: e.target.checked });
+    });
+
+    $("carPresetSelect").addEventListener("change", async (e) => {
+      await applySettings({ car_config_path: e.target.value });
+      try {
+        renderOptions(await apiGet("/api/options"));
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    $("btnRefreshCarPresets").addEventListener("click", async () => {
+      try {
+        renderOptions(await apiGet("/api/options"));
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    $("calSteerRange").addEventListener("input", (e) => {
+      sendSteerTestByte(Number(e.target.value));
+    });
+
+    document.querySelectorAll(".cal-nudge-row [data-nudge]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sendSteerTestByte(state.calDraft.testByte + Number(btn.dataset.nudge));
+      });
+    });
+
+    $("btnCalTestCenter").addEventListener("click", () => {
+      sendSteerTestByte(state.calDraft.center);
+    });
+
+    $("btnSetLeft").addEventListener("click", () => {
+      state.calDraft.min = state.calDraft.testByte;
+      renderCalibrationDraft();
+    });
+
+    $("btnSetCenter").addEventListener("click", () => {
+      state.calDraft.center = state.calDraft.testByte;
+      renderCalibrationDraft();
+    });
+
+    $("btnSetRight").addEventListener("click", () => {
+      state.calDraft.max = state.calDraft.testByte;
+      renderCalibrationDraft();
+    });
+
+    $("calInvertSteer").addEventListener("change", (e) => {
+      state.calDraft.invert = e.target.checked;
+      renderCalibrationDraft();
+    });
+
+    $("btnSaveCarPreset").addEventListener("click", async () => {
+      const msgEl = $("calSaveMsg");
+      try {
+        const res = await apiPost("/api/car/calibration/save", {
+          preset_name: $("calPresetName").value.trim() || null,
+          steering_center: state.calDraft.center,
+          steering_min: state.calDraft.min,
+          steering_max: state.calDraft.max,
+          invert_steering: state.calDraft.invert,
+        });
+        if (res.options) renderOptions(res.options);
+        if (res.status) renderStatus(res.status);
+        $("calPresetName").value = "";
+        msgEl.textContent = `Saved preset -> ${res.path}`;
+        msgEl.classList.remove("hidden");
+        showError(null);
+      } catch (err) {
+        msgEl.classList.add("hidden");
+        showError(err.message);
+      }
     });
 
     $("toggleLoopVideo").addEventListener("change", (e) => {

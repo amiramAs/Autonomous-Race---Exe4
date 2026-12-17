@@ -27,7 +27,7 @@ from src.car import (
     load_car_calibration,
     save_car_calibration,
 )
-from src.car.measure_delay import MotionSpikeDetector, compute_frame_diff, render_clock_panel
+from src.car.measure_delay import MotionSpikeDetector, compute_frame_diff, measure_startup_delay_s, render_clock_panel
 from src.core import ControlCommand
 
 
@@ -315,6 +315,52 @@ def test_ffmpeg_pipe_cmd_and_real_video_decode(tmp_path: Path) -> None:
         frame = src.read()
         assert frame is not None
         assert frame.image.shape == (90, 160, 3)
+
+
+def test_measure_startup_delay_pulse_detects_motion_and_stops() -> None:
+    base = np.full((180, 320, 3), 50, dtype=np.uint8)
+    cv2.rectangle(base, (90, 40), (230, 150), (225, 225, 225), -1)
+    moved = np.roll(base, shift=22, axis=1)
+
+    class _PulseSimSource:
+        fps = 25.0
+
+        def __init__(self) -> None:
+            self.fid = 0
+            self.pulse_seen_at: int | None = None
+
+        def read(self):
+            from src.core import Frame
+
+            time.sleep(0.025)
+            # Deliver stationary frames until 3 frames AFTER pulse is sent, then shift scene
+            img = moved if (self.pulse_seen_at is not None and self.fid >= self.pulse_seen_at + 3) else base
+            f = Frame(image=img.copy(), frame_id=self.fid, timestamp=self.fid / 25.0, fps=25.0)
+            self.fid += 1
+            return f
+
+    src = _PulseSimSource()
+
+    class _PulseActuator:
+        def __init__(self) -> None:
+            self.commands: list[ControlCommand] = []
+            self.stop_calls = 0
+
+        def send(self, cmd: ControlCommand) -> None:
+            self.commands.append(cmd)
+            if cmd.speed > 0.0 and src.pulse_seen_at is None:
+                src.pulse_seen_at = src.fid
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+
+    act = _PulseActuator()
+    measured = measure_startup_delay_s(src, act, pulse_speed=85.0, baseline_frames=4, settle_frames=2, max_wait_s=1.0)
+    assert measured is not None
+    assert 0.12 <= measured <= 0.75
+    assert any(c.speed >= 80.0 for c in act.commands)
+    assert act.stop_calls >= 2
+
 
 
 
