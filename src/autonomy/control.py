@@ -25,10 +25,10 @@ class PurePursuitConfig:
     lookahead_max_m: float = 0.38
     lookahead_lateral_scale_m: float = 0.30
     lateral_centering_gain: float = 0.06
-    heading_gain: float = 0.0
+    heading_gain: float = 0.06
     error_kd: float = 0.0
-    steering_gain: float = 1.0
-    steer_expo: float = 0.25
+    steering_gain: float = 2.8
+    steer_expo: float = 0.50
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 260.0
     min_speed_pct: float = 38.0
@@ -92,6 +92,16 @@ class PurePursuitController(Controller):
         while len(self._cmd_history) > 1 and total_t - self._cmd_history[0][0] > max_window:
             old_dt, _ = self._cmd_history.popleft()
             total_t -= old_dt
+
+    def notify_executed_command(self, cmd: ControlCommand) -> None:
+        """Update the most recent delay-buffer entry with the actual post-scaling command sent to the car.
+
+        Ensures the Smith Predictor uses the true scaled speed (e.g. after Web UI auto_speed_pct
+        and car_calibration.yaml speed_scale) instead of over-predicting yaw on slower runs.
+        """
+        if self._cmd_history:
+            last_dt, _ = self._cmd_history[-1]
+            self._cmd_history[-1] = (last_dt, cmd)
 
     def _predict_pose_over_delay(self) -> tuple[float, float, float]:
         """Roll forward kinematic bicycle pose (ds_forward, dl_right, dyaw_cw) over in-flight commands.

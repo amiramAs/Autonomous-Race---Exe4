@@ -31,3 +31,16 @@
   - `src/car/calibrate.py`: High-DPI interactive hardware sanity-check & calibration CLI (`py -m src.car.calibrate`) supporting live RTSP view or `--no-video` UDP-only mode and one-key `K` YAML saving.
 - **Tests**: `pytest tests/test_car.py -v` -> `6 passed in 1.10s` (UDP protocol/checksum, localhost 20Hz heartbeat & crash fail-safe stop, threaded latest-frame RTSP dropping, runner standby/recording, and YAML calibration roundtrip + speed scaling).
 - **Next (M4.3)**: KISS Smartphone Web App (`src/app/`) after live physical car tests.
+
+## 3. Low-Latency RTSP Pipeline, Delay Measurement & Web Control Updates
+- **Direct FFmpeg Low-Latency RTSP Backend (`src/car/video_source.py`)**:
+  - Replaced default multi-threaded OpenCV H.264 decoding (`850–900 ms` UDP / `1,568 ms` TCP video lag) with a direct single-threaded `ffmpeg` stdout pipe (`backend="auto"` with automatic fallback to OpenCV UDP/TCP): `-err_detect ignore_err -fflags nobuffer -flags low_delay -threads 1 -max_delay 0 -rtsp_transport udp -fps_mode passthrough -flush_packets 1`.
+  - Waits for the first IDR frame in `open()` (`first_frame_timeout_s = 6.0 s`) and terminates the subprocess before closing stdout/stderr pipes to prevent Windows `FileIO` close deadlocks.
+  - Slashed measured real-car glass-to-glass video delay to **`230–303 ms`** (`3.3x` faster than OpenCV UDP, `5.8x` faster than TCP).
+- **Interactive Delay Measurement Tool (`src/car/measure_delay.py`)**:
+  - Visual millisecond reference clock (`SS.mmm` + 100 ms blocks) beside live RTSP feed (`SPACE` freezes & saves PNG snapshot; `B`/`L`/`T` toggle backend, low-latency, and UDP/TCP live).
+  - Optional `--motor-test` mode measuring full UDP -> motor -> RTSP end-to-end latency with adaptive `MotionSpikeDetector` and automatic safety stop (measured `~380–450 ms` E2E on pool cars).
+- **Web App & Simulator Responsiveness (`src/app/`, `src/simulator/physics.py`)**:
+  - Immediate zero-ramp UDP dispatch inside `set_manual_input()` for `REAL • MANUAL` mode, plus resilient RTSP hiccup recovery/auto-reconnect in `_loop_real_car()`.
+  - Added live **Simulated Delay (`sim_delay_ms`: `100–1000 ms`, default `400 ms`)** slider and presets to the Web Simulator UI (`CarPhysics.set_command_latency_steps()`).
+- **Tests**: `pytest tests/test_car.py tests/test_app.py -v` -> **`19 passed`**.

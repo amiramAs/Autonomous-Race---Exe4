@@ -89,6 +89,8 @@ class RealCarRunner:
                         else computed_cmd
                     )
                     active_cmd = scaled_cmd if armed else ControlCommand.stop()
+                    if hasattr(self.controller, "notify_executed_command"):
+                        self.controller.notify_executed_command(active_cmd)
 
                     if armed:
                         self.actuator.send(active_cmd)

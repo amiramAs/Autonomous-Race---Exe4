@@ -102,6 +102,39 @@ def test_smith_predictor_counter_steers_in_flight_turn_commands() -> None:
     assert cmd_comp.wheel < WHEEL_CENTER - 4.0
 
 
+def test_sharp_90_deg_corner_reaches_full_steering_lock_and_syncs_executed_speed() -> None:
+    ctrl = PurePursuitController(PurePursuitConfig())
+    right_90 = LaneState(
+        is_valid=True,
+        lateral_offset=-0.3,
+        heading_error=-1.25,
+        curvature=1.4,
+        lookahead_offset=1.0,
+        confidence=0.9,
+    )
+    for _ in range(15):
+        cmd_r = ctrl.compute(right_90, dt=0.04)
+        # Simulate slower scaled real-car speed (e.g. 25%) fed back into Smith Predictor
+        scaled = ControlCommand(wheel=cmd_r.wheel, speed=cmd_r.speed * 0.25)
+        ctrl.notify_executed_command(scaled)
+    assert cmd_r.wheel >= 90.0
+
+    ctrl.reset()
+    left_90 = LaneState(
+        is_valid=True,
+        lateral_offset=0.3,
+        heading_error=1.25,
+        curvature=1.4,
+        lookahead_offset=-1.0,
+        confidence=0.9,
+    )
+    for _ in range(15):
+        cmd_l = ctrl.compute(left_90, dt=0.04)
+        scaled = ControlCommand(wheel=cmd_l.wheel, speed=cmd_l.speed * 0.25)
+        ctrl.notify_executed_command(scaled)
+    assert cmd_l.wheel <= 10.0
+
+
 def test_controller_yaml_roundtrip_and_rate_limiting(tmp_path: Path) -> None:
     cfg = PurePursuitConfig(steering_gain=1.23, error_kd=0.08, steer_rate_limit=200.0)
     out = tmp_path / "controller.yaml"

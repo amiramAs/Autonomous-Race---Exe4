@@ -1,14 +1,14 @@
-# Delay-compensated Pure Pursuit (Smith Predictor) tuned for measured ~400 ms WiFi/RTSP loop delay
+# Delay-compensated Pure Pursuit (Smith Predictor) with full-lock 90-deg corner authority
 wheelbase_m: 0.04
 max_steer_deg: 20.0
 lookahead_min_m: 0.24
 lookahead_max_m: 0.38
 lookahead_lateral_scale_m: 0.30
 lateral_centering_gain: 0.06
-heading_gain: 0.0
+heading_gain: 0.06
 error_kd: 0.0
-steering_gain: 1.0
-steer_expo: 0.25
+steering_gain: 2.8
+steer_expo: 0.50
 steer_ema_alpha: 0.45
 steer_rate_limit: 260.0
 min_speed_pct: 38.0

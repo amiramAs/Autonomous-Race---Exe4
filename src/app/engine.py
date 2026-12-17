@@ -703,6 +703,8 @@ class AppSessionManager:
 
                 if drive_mode == "autonomous":
                     cmd = self._scale_auto_command(controller.compute(state, sim.dt), auto_speed_pct)
+                    if hasattr(controller, "notify_executed_command"):
+                        controller.notify_executed_command(cmd)
                 else:
                     fwd, brk, lft, rgt = self._read_manual_flags()
                     manual_wheel, manual_speed = update_manual_controls(
@@ -845,6 +847,8 @@ class AppSessionManager:
                         manual_wheel, manual_speed = raw_cmd.wheel, raw_cmd.speed
 
                     cmd = cal.scale_command(raw_cmd)
+                    if drive_mode == "autonomous" and hasattr(controller, "notify_executed_command"):
+                        controller.notify_executed_command(cmd)
                     actuator.send(cmd)
 
                     proc_s = max(time.perf_counter() - t0, 1e-6)
