@@ -20,31 +20,32 @@ class PurePursuitConfig:
     """Delay-compensated Pure Pursuit parameters tuned for real-world WiFi/RTSP latency (~400 ms)."""
 
     wheelbase_m: float = 0.04
-    max_steer_deg: float = 20.0
-    lookahead_min_m: float = 0.24
-    lookahead_max_m: float = 0.38
-    lookahead_lateral_scale_m: float = 0.30
+    max_steer_deg: float = 19.0
+    lookahead_min_m: float = 0.16
+    lookahead_max_m: float = 0.24
+    lookahead_lateral_scale_m: float = 0.24
     lateral_centering_gain: float = 0.06
-    heading_gain: float = 0.06
+    heading_gain: float = 0.08
     error_kd: float = 0.0
-    steering_gain: float = 2.8
-    steer_expo: float = 0.50
+    steering_gain: float = 2.4
+    steer_expo: float = 0.45
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
-    min_speed_pct: float = 38.0
-    max_speed_pct: float = 70.0
-    speed_curvature_gain: float = 2.0
-    speed_steer_gain: float = 1.6
-    speed_heading_gain: float = 1.4
+    min_speed_pct: float = 28.0
+    max_speed_pct: float = 65.0
+    speed_curvature_gain: float = 2.2
+    speed_steer_gain: float = 1.8
+    speed_heading_gain: float = 1.5
     speed_ema_alpha: float = 0.30
     brake_ema_alpha: float = 0.90
     corner_turnin_gain: float = 0.45
     max_invalid_coast_frames: int = 5
+    hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.40
-    delay_comp_gain: float = 0.80
-    predicted_max_speed_mps: float = 0.75
+    delay_comp_gain: float = 0.65
+    predicted_max_speed_mps: float = 0.40
 
 
 def load_controller_config(path: str | Path = DEFAULT_CONTROLLER_CONFIG_PATH) -> PurePursuitConfig:
@@ -159,17 +160,28 @@ class PurePursuitController(Controller):
         cfg = self.config
         dt_safe = max(1e-3, float(dt))
 
-        # Safe fallback policy on rejected / invalid frames (FR-CTL-02)
+        # Safe fallback policy on rejected / invalid frames (FR-CTL-02).
+        # On a tight 180-deg hairpin blind apex (full-lock steering + lane_lost), hold the turn briefly
+        # longer so the car's nose swings back onto the lane instead of stopping dead on the apex.
         if not state.is_valid:
             self._consecutive_invalid += 1
             self._last_x_target = None
-            if self._consecutive_invalid > cfg.max_invalid_coast_frames:
+            is_blind_apex = (
+                state.rejection_reason == "lane_lost"
+                and abs(self._last_wheel - WHEEL_CENTER) >= 30.0
+            )
+            limit = cfg.hairpin_coast_frames if is_blind_apex else cfg.max_invalid_coast_frames
+            if self._consecutive_invalid > limit:
                 self._last_wheel = WHEEL_CENTER
                 self._last_speed = 0.0
                 stop_cmd = ControlCommand.stop()
                 self._record_command(stop_cmd, dt_safe)
                 return stop_cmd
-            self._last_speed *= cfg.invalid_speed_decay
+            if is_blind_apex:
+                # Hold gentle crawling speed and committed turn lock through the blind hairpin apex
+                self._last_speed = max(cfg.min_speed_pct * 0.75, self._last_speed * 0.94)
+            else:
+                self._last_speed *= cfg.invalid_speed_decay
             coast_cmd = ControlCommand(wheel=self._last_wheel, speed=self._last_speed)
             self._record_command(coast_cmd, dt_safe)
             return coast_cmd
@@ -218,8 +230,12 @@ class PurePursuitController(Controller):
             dl = x_obs - pred_l
             cos_y = math.cos(pred_yaw)
             sin_y = math.sin(pred_yaw)
-            s_eff = max(0.10, ds * cos_y + dl * sin_y)
+            s_eff = max(0.08, ds * cos_y + dl * sin_y)
             x_eff = -ds * sin_y + dl * cos_y
+            # Sign-lock guard: when the camera clearly sees the road off to one side (|look| > 0.30),
+            # prediction may damp the turn toward straight (0.0), NEVER invert it into the opposite ditch!
+            if (look_abs > 0.30 or abs(x_obs) > 0.06) and (x_obs * x_eff < 0.0):
+                x_eff = 0.0
             ld_eff = math.hypot(s_eff, x_eff)
         else:
             s_eff = ld

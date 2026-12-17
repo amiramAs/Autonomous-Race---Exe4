@@ -170,7 +170,11 @@ class ContrastLanePerception(Perception):
             p95 = float(np.percentile(resp, 95))
             thresh = max(self.config.bright_line_min_contrast, p95 * 0.42)
         else:
-            resp = np.maximum(0.0, bg - gray_f)
+            # Morphological black-hat responds strictly to thin dark valleys (drawn lines surrounded by
+            # bright board on both sides), suppressing one-sided step edges like the physical boundary
+            # between the white/pink board and the darker floor.
+            k_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            resp = cv2.morphologyEx(gray_f, cv2.MORPH_BLACKHAT, k_bh)
             p96 = float(np.percentile(resp, 96))
             thresh = max(self.config.dark_line_min_contrast, p96 * 0.38)
 
@@ -411,12 +415,25 @@ class ContrastLanePerception(Perception):
                 right_best = cost
                 right_b = other
 
-        # Safety sanity check: if best_c itself was solid and only ONE border was matched, don't mislabel
-        if best_c.is_solid and not best_c.is_dashed and (left_b is None) ^ (right_b is None):
-            # Single solid line with no dashed line -> treat as border on the side of prior_cx
-            if c_ref < prior_cx:
-                return best_c, None, right_b
-            return left_b, None, best_c
+        # Safety sanity check: a solid/curb line without flanking borders is a road BORDER, never the centerline!
+        # Without this guard, on sharp 90-deg turns when the dashed line exits frame, the car would lock onto
+        # the solid outer border and drive straight off the board.
+        if (best_c.is_solid or best_c.is_curb_like) and not best_c.is_dashed:
+            if (left_b is None) ^ (right_b is None):
+                if c_ref < prior_cx:
+                    return best_c, None, right_b
+                return left_b, None, best_c
+            if left_b is None and right_b is None:
+                # Use diagonal sweep slope: an outer left border sweeps bottom-left -> top-right (dx > 0);
+                # an outer right border sweeps bottom-right -> top-left (dx < 0).
+                slope_dx = best_c.x_at_y(best_c.y_top) - best_c.x_at_y(best_c.y_bottom)
+                if slope_dx > 8.0:
+                    return best_c, None, None
+                if slope_dx < -8.0:
+                    return None, None, best_c
+                if c_ref < prior_cx:
+                    return best_c, None, None
+                return None, None, best_c
 
         return left_b, best_c, right_b
 

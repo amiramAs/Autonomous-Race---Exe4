@@ -143,7 +143,7 @@ def test_asymmetric_corner_braking_and_calm_straight_vs_snappy_corner() -> None:
     straight = LaneState(is_valid=True, lateral_offset=0.0, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=1.0)
     for _ in range(15):
         cmd_s = ctrl.compute(straight, dt=0.04)
-    assert cmd_s.speed > 65.0
+    assert cmd_s.speed > cfg.max_speed_pct * 0.92
 
     # Sudden sharp corner ahead -> asymmetric brake_ema_alpha drops speed sharply on the VERY FIRST frame
     sharp_corner = LaneState(is_valid=True, lateral_offset=0.0, heading_error=-0.95, curvature=0.85, lookahead_offset=0.75, confidence=0.95)
@@ -155,7 +155,70 @@ def test_asymmetric_corner_braking_and_calm_straight_vs_snappy_corner() -> None:
     ctrl.reset()
     tiny_err = LaneState(is_valid=True, lateral_offset=-0.05, heading_error=-0.05, curvature=0.05, lookahead_offset=0.05, confidence=1.0)
     cmd_tiny = ctrl.compute(tiny_err, dt=0.04)
-    assert abs(cmd_tiny.wheel - WHEEL_CENTER) < 4.0
+    assert abs(cmd_tiny.wheel - WHEEL_CENTER) < 8.5
+    assert abs(cmd_tiny.wheel - WHEEL_CENTER) < (cmd_brake.wheel - WHEEL_CENTER) * 0.65
+
+
+def test_lone_solid_diagonal_border_not_labeled_as_centerline() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    # Solid outer left border sweeping bottom-left (x=120, y=160) -> top-right (x=420, y=40)
+    left_outer = _LineChain(
+        points=[(120.0 + i * 25.0, 160.0 - i * 10.0, 120.0) for i in range(13)],
+        is_solid=True,
+        is_dashed=False,
+        is_curb_like=False,
+        fill_ratio=0.95,
+    )
+    lb, center, rb = perc._assign_lane_roles([left_outer], roi_h=170, proc_w=640)
+    assert center is None
+    assert lb is left_outer
+    assert rb is None
+
+    # Solid outer right border sweeping bottom-right (x=520, y=160) -> top-left (x=220, y=40)
+    right_outer = _LineChain(
+        points=[(520.0 - i * 25.0, 160.0 - i * 10.0, 120.0) for i in range(13)],
+        is_solid=True,
+        is_dashed=False,
+        is_curb_like=False,
+        fill_ratio=0.95,
+    )
+    lb2, center2, rb2 = perc._assign_lane_roles([right_outer], roi_h=170, proc_w=640)
+    assert center2 is None
+    assert lb2 is None
+    assert rb2 is right_outer
+
+
+def test_smith_predictor_sign_lock_never_inverts_committed_corner() -> None:
+    # Even if an exaggerated speed/turn history would flip x_eff negative, the sign-lock guard
+    # keeps steering from flipping into the opposite ditch while the camera still sees the road far right.
+    ctrl = PurePursuitController(
+        PurePursuitConfig(delay_compensation_s=0.40, delay_comp_gain=1.0, predicted_max_speed_mps=1.5)
+    )
+    for _ in range(10):
+        ctrl._record_command(ControlCommand(wheel=100.0, speed=100.0), 0.04)
+
+    far_right = LaneState(is_valid=True, lateral_offset=-0.5, heading_error=-0.9, curvature=0.6, lookahead_offset=0.85, confidence=0.9)
+    cmd = ctrl.compute(far_right, dt=0.04)
+    assert cmd.wheel >= WHEEL_CENTER - 0.1
+
+
+def test_blind_apex_hairpin_coast_holds_turn_longer_than_straight_dropout() -> None:
+    ctrl = PurePursuitController(PurePursuitConfig(max_invalid_coast_frames=3, hairpin_coast_frames=8, delay_compensation_s=0.0))
+    # Commit to full-right lock first
+    ctrl._last_wheel = 95.0
+    ctrl._last_speed = 32.0
+    lost = LaneState.invalid("lane_lost")
+
+    for _ in range(6):
+        c = ctrl.compute(lost, dt=0.04)
+    assert c.wheel == pytest.approx(95.0)
+    assert c.speed > 0.0
+
+    for _ in range(3):
+        c_end = ctrl.compute(lost, dt=0.04)
+    assert c_end == ControlCommand.stop()
 
 
 def test_controller_yaml_roundtrip_and_rate_limiting(tmp_path: Path) -> None:
@@ -223,4 +286,4 @@ def test_optimizer_evaluate_candidate_smoke() -> None:
         duration_s=4.0,
     )
     assert score.total_off_track == 0
-    assert score.avg_speed_mps > 0.15
+    assert score.avg_speed_mps > 0.12

@@ -64,6 +64,11 @@ class FpvRenderer:
         self.horizon_y = max(1, min(h - 2, self.horizon_y))
 
         self._pano = self._build_classroom_panorama(pano_w=1920, pano_h=self.horizon_y + 24)
+        self._noise_pool: list[np.ndarray] = []
+        if self.noise.gaussian_noise_std > 0.0:
+            for _ in range(8):
+                n = np.round(self._rng.normal(0.0, self.noise.gaussian_noise_std, size=(h, w, 3))).astype(np.int16)
+                self._noise_pool.append(n)
 
     @staticmethod
     def _build_classroom_panorama(pano_w: int, pano_h: int) -> np.ndarray:
@@ -174,9 +179,9 @@ class FpvRenderer:
             gain = 1.0 + float(self._rng.uniform(-self.noise.brightness_jitter, self.noise.brightness_jitter))
             out = np.clip(out.astype(np.float32) * gain, 0.0, 255.0).astype(np.uint8)
 
-        if self.noise.gaussian_noise_std > 0.0:
-            noise = self._rng.normal(0.0, self.noise.gaussian_noise_std, size=out.shape).astype(np.float32)
-            out = np.clip(out.astype(np.float32) + noise, 0.0, 255.0).astype(np.uint8)
+        if self._noise_pool:
+            noise = self._noise_pool[int(self._rng.integers(0, len(self._noise_pool)))]
+            out = np.clip(out.astype(np.int16) + noise, 0, 255).astype(np.uint8)
 
         return out
 
