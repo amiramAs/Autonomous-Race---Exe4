@@ -11,6 +11,7 @@ env/
 # Local media, datasets & race recordings (keep repo lightweight)
 data/
 recordings/
+configs/cars/
 *.mp4
 *.avi
 *.mkv
@@ -21,3 +22,4 @@ recordings/
 Thumbs.db
 .vscode/
 .idea/
+
