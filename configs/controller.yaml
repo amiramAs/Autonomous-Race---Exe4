@@ -7,7 +7,7 @@ lookahead_lateral_scale_m: 0.142
 lateral_centering_gain: 0.030
 heading_gain: 0.012
 error_kd: 0.0
-steering_gain: 1.35
+steering_gain: 1.2
 steer_expo: 0.48
 steer_ema_alpha: 0.45
 steer_rate_limit: 340.0
@@ -18,10 +18,10 @@ speed_steer_gain: 1.8
 speed_heading_gain: 1.5
 speed_ema_alpha: 0.30
 brake_ema_alpha: 0.90
-corner_turnin_gain: 0.55
+corner_turnin_gain: 0.65
 max_invalid_coast_frames: 5
 hairpin_coast_frames: 12
 invalid_speed_decay: 0.80
 delay_compensation_s: 0.40
-delay_comp_gain: 1.0
+delay_comp_gain: 0.55
 predicted_max_speed_mps: 0.40

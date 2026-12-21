@@ -189,6 +189,24 @@ def test_lone_solid_diagonal_border_not_labeled_as_centerline() -> None:
     assert lb2 is None
     assert rb2 is right_outer
 
+    # Tiny top-third background speck must NOT steal centerline from a real lower-half dashed centerline
+    real_center = _LineChain(
+        points=[(120.0 - i * 10.0, 70.0 - i * 4.0, 90.0) for i in range(9)],
+        is_solid=False,
+        is_dashed=True,
+        fill_ratio=0.65,
+        num_gaps=2,
+    )
+    top_speck = _LineChain(
+        points=[(245.0, 27.0, 90.0), (255.0, 17.0, 90.0), (265.0, 7.0, 90.0)],
+        is_solid=False,
+        is_dashed=True,
+        fill_ratio=0.30,
+        num_gaps=2,
+    )
+    _, center3, _ = perc._assign_lane_roles([real_center, top_speck], roi_h=74, proc_w=320)
+    assert center3 is real_center
+
 
 def test_smith_predictor_sign_lock_never_inverts_committed_corner() -> None:
     # Even if an exaggerated speed/turn history would flip x_eff negative, the sign-lock guard

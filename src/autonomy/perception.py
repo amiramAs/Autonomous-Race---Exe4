@@ -293,7 +293,7 @@ class ContrastLanePerception(Perception):
                 ch.is_solid = True
             else:
                 ch.is_dashed = (gaps >= 1 and ch.fill_ratio <= 0.84) or (ch.fill_ratio < 0.68 and len(ch.points) >= 3)
-                ch.is_solid = (ch.fill_ratio >= 0.82 and gaps == 0) or (ch.fill_ratio >= 0.88 and gaps <= 1)
+                ch.is_solid = (ch.fill_ratio >= 0.82 and gaps == 0) or (ch.fill_ratio > 0.84 and gaps <= 2) or (ch.fill_ratio >= 0.88)
 
     def _assign_lane_roles(
         self,
@@ -309,15 +309,21 @@ class ContrastLanePerception(Perception):
         y_ref = roi_h * 0.72
         hw_ref = self._expected_half_width(0.72, proc_w)
 
-        # Evaluate each chain as candidate dashed centerline
+        # Evaluate each chain as candidate dashed centerline.
+        # Prefer chains reaching the lower half of the ROI so tiny top-edge background fragments
+        # cannot steal centerline role from a real lower-half dashed line.
+        min_y_bot = roi_h * 0.48 if any(c.y_bottom >= roi_h * 0.48 for c in chains) else roi_h * 0.35
         best_c: _LineChain | None = None
         best_c_score = -1e9
 
         for ch in chains:
             cx_bot = ch.x_at_y(roi_h * 0.88)
             cx_ref = ch.x_at_y(y_ref)
-            # Ignore far-off background chains that don't approach the lower half of the ROI
-            if ch.y_bottom < roi_h * 0.35:
+            if ch.y_bottom < min_y_bot:
+                continue
+            # Ignore tiny 2-3 point fragments clipped against the far left/right frame edge
+            x_bot_own = ch.x_at_y(ch.y_bottom)
+            if len(ch.points) <= 3 and (x_bot_own <= 8.0 or x_bot_own >= proc_w - 8.0):
                 continue
 
             score = 0.0
@@ -353,10 +359,10 @@ class ContrastLanePerception(Perception):
             if has_left_border and has_right_border:
                 score += 1.5  # Middle of a 3-line triple is unmistakably the centerline!
 
-            # Continuity & proximity to prior centerline
+            # Continuity, proximity to prior centerline, and strong vertical presence
             dist_prior = abs(cx_bot - prior_cx) / (proc_w * 0.5)
             score += max(-2.2, 1.5 - 2.3 * dist_prior)
-            score += 0.8 * min(1.0, ch.y_span / (roi_h * 0.65))
+            score += 1.4 * min(1.0, ch.y_span / (roi_h * 0.55)) + 0.5 * min(1.0, len(ch.points) / 8.0)
 
             if score > best_c_score:
                 best_c_score = score
@@ -369,6 +375,9 @@ class ContrastLanePerception(Perception):
             for i in range(len(chains)):
                 for j in range(i + 1, len(chains)):
                     a, b = chains[i], chains[j]
+                    # Require vertical overlap so disjoint fragments of ONE horizontal border are never paired
+                    if min(a.y_bottom, b.y_bottom) - max(a.y_top, b.y_top) < -8.0:
+                        continue
                     xa, xb = a.x_at_y(y_ref), b.x_at_y(y_ref)
                     if xa > xb:
                         a, b, xa, xb = b, a, xb, xa
@@ -399,6 +408,9 @@ class ContrastLanePerception(Perception):
         for other in chains:
             if other is best_c:
                 continue
+            if best_c.is_solid and not best_c.is_dashed:
+                if min(other.y_bottom, best_c.y_bottom) - max(other.y_top, best_c.y_top) < -8.0:
+                    continue
             # Check spacing at overlapping y region between other and best_c
             y_ov = 0.5 * (min(other.y_bottom, best_c.y_bottom) + max(other.y_top, best_c.y_top))
             y_ov_rel = float(np.clip(y_ov / max(1.0, roi_h - 1.0), 0.1, 0.95))
@@ -540,16 +552,24 @@ class ContrastLanePerception(Perception):
         # Corner-extension scan: if the road bends sharply (90-deg turn) near the top of the detected
         # centerline, look horizontally across the top band to capture horizontal dashes going left/right.
         top_idx = int(np.argmin(ys_arr))
+        bot_idx = int(np.argmax(ys_arr))
         top_x = float(xs_arr[top_idx])
         top_y = float(ys_arr[top_idx])
-        if top_y < roi_h * 0.55 and top_y > roi_h * 0.12:
+        curve_dx = top_x - float(xs_arr[bot_idx])
+        if top_y < roi_h * 0.55 and top_y > roi_h * 0.14:
             band_y0 = max(int(roi_h * 0.14), int(round(top_y - 6)))
             band_y1 = min(roi_h, int(round(top_y + 7)))
-            # Only extend into the open corner side (avoid crossing a solid border that blocks one side)
-            left_blocked = left_b is not None and left_b.y_top <= top_y + 6.0 and left_b.x_at_y(top_y) < top_x - 8.0
-            right_blocked = right_b is not None and right_b.y_top <= top_y + 6.0 and right_b.x_at_y(top_y) > top_x + 8.0
+            # Only extend into the open corner side AND never opposite to an already-committed bend direction
+            left_blocked = (
+                (left_b is not None and left_b.y_top <= top_y + 6.0 and left_b.x_at_y(top_y) < top_x - 8.0)
+                or curve_dx > 22.0
+            )
+            right_blocked = (
+                (right_b is not None and right_b.y_top <= top_y + 6.0 and right_b.x_at_y(top_y) > top_x + 8.0)
+                or curve_dx < -22.0
+            )
             # Check horizontal dash energy to the left vs. right of top_x inside the upper turn band
-            span_px = int(proc_w * 0.35)
+            span_px = int(proc_w * 0.32)
             l_x0 = max(0, int(round(top_x - span_px)))
             l_x1 = max(l_x0 + 1, int(round(top_x - 14)))
             r_x0 = min(proc_w - 1, int(round(top_x + 14)))

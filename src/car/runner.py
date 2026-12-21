@@ -72,6 +72,7 @@ class RealCarRunner:
             with self.source, self.actuator:
                 dt = 1.0 / max(self.source.fps, 1.0)
                 ema_fps = self.source.fps
+                last_frame_t: float | None = None
                 if output_dir is not None:
                     recorder = RaceRecorder(output_dir, fps=self.source.fps)
                     recorder.open()
@@ -81,9 +82,10 @@ class RealCarRunner:
                         delay_calibrated = True
                         measured_s = measure_startup_delay_s(self.source, self.actuator, pulse_speed=85.0)
                         if measured_s is not None and hasattr(self.controller, "set_delay_compensation"):
-                            self.controller.set_delay_compensation(measured_s)
-                            d_frames = max(1, int(round(measured_s * self.source.fps)))
-                            print(f"[AutoDelay] Measured {measured_s * 1000:.0f} ms (~{d_frames} frames)")
+                            eff_delay_s = min(0.48, measured_s - (0.08 if measured_s > 0.35 else 0.0))
+                            self.controller.set_delay_compensation(eff_delay_s)
+                            d_frames = max(1, int(round(eff_delay_s * self.source.fps)))
+                            print(f"[AutoDelay] Measured {measured_s * 1000:.0f} ms (using {eff_delay_s * 1000:.0f} ms / ~{d_frames} frames)")
                     t0 = time.perf_counter()
                     frame = self.source.read()
                     if frame is None:
@@ -91,8 +93,12 @@ class RealCarRunner:
                         self.actuator.stop()
                         break
 
+                    now_t = time.perf_counter()
+                    loop_dt = dt if last_frame_t is None else max(0.01, min(0.15, now_t - last_frame_t))
+                    last_frame_t = now_t
+
                     state = self.perception.process(frame)
-                    computed_cmd = self.controller.compute(state, dt)
+                    computed_cmd = self.controller.compute(state, loop_dt)
                     scaled_cmd = (
                         ControlCommand(wheel=computed_cmd.wheel, speed=computed_cmd.speed * self.speed_scale)
                         if computed_cmd.speed > 0.0

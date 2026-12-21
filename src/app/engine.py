@@ -1060,14 +1060,20 @@ class AppSessionManager:
                         on_frame=_show_delay_cal_frame,
                     )
                     if measured_s is not None:
+                        # Cold-start motor pulse includes ~80ms mechanical stiction above 350ms;
+                        # cap at 0.48s so a sluggish battery never over-extends the Smith Predictor window.
+                        eff_delay_s = min(0.48, measured_s - (0.08 if measured_s > 0.35 else 0.0))
                         if hasattr(controller, "set_delay_compensation"):
-                            controller.set_delay_compensation(measured_s)
+                            controller.set_delay_compensation(eff_delay_s)
                         delay_ms = round(measured_s * 1000.0, 1)
-                        d_frames = max(1, int(round(measured_s * source.fps)))
+                        d_frames = max(1, int(round(eff_delay_s * source.fps)))
                         with self._lock:
                             self._telemetry.measured_delay_ms = delay_ms
                             self._telemetry.delay_frames = d_frames
-                        print(f"[AutoDelay] Measured E2E delay = {delay_ms:.0f} ms (~{d_frames} frames at {source.fps:.1f} FPS)")
+                        print(
+                            f"[AutoDelay] Measured E2E delay = {delay_ms:.0f} ms "
+                            f"(using {eff_delay_s * 1000.0:.0f} ms / ~{d_frames} frames)"
+                        )
                     else:
                         default_d = getattr(getattr(controller, "config", None), "delay_compensation_s", 0.40)
                         d_frames = max(1, int(round(float(default_d) * source.fps)))
@@ -1075,6 +1081,7 @@ class AppSessionManager:
                             self._telemetry.measured_delay_ms = round(float(default_d) * 1000.0, 1)
                             self._telemetry.delay_frames = d_frames
 
+                last_frame_t: float | None = None
                 while not self._stop_event.is_set():
                     t0 = time.perf_counter()
 
@@ -1119,12 +1126,15 @@ class AppSessionManager:
                         raise RuntimeError("RTSP video stream disconnected - fail-safe stop engaged.")
 
                     consecutive_timeouts = 0
+                    now_t = time.perf_counter()
+                    loop_dt = dt if last_frame_t is None else max(0.01, min(0.15, now_t - last_frame_t))
+                    last_frame_t = now_t
 
                     need_perception = (drive_mode == "autonomous") or overlay_on or (recorder is not None)
                     state = perception.process(frame) if need_perception else LaneState(is_valid=True, confidence=1.0)
 
                     if drive_mode == "autonomous":
-                        raw_cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
+                        raw_cmd = self._scale_auto_command(controller.compute(state, loop_dt), auto_speed_pct)
                     else:
                         fwd, brk, lft, rgt = self._read_manual_flags()
                         raw_cmd = self._direct_real_manual_command(

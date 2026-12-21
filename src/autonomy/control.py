@@ -27,7 +27,7 @@ class PurePursuitConfig:
     lateral_centering_gain: float = 0.030
     heading_gain: float = 0.012
     error_kd: float = 0.0
-    steering_gain: float = 1.35
+    steering_gain: float = 1.20
     steer_expo: float = 0.48
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
@@ -38,13 +38,13 @@ class PurePursuitConfig:
     speed_heading_gain: float = 1.5
     speed_ema_alpha: float = 0.30
     brake_ema_alpha: float = 0.90
-    corner_turnin_gain: float = 0.55
+    corner_turnin_gain: float = 0.65
     max_invalid_coast_frames: int = 5
     hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.40
-    delay_comp_gain: float = 1.0
+    delay_comp_gain: float = 0.55
     predicted_max_speed_mps: float = 0.40
 
 
