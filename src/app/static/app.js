@@ -12,6 +12,8 @@
     overheadPreviewCollapsed: false,
     overheadStreamActive: false,
     scannedCameras: null,
+    overheadScanNote: "",
+    statusEpoch: 0,
   };
 
   // --- API Helpers ---
@@ -402,6 +404,9 @@
       infoLines.push(`Status : LIVE (Camera ${camIdx})`);
       infoLines.push(`Stream : ${oh.resolution || resKey} @ ${(oh.fps ?? 0).toFixed(1)} FPS`);
       infoLines.push(`Record : ${oh.recording ? "SAVING overhead.mp4" : "Ready (follows Record Session)"}`);
+    } else if (mode === "connecting") {
+      infoLines.push(`Status : CONNECTING (Camera ${camIdx})...`);
+      infoLines.push("Stream : Opening USB webcam, please wait");
     } else if (mode === "replay" && active) {
       infoLines.push("Status : REPLAY (overhead.mp4)");
       infoLines.push(`Stream : ${oh.resolution || "—"} @ ${(oh.fps ?? 0).toFixed(1)} FPS`);
@@ -409,14 +414,17 @@
       infoLines.push(`Status : ERROR (Camera ${camIdx})`);
       infoLines.push(`Detail : ${oh.error || "Failed to open webcam"}`);
     } else {
-      infoLines.push("Status : OFF");
+      infoLines.push("Status : OFF (turn switch ON to preview & record)");
+    }
+    if (state.overheadScanNote) {
+      infoLines.push(`Scan   : ${state.overheadScanNote}`);
     }
     const infoBox = $("overheadInfoBox");
     infoBox.style.whiteSpace = "pre-line";
     infoBox.textContent = infoLines.join("\n");
 
     // Main viewport overhead card visibility
-    const showCard = enabled || mode === "replay" || Boolean(oh.error);
+    const showCard = enabled || mode === "replay" || mode === "connecting" || Boolean(oh.error);
     $("overheadCard").classList.toggle("hidden", !showCard);
     $("overheadCardTitle").textContent =
       mode === "replay" ? "Overhead Replay (overhead.mp4)" : `Overhead Camera (Camera ${camIdx})`;
@@ -424,6 +432,8 @@
     const pill = $("overheadStatusPill");
     if (mode === "webcam" && active) {
       pill.textContent = `LIVE • ${oh.resolution || resKey} • ${(oh.fps ?? 0).toFixed(1)} FPS`;
+    } else if (mode === "connecting") {
+      pill.textContent = "CONNECTING...";
     } else if (mode === "replay" && active) {
       pill.textContent = `SYNC REPLAY • ${oh.resolution || ""}`.trim();
     } else if (mode === "error") {
@@ -446,7 +456,8 @@
     // Preview image stream lifecycle (disconnect MJPEG when hidden/off to save resources)
     const wrap = $("overheadStreamWrap");
     const img = $("overheadStream");
-    const shouldStream = showCard && !state.overheadPreviewCollapsed && (mode === "webcam" || mode === "replay");
+    const shouldStream =
+      showCard && !state.overheadPreviewCollapsed && (mode === "webcam" || mode === "replay" || mode === "connecting");
     wrap.classList.toggle("hidden", !shouldStream);
     $("btnToggleOverheadPreview").textContent = state.overheadPreviewCollapsed ? "Show Preview" : "Hide Preview";
 
@@ -459,11 +470,13 @@
     }
   }
 
-  async function scanOverheadCameras() {
+  async function scanOverheadCameras(silent = false) {
     const btn = $("btnScanCameras");
     const prevText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "Scanning...";
+    if (!silent) {
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+    }
     try {
       const data = await apiGet("/api/overhead/cameras");
       const cams = data.cameras || [];
@@ -472,6 +485,7 @@
       const activeIdx = String(state.status?.overhead?.camera_index ?? sel.value ?? "0");
       sel.innerHTML = "";
       if (cams.length === 0) {
+        state.overheadScanNote = "No webcams detected";
         for (let i = 0; i < 4; i++) {
           const opt = document.createElement("option");
           opt.value = String(i);
@@ -479,6 +493,7 @@
           sel.appendChild(opt);
         }
       } else {
+        state.overheadScanNote = `Found ${cams.length} camera${cams.length === 1 ? "" : "s"}`;
         for (const c of cams) {
           const opt = document.createElement("option");
           opt.value = String(c.index);
@@ -493,21 +508,29 @@
         sel.appendChild(opt);
       }
       sel.value = activeIdx;
-      showError(null);
+      if (state.status?.overhead) {
+        renderOverheadStatus(state.status.overhead);
+      }
+      if (!silent) showError(null);
     } catch (err) {
-      showError(`Camera scan failed: ${err.message}`);
+      if (!silent) showError(`Camera scan failed: ${err.message}`);
     } finally {
-      btn.disabled = false;
-      btn.textContent = prevText;
+      if (!silent) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     }
   }
 
   // --- Actions ---
 
   async function applySettings(updates) {
+    const epoch = ++state.statusEpoch;
     try {
       const st = await apiPost("/api/settings", updates);
-      renderStatus(st);
+      if (epoch === state.statusEpoch) {
+        renderStatus(st);
+      }
     } catch (err) {
       showError(err.message);
     }
@@ -855,7 +878,7 @@
       }
     });
 
-    $("btnScanCameras").addEventListener("click", scanOverheadCameras);
+    $("btnScanCameras").addEventListener("click", () => scanOverheadCameras(false));
 
     $("btnToggleOverheadPreview").addEventListener("click", () => {
       state.overheadPreviewCollapsed = !state.overheadPreviewCollapsed;
@@ -969,14 +992,18 @@
       const [opts, st] = await Promise.all([apiGet("/api/options"), apiGet("/api/status")]);
       renderOptions(opts);
       renderStatus(st);
+      scanOverheadCameras(true);
     } catch (err) {
       showError(`Failed to connect to server: ${err.message}`);
     }
 
     setInterval(async () => {
+      const epoch = state.statusEpoch;
       try {
         const st = await apiGet("/api/status");
-        renderStatus(st);
+        if (epoch === state.statusEpoch) {
+          renderStatus(st);
+        }
       } catch (_) {}
     }, 200);
   }

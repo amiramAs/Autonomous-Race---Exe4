@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +16,8 @@ import numpy as np
 
 from src.core.interfaces import VideoSource
 from src.core.models import Frame
+
+_DSHOW_VIDEO_RE = re.compile(r'"([^"]+)"\s+\(video\)\s*$')
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,38 @@ def _open_webcam_capture(index: int) -> cv2.VideoCapture:
     return cv2.VideoCapture(int(index))
 
 
+def _list_windows_dshow_video_names(ffmpeg_bin: str | None = None) -> list[str]:
+    """Enumerate Windows DirectShow video device names in OpenCV CAP_DSHOW index order via ffmpeg."""
+    if sys.platform != "win32":
+        return []
+    resolved = ffmpeg_bin or shutil.which("ffmpeg")
+    if not resolved:
+        return []
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            [resolved, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            creationflags=creationflags,
+            check=False,
+        )
+    except Exception:
+        return []
+
+    names: list[str] = []
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    for line in combined.splitlines():
+        m = _DSHOW_VIDEO_RE.search(line.strip())
+        if m:
+            names.append(m.group(1).strip())
+    return names
+
+
 def list_available_webcams(
     max_index: int = 5,
     *,
@@ -52,7 +89,40 @@ def list_available_webcams(
     capture_factory: Callable[[int], Any] | None = None,
 ) -> list[WebcamDeviceInfo]:
     """Probe webcam indices [0, max_index) without disrupting an already-open device."""
-    devices: list[WebcamDeviceInfo] = []
+    # Fast, non-disruptive Windows DirectShow enumeration with real friendly names when ffmpeg is present
+    if capture_factory is None and sys.platform == "win32":
+        dshow_names = _list_windows_dshow_video_names()
+        if dshow_names:
+            devices: list[WebcamDeviceInfo] = []
+            for idx, name in enumerate(dshow_names[: max(len(dshow_names), int(max_index))]):
+                if active_device is not None and idx == active_device.index:
+                    res_str = (
+                        f" ({active_device.width}x{active_device.height})"
+                        if (active_device.width > 0 and active_device.height > 0)
+                        else ""
+                    )
+                    devices.append(
+                        WebcamDeviceInfo(
+                            index=idx,
+                            label=f"Camera {idx}: {name}{res_str}",
+                            width=active_device.width,
+                            height=active_device.height,
+                            fps=active_device.fps,
+                        )
+                    )
+                else:
+                    devices.append(
+                        WebcamDeviceInfo(
+                            index=idx,
+                            label=f"Camera {idx}: {name}",
+                            width=0,
+                            height=0,
+                            fps=0.0,
+                        )
+                    )
+            return devices
+
+    devices = []
     opener = capture_factory or _open_webcam_capture
 
     prev_log_level: int | None = None
@@ -119,7 +189,7 @@ class WebcamVideoSource(VideoSource):
         height: int | None = 480,
         nominal_fps: float = 30.0,
         read_timeout_s: float = 2.0,
-        first_frame_timeout_s: float = 3.0,
+        first_frame_timeout_s: float = 6.0,
         capture_factory: Callable[[int], Any] | None = None,
     ) -> None:
         if int(device_index) < 0:

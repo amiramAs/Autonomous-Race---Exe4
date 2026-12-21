@@ -937,9 +937,21 @@ class AppSessionManager:
                     if cfg.overhead_enabled:
                         overhead_changed = True
 
+            if overhead_changed and cfg.overhead_enabled and not self._overhead_replay_active:
+                self._overhead_mode = "connecting"
+                self._overhead_active = False
+                self._overhead_error = None
+
         if must_stop_running:
             self.stop()
         if overhead_changed:
+            if self._config.overhead_enabled and not self._overhead_replay_active:
+                self._publish_overhead_jpeg(
+                    _render_idle_frame(
+                        f"CONNECTING CAMERA {self._config.overhead_camera_index}...",
+                        "Opening overhead webcam",
+                    )
+                )
             self._sync_overhead_webcam()
         return self.get_status()
 
