@@ -9,6 +9,7 @@ from src.telemetry.passive import (
 )
 from src.telemetry.recorder import CSV_HEADER, RaceRecorder
 from src.telemetry.video_source import VideoFileSource
+from src.telemetry.webcam_source import WebcamDeviceInfo, WebcamVideoSource, list_available_webcams
 
 __all__ = [
     "CSV_HEADER",
@@ -19,4 +20,7 @@ __all__ = [
     "PassthroughBaselinePerception",
     "RaceRecorder",
     "VideoFileSource",
+    "WebcamDeviceInfo",
+    "WebcamVideoSource",
+    "list_available_webcams",
 ]

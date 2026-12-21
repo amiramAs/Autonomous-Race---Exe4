@@ -32,7 +32,14 @@ from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
 from src.simulator import SUPPORTED_THEMES, CarPhysicsConfig, FpvSimulator, TrackTheme
 from src.simulator.manual import update_manual_controls
-from src.telemetry import OverlayRenderer, RaceRecorder, VideoFileSource
+from src.telemetry import (
+    OverlayRenderer,
+    RaceRecorder,
+    VideoFileSource,
+    WebcamDeviceInfo,
+    WebcamVideoSource,
+    list_available_webcams,
+)
 
 SourceMode = Literal["sim", "real", "recording"]
 DriveMode = Literal["autonomous", "manual"]
@@ -62,6 +69,10 @@ class SessionConfig:
     auto_delay_calibration: bool = True
     sim_fps: float = 25.0
     sim_delay_ms: int = 400
+    overhead_enabled: bool = False
+    overhead_camera_index: int = 0
+    overhead_width: int = 640
+    overhead_height: int = 480
 
 
 @dataclass
@@ -147,9 +158,12 @@ class AppSessionManager:
         controller_factory: Callable[[], Controller] = PurePursuitController,
         real_source_factory: Callable[[CarCalibration], VideoSource] | None = None,
         real_actuator_factory: Callable[[CarCalibration, bool], CarActuator] | None = None,
+        overhead_source_factory: Callable[[int, int, int], VideoSource] | None = None,
+        overhead_scanner: Callable[[WebcamDeviceInfo | None], list[WebcamDeviceInfo]] | None = None,
         manual_timeout_s: float = 0.6,
         sim_display_height: int = 360,
         video_display_height: int = 450,
+        overhead_display_height: int = 320,
     ) -> None:
         self.project_root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[2]
         self._perception_factory = perception_factory
@@ -158,14 +172,25 @@ class AppSessionManager:
         self._real_actuator_factory = real_actuator_factory or (
             lambda cal, dry_run: WifiCarActuator(cal.protocol, dry_run=dry_run)
         )
+        self._overhead_source_factory = overhead_source_factory or (
+            lambda idx, w, h: WebcamVideoSource(device_index=idx, width=w, height=h)
+        )
+        self._overhead_scanner = overhead_scanner or (
+            lambda active: list_available_webcams(max_index=5, active_device=active)
+        )
         self.manual_timeout_s = max(0.1, float(manual_timeout_s))
         self.sim_display_height = int(sim_display_height)
         self.video_display_height = int(video_display_height)
+        self.overhead_display_height = int(overhead_display_height)
 
         self._lock = threading.Lock()
+        self._overhead_op_lock = threading.Lock()
         self._frame_cond = threading.Condition()
+        self._overhead_cond = threading.Condition()
         self._stop_event = threading.Event()
+        self._overhead_stop_event = threading.Event()
         self._worker: threading.Thread | None = None
+        self._overhead_worker: threading.Thread | None = None
 
         self._config = SessionConfig()
         self._manual = ManualInputState()
@@ -178,6 +203,16 @@ class AppSessionManager:
         self._active_actuator: CarActuator | None = None
         self._active_calibration: CarCalibration | None = None
 
+        # Overhead camera state (independent of main car loop for safety & pre-start preview)
+        self._overhead_source: VideoSource | None = None
+        self._overhead_latest_frame: Frame | None = None
+        self._overhead_mode: str = "off"  # off | webcam | replay | error
+        self._overhead_active: bool = False
+        self._overhead_error: str | None = None
+        self._overhead_resolution: str | None = None
+        self._overhead_fps: float = 0.0
+        self._overhead_replay_active: bool = False
+
         # Pending live commands applied safely inside the worker loop
         self._pending_reset: bool = False
         self._pending_track_reload: bool = False
@@ -185,9 +220,11 @@ class AppSessionManager:
         self._pending_drive_mode_change: bool = False
         self._pending_delay_change: bool = False
 
-        # Frame broadcast buffer
+        # Frame broadcast buffers
         self._latest_jpeg: bytes = _render_idle_frame()
         self._frame_seq: int = 1
+        self._overhead_jpeg: bytes = _render_idle_frame("OVERHEAD OFF", "Enable Overhead Webcam to preview")
+        self._overhead_seq: int = 1
 
         # Auto-select first discovered track and video if available
         options = self.get_options()
@@ -507,11 +544,23 @@ class AppSessionManager:
         }
 
     def get_status(self) -> dict[str, Any]:
-        """Return full current status, active configuration, and telemetry snapshot."""
+        """Return full current status, active configuration, telemetry snapshot, and overhead camera status."""
         with self._lock:
             running = self._worker is not None and self._worker.is_alive()
             cfg = asdict(self._config)
             tel = asdict(self._telemetry)
+            overhead_status = {
+                "enabled": bool(cfg["overhead_enabled"]),
+                "active": bool(self._overhead_active),
+                "mode": self._overhead_mode,
+                "camera_index": int(cfg["overhead_camera_index"]),
+                "width": int(cfg["overhead_width"]),
+                "height": int(cfg["overhead_height"]),
+                "resolution": self._overhead_resolution,
+                "fps": round(float(self._overhead_fps), 1),
+                "error": self._overhead_error,
+                "recording": bool(self._active_recording_dir and self._overhead_mode == "webcam" and self._overhead_active),
+            }
             return {
                 "running": running,
                 "state": self._state,
@@ -520,6 +569,7 @@ class AppSessionManager:
                 "recording_dir": self._active_recording_dir,
                 "last_error": self._last_error,
                 "telemetry": tel,
+                "overhead": overhead_status,
             }
 
     # --- Frame Streaming Helpers ---
@@ -540,11 +590,226 @@ class AppSessionManager:
                 self._frame_cond.wait(timeout=timeout)
             return self._frame_seq, self._latest_jpeg
 
+    def _publish_overhead_jpeg(self, jpeg_bytes: bytes) -> None:
+        with self._overhead_cond:
+            self._overhead_jpeg = jpeg_bytes
+            self._overhead_seq += 1
+            self._overhead_cond.notify_all()
+
+    def get_latest_overhead_jpeg(self) -> bytes:
+        with self._overhead_cond:
+            return self._overhead_jpeg
+
+    def wait_for_next_overhead_jpeg(self, last_seq: int, timeout: float = 0.5) -> tuple[int, bytes]:
+        with self._overhead_cond:
+            if self._overhead_seq == last_seq:
+                self._overhead_cond.wait(timeout=timeout)
+            return self._overhead_seq, self._overhead_jpeg
+
+    # --- Overhead Webcam Lifecycle ---
+
+    def scan_overhead_cameras(self) -> list[dict[str, Any]]:
+        """Probe available local webcams without interrupting an already-open overhead camera."""
+        active_info: WebcamDeviceInfo | None = None
+        with self._lock:
+            src = self._overhead_source
+            idx = self._config.overhead_camera_index
+            res = self._overhead_resolution
+            fps = self._overhead_fps
+        if src is not None:
+            if isinstance(src, WebcamVideoSource):
+                active_info = src.device_info()
+            else:
+                w, h = 0, 0
+                if res and "x" in res:
+                    try:
+                        w_s, h_s = res.split("x", 1)
+                        w, h = int(w_s), int(h_s)
+                    except ValueError:
+                        pass
+                res_str = f" ({w}x{h})" if (w > 0 and h > 0) else ""
+                active_info = WebcamDeviceInfo(index=idx, label=f"Camera {idx}{res_str}", width=w, height=h, fps=fps)
+
+        devices = self._overhead_scanner(active_info)
+        return [d.to_dict() for d in devices]
+
+    def _get_current_overhead_frame(self) -> Frame | None:
+        """Non-blocking fetch of the latest overhead webcam Frame for synchronized RaceRecorder."""
+        with self._lock:
+            if not self._config.overhead_enabled or self._overhead_mode != "webcam":
+                return None
+            src = self._overhead_source
+            cached = self._overhead_latest_frame
+        if src is not None and hasattr(src, "read_latest"):
+            latest = src.read_latest()  # type: ignore[attr-defined]
+            if latest is not None:
+                return latest
+        return cached
+
+    def _overhead_preview_loop(self, source: VideoSource) -> None:
+        last_seq = 0
+        last_pub_t = 0.0
+        ema_fps = source.fps if source.fps > 0 else 25.0
+        last_frame_t: float | None = None
+
+        while not self._overhead_stop_event.is_set():
+            frame: Frame | None = None
+            if hasattr(source, "wait_for_latest"):
+                last_seq, frame = source.wait_for_latest(last_seq, timeout=0.25)  # type: ignore[attr-defined]
+            else:
+                frame = source.read()
+
+            if self._overhead_stop_event.is_set():
+                break
+
+            if frame is None:
+                if hasattr(source, "is_alive") and not source.is_alive:  # type: ignore[attr-defined]
+                    err = getattr(source, "last_error", "") or "Overhead webcam disconnected."
+                    with self._lock:
+                        self._overhead_active = False
+                        self._overhead_latest_frame = None
+                        if not self._overhead_replay_active:
+                            self._overhead_mode = "error"
+                            self._overhead_error = err
+                    self._publish_overhead_jpeg(_render_idle_frame("OVERHEAD DISCONNECTED", err[:70]))
+                    break
+                if not hasattr(source, "wait_for_latest"):
+                    # Generic finite VideoSource ended
+                    with self._lock:
+                        self._overhead_active = False
+                        if not self._overhead_replay_active:
+                            self._overhead_mode = "error"
+                            self._overhead_error = "Overhead webcam stream ended."
+                    self._publish_overhead_jpeg(_render_idle_frame("OVERHEAD ENDED", "Camera stream stopped"))
+                    break
+                continue
+
+            now = time.perf_counter()
+            if last_frame_t is not None:
+                dt = max(now - last_frame_t, 1e-6)
+                inst_fps = min(120.0, 1.0 / dt)
+                ema_fps = 0.85 * ema_fps + 0.15 * inst_fps
+            last_frame_t = now
+            measured_fps = getattr(source, "measured_fps", ema_fps)
+            res_str = f"{frame.width}x{frame.height}"
+
+            with self._lock:
+                self._overhead_latest_frame = frame
+                if not self._overhead_replay_active:
+                    self._overhead_mode = "webcam"
+                    self._overhead_active = True
+                    self._overhead_error = None
+                    self._overhead_resolution = res_str
+                    self._overhead_fps = float(measured_fps)
+                should_publish = not self._overhead_replay_active
+
+            if should_publish and (now - last_pub_t) >= 0.035:
+                last_pub_t = now
+                disp = _resize_to_height(frame.image, self.overhead_display_height)
+                self._publish_overhead_jpeg(_encode_jpeg(disp, quality=80))
+
+    def _stop_overhead_webcam(self, *, clear_status: bool = True) -> None:
+        with self._overhead_op_lock:
+            self._overhead_stop_event.set()
+            worker = self._overhead_worker
+            src = self._overhead_source
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=1.5)
+            self._overhead_worker = None
+            if src is not None:
+                try:
+                    src.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._overhead_source = None
+                self._overhead_latest_frame = None
+                if clear_status and not self._overhead_replay_active:
+                    self._overhead_mode = "off"
+                    self._overhead_active = False
+                    self._overhead_error = None
+                    self._overhead_resolution = None
+                    self._overhead_fps = 0.0
+            if clear_status:
+                with self._lock:
+                    in_replay = self._overhead_replay_active
+                if not in_replay:
+                    self._publish_overhead_jpeg(_render_idle_frame("OVERHEAD OFF", "Enable Overhead Webcam to preview"))
+
+    def _start_overhead_webcam(self, index: int, width: int, height: int) -> None:
+        self._stop_overhead_webcam(clear_status=False)
+        with self._overhead_op_lock:
+            try:
+                source = self._overhead_source_factory(index, width, height)
+                source.open()
+            except Exception as exc:
+                err_msg = str(exc)
+                with self._lock:
+                    self._overhead_source = None
+                    self._overhead_latest_frame = None
+                    if not self._overhead_replay_active:
+                        self._overhead_mode = "error"
+                        self._overhead_active = False
+                        self._overhead_error = err_msg
+                        self._overhead_resolution = None
+                        self._overhead_fps = 0.0
+                self._publish_overhead_jpeg(_render_idle_frame("OVERHEAD ERROR", err_msg[:70]))
+                return
+
+            first_frame: Frame | None = None
+            if hasattr(source, "read_latest"):
+                first_frame = source.read_latest()  # type: ignore[attr-defined]
+            if first_frame is None:
+                try:
+                    first_frame = source.read()
+                except Exception:
+                    first_frame = None
+
+            res_str = f"{first_frame.width}x{first_frame.height}" if first_frame is not None else f"{width}x{height}"
+            self._overhead_stop_event.clear()
+            with self._lock:
+                self._overhead_source = source
+                self._overhead_latest_frame = first_frame
+                if not self._overhead_replay_active:
+                    self._overhead_mode = "webcam"
+                    self._overhead_active = True
+                    self._overhead_error = None
+                    self._overhead_resolution = res_str
+                    self._overhead_fps = float(source.fps)
+
+            if first_frame is not None:
+                with self._lock:
+                    in_replay = self._overhead_replay_active
+                if not in_replay:
+                    disp = _resize_to_height(first_frame.image, self.overhead_display_height)
+                    self._publish_overhead_jpeg(_encode_jpeg(disp, quality=80))
+
+            worker = threading.Thread(
+                target=self._overhead_preview_loop,
+                args=(source,),
+                name="overhead-preview-worker",
+                daemon=True,
+            )
+            self._overhead_worker = worker
+            worker.start()
+
+    def _sync_overhead_webcam(self) -> None:
+        with self._lock:
+            enabled = self._config.overhead_enabled
+            idx = self._config.overhead_camera_index
+            w = self._config.overhead_width
+            h = self._config.overhead_height
+        if enabled:
+            self._start_overhead_webcam(idx, w, h)
+        else:
+            self._stop_overhead_webcam(clear_status=True)
+
     # --- Settings & Controls API ---
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
-        """Validate and apply settings; hot-applies overlay, drive mode, track, theme, and recording live."""
+        """Validate and apply settings; hot-applies overlay, drive mode, track, theme, recording, and overhead webcam."""
         must_stop_running = False
+        overhead_changed = False
         with self._lock:
             running = self._worker is not None and self._worker.is_alive()
             cfg = self._config
@@ -643,8 +908,39 @@ class AppSessionManager:
                     if running and cfg.source_mode == "sim":
                         self._pending_delay_change = True
 
+            if "overhead_enabled" in updates and updates["overhead_enabled"] is not None:
+                new_oh_en = bool(updates["overhead_enabled"])
+                if new_oh_en != cfg.overhead_enabled:
+                    cfg.overhead_enabled = new_oh_en
+                    overhead_changed = True
+
+            if "overhead_camera_index" in updates and updates["overhead_camera_index"] is not None:
+                new_idx = int(updates["overhead_camera_index"])
+                if new_idx < 0 or new_idx > 15:
+                    raise ValueError(f"overhead_camera_index must be between 0 and 15, got {new_idx}")
+                if new_idx != cfg.overhead_camera_index:
+                    cfg.overhead_camera_index = new_idx
+                    if cfg.overhead_enabled:
+                        overhead_changed = True
+
+            if "overhead_width" in updates and updates["overhead_width"] is not None:
+                new_w = max(160, min(3840, int(updates["overhead_width"])))
+                if new_w != cfg.overhead_width:
+                    cfg.overhead_width = new_w
+                    if cfg.overhead_enabled:
+                        overhead_changed = True
+
+            if "overhead_height" in updates and updates["overhead_height"] is not None:
+                new_h = max(120, min(2160, int(updates["overhead_height"])))
+                if new_h != cfg.overhead_height:
+                    cfg.overhead_height = new_h
+                    if cfg.overhead_enabled:
+                        overhead_changed = True
+
         if must_stop_running:
             self.stop()
+        if overhead_changed:
+            self._sync_overhead_webcam()
         return self.get_status()
 
     @staticmethod
@@ -787,8 +1083,9 @@ class AppSessionManager:
         return self.get_status()
 
     def shutdown(self) -> None:
-        """Cleanly halt any running session on server shutdown."""
+        """Cleanly halt any running session and release overhead webcam on server shutdown."""
         self.stop(render_idle=False)
+        self._stop_overhead_webcam(clear_status=True)
 
     # --- Internal Worker & Mode Loops ---
 
@@ -990,7 +1287,7 @@ class AppSessionManager:
                     )
 
                 if recorder is not None and ovl_img is not None:
-                    recorder.record(frame, ovl_img, cmd)
+                    recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
 
                 fpv_view = ovl_img if (overlay_on and ovl_img is not None) else frame.image
                 minimap = sim.render_top_down(size=self.sim_display_height)
@@ -1170,7 +1467,7 @@ class AppSessionManager:
                         )
 
                     if recorder is not None and ovl_img is not None:
-                        recorder.record(frame, ovl_img, cmd)
+                        recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
 
                     view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
                     disp = _resize_to_height(view_img, self.video_display_height)
@@ -1201,79 +1498,130 @@ class AppSessionManager:
         with self._lock:
             self._active_track_name = vpath.name
 
+        sibling_overhead_path = vpath.parent / "overhead.mp4"
+        has_sibling_overhead = sibling_overhead_path.exists() and vpath.name.lower() != "overhead.mp4"
+
         perception = self._perception_factory()
         controller = self._controller_factory()
         overlay = OverlayRenderer()
         recorder: RaceRecorder | None = None
 
+        if has_sibling_overhead:
+            with self._lock:
+                self._overhead_replay_active = True
+                self._overhead_mode = "replay"
+                self._overhead_active = True
+                self._overhead_error = None
+
         try:
             while not self._stop_event.is_set():
                 source = VideoFileSource(vpath)
+                overhead_replay: VideoFileSource | None = None
+                if has_sibling_overhead:
+                    try:
+                        cand = VideoFileSource(sibling_overhead_path)
+                        cand.open()
+                        overhead_replay = cand
+                    except Exception:
+                        overhead_replay = None
                 controller.reset()
                 if hasattr(perception, "reset"):
                     perception.reset()
 
-                with source:
-                    dt = 1.0 / max(source.fps, 1.0)
-                    ema_fps = source.fps
-                    frame_period = 1.0 / max(source.fps, 1.0)
+                try:
+                    with source:
+                        dt = 1.0 / max(source.fps, 1.0)
+                        ema_fps = source.fps
+                        frame_period = 1.0 / max(source.fps, 1.0)
 
-                    while not self._stop_event.is_set():
-                        t0 = time.perf_counter()
+                        while not self._stop_event.is_set():
+                            t0 = time.perf_counter()
 
-                        with self._lock:
-                            overlay_on = self._config.overlay_enabled
-                            want_record = self._config.record_enabled
-                            rec_name = self._config.record_name
-                            auto_speed_pct = self._config.auto_speed_pct
-                            do_reset = self._pending_reset
-                            self._pending_reset = False
+                            with self._lock:
+                                overlay_on = self._config.overlay_enabled
+                                want_record = self._config.record_enabled
+                                rec_name = self._config.record_name
+                                auto_speed_pct = self._config.auto_speed_pct
+                                do_reset = self._pending_reset
+                                self._pending_reset = False
 
-                        if do_reset:
-                            break
+                            if do_reset:
+                                break
 
-                        recorder = self._sync_recorder(recorder, want_record, source.fps, "recording", rec_name)
+                            recorder = self._sync_recorder(recorder, want_record, source.fps, "recording", rec_name)
 
-                        frame = source.read()
-                        if frame is None:
-                            break
+                            frame = source.read()
+                            if frame is None:
+                                break
 
-                        state = perception.process(frame)
-                        cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
+                            ov_replay_frame: Frame | None = None
+                            if overhead_replay is not None:
+                                ov_replay_frame = overhead_replay.read()
+                                if ov_replay_frame is not None:
+                                    with self._lock:
+                                        self._overhead_mode = "replay"
+                                        self._overhead_active = True
+                                        self._overhead_error = None
+                                        self._overhead_resolution = f"{ov_replay_frame.width}x{ov_replay_frame.height}"
+                                        self._overhead_fps = float(overhead_replay.fps)
+                                    ov_disp = _resize_to_height(ov_replay_frame.image, self.overhead_display_height)
+                                    self._publish_overhead_jpeg(_encode_jpeg(ov_disp, quality=80))
 
-                        proc_s = max(time.perf_counter() - t0, 1e-6)
-                        ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
+                            state = perception.process(frame)
+                            cmd = self._scale_auto_command(controller.compute(state, dt), auto_speed_pct)
 
-                        ovl_img: np.ndarray | None = None
-                        if overlay_on or recorder is not None:
-                            ovl_img = overlay.render(
-                                frame,
-                                state,
-                                cmd,
-                                measured_fps=ema_fps,
-                                mode="RECORDING",
-                                elapsed_time=frame.timestamp,
-                            )
+                            proc_s = max(time.perf_counter() - t0, 1e-6)
+                            ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
 
-                        if recorder is not None and ovl_img is not None:
-                            recorder.record(frame, ovl_img, cmd)
+                            ovl_img: np.ndarray | None = None
+                            if overlay_on or recorder is not None:
+                                ovl_img = overlay.render(
+                                    frame,
+                                    state,
+                                    cmd,
+                                    measured_fps=ema_fps,
+                                    mode="RECORDING",
+                                    elapsed_time=frame.timestamp,
+                                )
 
-                        view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
-                        disp = _resize_to_height(view_img, self.video_display_height)
-                        self._publish_jpeg(_encode_jpeg(disp))
+                            if recorder is not None and ovl_img is not None:
+                                rec_ov = ov_replay_frame if ov_replay_frame is not None else self._get_current_overhead_frame()
+                                recorder.record(frame, ovl_img, cmd, overhead_frame=rec_ov)
 
-                        self._update_telemetry(frame, state, cmd, ema_fps)
+                            view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
+                            disp = _resize_to_height(view_img, self.video_display_height)
+                            self._publish_jpeg(_encode_jpeg(disp))
 
-                        elapsed = time.perf_counter() - t0
-                        sleep_s = frame_period - elapsed
-                        if sleep_s > 0.001:
-                            self._stop_event.wait(timeout=sleep_s)
+                            self._update_telemetry(frame, state, cmd, ema_fps)
+
+                            elapsed = time.perf_counter() - t0
+                            sleep_s = frame_period - elapsed
+                            if sleep_s > 0.001:
+                                self._stop_event.wait(timeout=sleep_s)
+                finally:
+                    if overhead_replay is not None:
+                        overhead_replay.close()
 
                 with self._lock:
                     should_loop = self._config.loop_video
                 if not should_loop:
                     break
         finally:
+            if has_sibling_overhead:
+                restore_idle = False
+                with self._lock:
+                    self._overhead_replay_active = False
+                    if self._config.overhead_enabled and self._overhead_source is not None:
+                        self._overhead_mode = "webcam"
+                        self._overhead_active = True
+                    else:
+                        self._overhead_mode = "off"
+                        self._overhead_active = False
+                        self._overhead_resolution = None
+                        self._overhead_fps = 0.0
+                        restore_idle = True
+                if restore_idle:
+                    self._publish_overhead_jpeg(_render_idle_frame("OVERHEAD OFF", "Enable Overhead Webcam to preview"))
             if recorder is not None:
                 recorder.close()
 

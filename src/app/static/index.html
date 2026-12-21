@@ -17,7 +17,7 @@
     </div>
     <div class="topbar-right">
       <span class="badge badge-neutral" id="statusBadge">IDLE</span>
-      <span class="badge badge-rec hidden" id="recBadge"><span class="rec-dot"></span>REC</span>
+      <span class="badge badge-rec hidden" id="recBadge"><span class="rec-dot"></span><span id="recBadgeText">REC</span></span>
       <button class="btn btn-estop btn-estop-header" id="btnEstopTop" type="button" title="Emergency Stop (Esc)">
         E-STOP
       </button>
@@ -38,6 +38,22 @@
           <div class="offtrack-banner hidden" id="offTrackBanner">OFF TRACK</div>
         </div>
         <div class="error-banner hidden" id="errorBanner"></div>
+      </div>
+
+      <!-- Overhead Camera Live / Replay Viewport -->
+      <div class="video-card hidden" id="overheadCard">
+        <div class="overhead-card-bar">
+          <div class="overhead-bar-left">
+            <span class="overhead-title" id="overheadCardTitle">Overhead Camera (Webcam)</span>
+            <span class="pill" id="overheadStatusPill">OFF</span>
+            <span class="badge badge-rec hidden" id="overheadRecBadge"><span class="rec-dot"></span>REC</span>
+          </div>
+          <button class="btn btn-xs btn-secondary" id="btnToggleOverheadPreview" type="button">Hide Preview</button>
+        </div>
+        <div class="video-wrapper overhead-wrapper" id="overheadStreamWrap">
+          <img id="overheadStream" alt="Overhead Camera Stream" />
+        </div>
+        <div class="error-banner hidden" id="overheadErrorBanner"></div>
       </div>
 
       <!-- Telemetry Bar -->
@@ -374,12 +390,48 @@
         </div>
       </div>
 
+      <!-- Overhead Camera (Webcam) Card -->
+      <div class="card" id="panelOverhead">
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">Overhead Camera (Webcam)</div>
+            <div class="hint">Live top-down view &amp; save overhead.mp4 with recording</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="toggleOverhead" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="overhead-controls mt-sm" id="overheadControls">
+          <div class="card-header-row">
+            <label class="field-label" for="overheadCameraSelect">Webcam Device</label>
+            <button class="btn btn-xs btn-secondary" id="btnScanCameras" type="button">Scan</button>
+          </div>
+          <select id="overheadCameraSelect" class="input-field">
+            <option value="0">Camera 0</option>
+            <option value="1">Camera 1</option>
+            <option value="2">Camera 2</option>
+            <option value="3">Camera 3</option>
+          </select>
+
+          <label class="field-label mt-sm" for="overheadResolutionSelect">Resolution</label>
+          <select id="overheadResolutionSelect" class="input-field">
+            <option value="640x480">640 &times; 480 (Fast)</option>
+            <option value="1280x720">1280 &times; 720 (HD)</option>
+            <option value="1920x1080">1920 &times; 1080 (Full HD)</option>
+          </select>
+
+          <div class="info-box mt-sm" id="overheadInfoBox">Status : OFF</div>
+        </div>
+      </div>
+
       <!-- Race Recording Card -->
       <div class="card">
         <div class="toggle-row">
           <div>
             <div class="toggle-title">Record Session</div>
-            <div class="hint">Save original.mp4, overlay.mp4 &amp; commands.csv</div>
+            <div class="hint" id="recordHint">Save original.mp4, overlay.mp4 &amp; commands.csv</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="toggleRecord" />

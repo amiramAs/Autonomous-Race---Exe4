@@ -18,6 +18,9 @@ from src.telemetry import (
     PassthroughBaselinePerception,
     RaceRecorder,
     VideoFileSource,
+    WebcamDeviceInfo,
+    WebcamVideoSource,
+    list_available_webcams,
 )
 
 
@@ -147,3 +150,139 @@ def test_passive_runner_end_to_end_with_rejected_frames(tmp_path: Path) -> None:
     assert float(rows[4][3]) == pytest.approx(0.0)  # frame 3 (black)
     assert float(rows[8][3]) == pytest.approx(0.0)  # frame 7 (black)
     assert float(rows[1][3]) == pytest.approx(40.0)  # frame 0 (valid)
+
+
+class _FakeWebcamCapture:
+    """In-memory VideoCapture stand-in for offline WebcamVideoSource tests."""
+
+    def __init__(self, *, opened: bool = True, width: int = 160, height: int = 120, fps: float = 30.0) -> None:
+        self._opened = opened
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.released = False
+        self._count = 0
+
+    def isOpened(self) -> bool:
+        return self._opened and not self.released
+
+    def get(self, prop_id: int) -> float:
+        if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self.width)
+        if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self.height)
+        if prop_id == cv2.CAP_PROP_FPS:
+            return float(self.fps)
+        return 0.0
+
+    def set(self, prop_id: int, value: float) -> bool:
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if not self.isOpened():
+            return False, None
+        img = np.full((self.height, self.width, 3), (200, 80, (self._count * 10) % 255), dtype=np.uint8)
+        self._count += 1
+        return True, img
+
+    def release(self) -> None:
+        self.released = True
+
+
+def test_webcam_video_source_reads_and_closes_cleanly() -> None:
+    cap = _FakeWebcamCapture(opened=True, width=160, height=120, fps=30.0)
+    src = WebcamVideoSource(device_index=1, width=160, height=120, capture_factory=lambda _idx: cap)
+
+    with src:
+        assert src.is_alive is True
+        assert src.frame_size == (160, 120)
+        latest = src.read_latest()
+        assert latest is not None
+        assert latest.width == 160 and latest.height == 120
+        nxt = src.read()
+        assert nxt is not None
+        assert nxt.width == 160 and nxt.height == 120
+        info = src.device_info()
+        assert info.index == 1 and info.width == 160 and info.height == 120
+
+    assert cap.released is True
+    assert src.is_alive is False
+
+
+def test_webcam_video_source_open_failure_raises() -> None:
+    src = WebcamVideoSource(device_index=3, capture_factory=lambda _idx: _FakeWebcamCapture(opened=False))
+    with pytest.raises(ConnectionError, match="Camera 3"):
+        src.open()
+
+
+def test_list_available_webcams_skips_active_device() -> None:
+    probed: list[int] = []
+
+    def _factory(idx: int) -> _FakeWebcamCapture:
+        probed.append(idx)
+        return _FakeWebcamCapture(opened=(idx in (0, 2)), width=640, height=480, fps=30.0)
+
+    active = WebcamDeviceInfo(index=1, label="Camera 1 (1280x720)", width=1280, height=720, fps=30.0)
+    devices = list_available_webcams(max_index=4, active_device=active, capture_factory=_factory)
+
+    assert 1 not in probed  # Active camera was NOT reopened/disturbed
+    assert [d.index for d in devices] == [0, 1, 2]
+    assert devices[1].label == "Camera 1 (1280x720)"
+
+
+def test_race_recorder_writes_synchronized_overhead_video(tmp_path: Path) -> None:
+    run_dir = tmp_path / "race_with_overhead"
+    renderer = OverlayRenderer()
+    n_frames = 10
+    fps = 25.0
+
+    with RaceRecorder(run_dir, fps=fps) as rec:
+        for i in range(n_frames):
+            img = np.full((180, 320, 3), (40, 40, 40), dtype=np.uint8)
+            frame = Frame(image=img, frame_id=i, timestamp=i / fps, fps=fps)
+            cmd = ControlCommand(wheel=50.0, speed=50.0)
+            ovl = renderer.render(frame, LaneState(is_valid=True, confidence=0.9), cmd)
+            oh_img = np.full((120, 160, 3), (220, 50, 30), dtype=np.uint8)
+            oh_frame = Frame(image=oh_img, frame_id=i, timestamp=i / fps, fps=30.0)
+            rec.record(frame, ovl, cmd, overhead_frame=oh_frame)
+
+    assert rec.frames_recorded == n_frames
+    assert rec.overhead_frames_recorded == n_frames
+    assert rec.overhead_video_path.exists()
+
+    cap = cv2.VideoCapture(str(rec.overhead_video_path))
+    count = 0
+    w, h = 0, 0
+    while True:
+        ok, im = cap.read()
+        if not ok:
+            break
+        h, w = im.shape[:2]
+        count += 1
+    cap.release()
+    assert count == n_frames
+    assert (w, h) == (160, 120)
+
+
+def test_race_recorder_overhead_mid_run_backfill_and_drop_hold(tmp_path: Path) -> None:
+    run_dir = tmp_path / "race_overhead_mid"
+    renderer = OverlayRenderer()
+    fps = 25.0
+
+    with RaceRecorder(run_dir, fps=fps) as rec:
+        for i in range(8):
+            img = np.full((180, 320, 3), (45, 45, 45), dtype=np.uint8)
+            frame = Frame(image=img, frame_id=i, timestamp=i / fps, fps=fps)
+            cmd = ControlCommand(wheel=50.0, speed=40.0)
+            ovl = renderer.render(frame, LaneState(is_valid=True, confidence=0.9), cmd)
+            oh = np.full((120, 160, 3), (30, 210, 40), dtype=np.uint8) if (3 <= i <= 5) else None
+            rec.record(frame, ovl, cmd, overhead_frame=oh)
+
+    assert rec.frames_recorded == 8
+    assert rec.overhead_frames_recorded == 8
+    cap = cv2.VideoCapture(str(rec.overhead_video_path))
+    count = 0
+    while cap.read()[0]:
+        count += 1
+    cap.release()
+    assert count == 8

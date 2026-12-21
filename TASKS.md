@@ -64,6 +64,7 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [ ] **4.3** KISS Smartphone Web App (`src/app/`): mobile-friendly web UI showing live video + overlay, Start / Stop / Emergency Stop buttons, mode selector (`sim` / `passive` / `real`), and basic telemetry for non-CS students.
 - [ ] **4.4** Automatic controller optimization (post-real-car calibration): run automated parameter optimization on the reality-calibrated simulator (across all tracks with latency/noise and lateral safety margins) to maximize laps/minute, save tuned controller config, and verify measurable lap-time gain on the physical car.
 - [x] **4.5** Unified Web Control Center GUI (`src/app/`): single browser-based dashboard (PC & smartphone) unifying Simulator, Real Car, and Recording modes with Autonomous/Manual switching, live Overlay on/off toggle, Simulator track & theme selectors, video playback picker, and race recording (`original.mp4`, `overlay.mp4`, `commands.csv`).
+- [x] **4.6** Overhead Webcam Live Preview & Synchronized Recording (`src/telemetry/webcam_source.py`, `src/app/`): browser-controlled USB webcam `VideoSource` with live preview, synchronized raw `overhead.mp4` recording alongside car artifacts, and automatic synced overhead replay in Recording mode (Phase 2 F1 ready).
 
 ### M5 — Testing Strategy, Races, Class Demo & Summary *(To-Do #8, #9, #10, #11)*
 - [ ] **5.1** Testing strategy & automated suite (`docs/testing-strategy.md` + `tests/`): unit tests, multi-track sim regressions, bad-frame injection tests, and FPS/latency checks.

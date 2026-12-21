@@ -194,6 +194,50 @@ body {
   display: block;
 }
 
+/* Overhead Camera Viewport */
+.overhead-card-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.overhead-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.overhead-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text);
+}
+
+.overhead-wrapper {
+  min-height: 180px;
+}
+
+#overheadStream {
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+  object-fit: contain;
+  display: block;
+}
+
+.overhead-controls {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
 .video-pills {
   position: absolute;
   bottom: 10px;

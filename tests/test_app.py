@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from src.app import AppSessionManager, create_app
 from src.core.interfaces import CarActuator, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame
+from src.telemetry import WebcamDeviceInfo, WebcamVideoSource
 
 
 def _wait_until(predicate, timeout: float = 4.0, interval: float = 0.03) -> bool:
@@ -553,4 +554,212 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
         res_estop = client.post("/api/estop")
         assert res_estop.status_code == 200
         assert res_estop.json()["state"] == "estopped"
+
+
+class _FakeOverheadCap:
+    """In-memory overhead webcam capture producing distinct blue-tinted frames."""
+
+    def __init__(self, width: int = 160, height: int = 120) -> None:
+        self.width = width
+        self.height = height
+        self.released = False
+
+    def isOpened(self) -> bool:
+        return not self.released
+
+    def get(self, prop_id: int) -> float:
+        if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self.width)
+        if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self.height)
+        if prop_id == cv2.CAP_PROP_FPS:
+            return 30.0
+        return 0.0
+
+    def set(self, prop_id: int, value: float) -> bool:
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if self.released:
+            return False, None
+        time.sleep(0.01)
+        return True, np.full((self.height, self.width, 3), (230, 70, 30), dtype=np.uint8)
+
+    def release(self) -> None:
+        self.released = True
+
+
+def test_overhead_webcam_preview_and_real_car_synced_recording(tmp_path: Path) -> None:
+    fake_car_source = _FakeVideoSource(max_frames=None, fps=30.0)
+    mock_actuator = _MockActuator()
+    created_caps: list[_FakeOverheadCap] = []
+
+    def _oh_factory(idx: int, w: int, h: int) -> VideoSource:
+        cap = _FakeOverheadCap(width=w, height=h)
+        created_caps.append(cap)
+        return WebcamVideoSource(device_index=idx, width=w, height=h, capture_factory=lambda _i: cap)
+
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: fake_car_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+        overhead_source_factory=_oh_factory,
+    )
+    try:
+        # Enable overhead webcam before starting the car session
+        st = mgr.update_settings(
+            {
+                "overhead_enabled": True,
+                "overhead_camera_index": 1,
+                "overhead_width": 160,
+                "overhead_height": 120,
+            }
+        )
+        assert st["overhead"]["enabled"] is True
+        assert st["overhead"]["active"] is True
+        assert st["overhead"]["mode"] == "webcam"
+        assert st["overhead"]["resolution"] == "160x120"
+        assert mgr.get_latest_overhead_jpeg().startswith(b"\xff\xd8")
+
+        # Start Real Car session with recording enabled
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "manual",
+                "record_enabled": True,
+                "record_name": "dual_run",
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 6, timeout=4.0)
+        assert mgr.get_status()["overhead"]["recording"] is True
+
+        mgr.stop()
+
+        out_dir = tmp_path / "recordings" / "dual_run"
+        assert (out_dir / "original.mp4").exists()
+        assert (out_dir / "overlay.mp4").exists()
+        assert (out_dir / "overhead.mp4").exists()
+        assert (out_dir / "commands.csv").exists()
+
+        with (out_dir / "commands.csv").open("r", encoding="utf-8") as fh:
+            csv_rows = len(list(csv.reader(fh))) - 1
+        assert csv_rows >= 6
+
+        for fname in ("original.mp4", "overlay.mp4", "overhead.mp4"):
+            cap = cv2.VideoCapture(str(out_dir / fname))
+            cnt = 0
+            while cap.read()[0]:
+                cnt += 1
+            cap.release()
+            assert cnt == csv_rows
+
+        # Turning overhead off cleanly releases the webcam
+        st_off = mgr.update_settings({"overhead_enabled": False})
+        assert st_off["overhead"]["mode"] == "off"
+        assert st_off["overhead"]["active"] is False
+        assert created_caps and created_caps[0].released is True
+    finally:
+        mgr.shutdown()
+
+
+def test_recording_mode_replays_sibling_overhead_video_in_sync(tmp_path: Path) -> None:
+    run_dir = tmp_path / "recordings" / "saved_session"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    orig_path = _make_sample_video(run_dir / "original.mp4", num_frames=10, fps=25.0)
+
+    # Create distinct green sibling overhead.mp4
+    oh_path = run_dir / "overhead.mp4"
+    writer = cv2.VideoWriter(str(oh_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 120))
+    assert writer.isOpened()
+    for _ in range(10):
+        writer.write(np.full((120, 160, 3), (30, 220, 40), dtype=np.uint8))
+    writer.release()
+
+    mgr = AppSessionManager(project_root=tmp_path)
+    try:
+        mgr.start(
+            {
+                "source_mode": "recording",
+                "video_path": str(orig_path),
+                "loop_video": True,
+                "record_enabled": False,
+            }
+        )
+        assert _wait_until(
+            lambda: mgr.get_status()["overhead"]["mode"] == "replay" and mgr.get_status()["overhead"]["active"],
+            timeout=4.0,
+        )
+        oh_img = cv2.imdecode(np.frombuffer(mgr.get_latest_overhead_jpeg(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert oh_img is not None
+        # Dominant green channel confirms sibling overhead.mp4 is streaming
+        mean_bgr = oh_img.mean(axis=(0, 1))
+        assert mean_bgr[1] > 180 and mean_bgr[0] < 80 and mean_bgr[2] < 80
+
+        mgr.stop()
+        assert mgr.get_status()["overhead"]["mode"] == "off"
+        assert mgr.get_status()["overhead"]["active"] is False
+    finally:
+        mgr.shutdown()
+
+
+def test_overhead_webcam_error_does_not_block_real_car(tmp_path: Path) -> None:
+    fake_source = _FakeVideoSource(max_frames=None, fps=30.0)
+    mock_actuator = _MockActuator()
+
+    def _failing_oh(_idx: int, _w: int, _h: int) -> VideoSource:
+        raise ConnectionError("Failed to open overhead webcam (Camera 2).")
+
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: fake_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+        overhead_source_factory=_failing_oh,
+    )
+    try:
+        st = mgr.update_settings({"overhead_enabled": True, "overhead_camera_index": 2})
+        assert st["overhead"]["mode"] == "error"
+        assert st["overhead"]["active"] is False
+        assert "Camera 2" in (st["overhead"]["error"] or "")
+
+        # Car session must still run normally despite broken webcam
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "manual",
+                "record_enabled": False,
+            }
+        )
+        assert _wait_until(lambda: len(mock_actuator.commands) >= 3, timeout=3.0)
+        assert mgr.get_status()["running"] is True
+        mgr.stop()
+    finally:
+        mgr.shutdown()
+
+
+def test_overhead_rest_endpoints_and_camera_scan(tmp_path: Path) -> None:
+    fake_cams = [
+        WebcamDeviceInfo(index=0, label="Camera 0 (640x480)", width=640, height=480, fps=30.0),
+        WebcamDeviceInfo(index=1, label="Camera 1 (1280x720)", width=1280, height=720, fps=30.0),
+    ]
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        overhead_scanner=lambda _active: fake_cams,
+    )
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        res_scan = client.get("/api/overhead/cameras")
+        assert res_scan.status_code == 200
+        cams = res_scan.json()["cameras"]
+        assert len(cams) == 2
+        assert cams[1]["label"] == "Camera 1 (1280x720)"
+
+        res_snap = client.get("/api/overhead/snapshot.jpg")
+        assert res_snap.status_code == 200
+        assert res_snap.headers["content-type"] == "image/jpeg"
+        assert res_snap.content.startswith(b"\xff\xd8")
+
+        # Invalid camera index rejected cleanly
+        assert client.post("/api/settings", json={"overhead_camera_index": -1}).status_code == 400
+        assert client.post("/api/settings", json={"overhead_camera_index": 99}).status_code == 400
 

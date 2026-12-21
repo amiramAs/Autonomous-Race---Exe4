@@ -34,10 +34,14 @@ class RaceRecorder:
 
         self._orig_writer: cv2.VideoWriter | None = None
         self._ovl_writer: cv2.VideoWriter | None = None
+        self._overhead_writer: cv2.VideoWriter | None = None
+        self._overhead_size: tuple[int, int] | None = None
+        self._last_overhead_img: np.ndarray | None = None
         self._csv_file: IO[str] | None = None
         self._csv_writer: Any = None
         self._start_timestamp: float | None = None
         self.frames_recorded: int = 0
+        self.overhead_frames_recorded: int = 0
         self._is_open = False
 
     @property
@@ -47,6 +51,10 @@ class RaceRecorder:
     @property
     def overlay_video_path(self) -> Path:
         return self.output_dir / "overlay.mp4"
+
+    @property
+    def overhead_video_path(self) -> Path:
+        return self.output_dir / "overhead.mp4"
 
     @property
     def csv_path(self) -> Path:
@@ -72,8 +80,23 @@ class RaceRecorder:
             raise RuntimeError(f"Failed to initialize VideoWriter in {self.output_dir} with codec {self._fourcc_str!r}.")
         self._frame_size = size
 
-    def record(self, frame: Frame, overlay_image: np.ndarray, command: ControlCommand) -> None:
-        """Write one synchronized frame across original.mp4, overlay.mp4, and commands.csv."""
+    def _open_overhead_writer(self, size: tuple[int, int]) -> None:
+        fourcc = cv2.VideoWriter_fourcc(*self._fourcc_str)
+        self._overhead_writer = cv2.VideoWriter(str(self.overhead_video_path), fourcc, self.fps, size)
+        if not self._overhead_writer.isOpened():
+            raise RuntimeError(
+                f"Failed to initialize overhead VideoWriter in {self.output_dir} with codec {self._fourcc_str!r}."
+            )
+        self._overhead_size = size
+
+    def record(
+        self,
+        frame: Frame,
+        overlay_image: np.ndarray,
+        command: ControlCommand,
+        overhead_frame: Frame | np.ndarray | None = None,
+    ) -> None:
+        """Write one synchronized frame across original.mp4, overlay.mp4, commands.csv, and optional overhead.mp4."""
         if not self._is_open:
             self.open()
 
@@ -93,6 +116,33 @@ class RaceRecorder:
         assert self._orig_writer is not None and self._ovl_writer is not None and self._csv_writer is not None
         self._orig_writer.write(orig_img)
         self._ovl_writer.write(ovl_img)
+
+        ov_img = overhead_frame.image if isinstance(overhead_frame, Frame) else overhead_frame
+        if ov_img is not None:
+            oh, ow = ov_img.shape[:2]
+            if self._overhead_writer is None:
+                self._open_overhead_writer((ow, oh))
+                if self.frames_recorded > 0:
+                    blank = np.zeros((oh, ow, 3), dtype=np.uint8)
+                    for _ in range(self.frames_recorded):
+                        assert self._overhead_writer is not None
+                        self._overhead_writer.write(blank)
+                        self.overhead_frames_recorded += 1
+            assert self._overhead_size is not None and self._overhead_writer is not None
+            exp_ow, exp_oh = self._overhead_size
+            if (ow, oh) != (exp_ow, exp_oh):
+                ov_img = cv2.resize(ov_img, (exp_ow, exp_oh))
+            self._overhead_writer.write(ov_img)
+            self._last_overhead_img = ov_img
+            self.overhead_frames_recorded += 1
+        elif self._overhead_writer is not None and self._overhead_size is not None:
+            fallback = (
+                self._last_overhead_img
+                if self._last_overhead_img is not None
+                else np.zeros((self._overhead_size[1], self._overhead_size[0], 3), dtype=np.uint8)
+            )
+            self._overhead_writer.write(fallback)
+            self.overhead_frames_recorded += 1
 
         if self._start_timestamp is None:
             self._start_timestamp = frame.timestamp
@@ -116,6 +166,11 @@ class RaceRecorder:
         if self._ovl_writer is not None:
             self._ovl_writer.release()
             self._ovl_writer = None
+        if self._overhead_writer is not None:
+            self._overhead_writer.release()
+            self._overhead_writer = None
+        self._overhead_size = None
+        self._last_overhead_img = None
         if self._csv_file is not None:
             self._csv_file.flush()
             self._csv_file.close()

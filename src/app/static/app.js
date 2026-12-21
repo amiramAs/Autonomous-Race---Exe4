@@ -9,6 +9,9 @@
     manual: { forward: false, brake: false, left: false, right: false },
     manualTimer: null,
     calDraft: { testByte: 128, center: 128, min: 64, max: 192, invert: false },
+    overheadPreviewCollapsed: false,
+    overheadStreamActive: false,
+    scannedCameras: null,
   };
 
   // --- API Helpers ---
@@ -212,15 +215,24 @@
     );
 
     // Recording indicator
+    const oh = st.overhead || {};
     const isRecActive = Boolean(st.recording_dir);
     $("recBadge").classList.toggle("hidden", !isRecActive);
+    $("recBadgeText").textContent = oh.recording ? "REC + OH" : "REC";
     const recBox = $("recPathBox");
     if (isRecActive) {
-      recBox.textContent = `Recording to: ${st.recording_dir}`;
+      recBox.textContent = oh.recording
+        ? `Recording (+ overhead.mp4) to: ${st.recording_dir}`
+        : `Recording to: ${st.recording_dir}`;
       recBox.classList.remove("hidden");
     } else {
       recBox.classList.add("hidden");
     }
+    $("recordHint").textContent = oh.enabled
+      ? "Save original.mp4, overlay.mp4, commands.csv + overhead.mp4"
+      : "Save original.mp4, overlay.mp4 & commands.csv";
+
+    renderOverheadStatus(oh);
 
     // Start / Stop buttons
     $("btnStart").disabled = Boolean(st.running);
@@ -355,6 +367,139 @@
     $("telFps").textContent = (tel.fps ?? 0).toFixed(1);
 
     showError(st.last_error || null);
+  }
+
+  function renderOverheadStatus(oh) {
+    const enabled = Boolean(oh.enabled);
+    const mode = oh.mode || "off";
+    const active = Boolean(oh.active);
+    const camIdx = Number(oh.camera_index ?? 0);
+    const resKey = `${Number(oh.width ?? 640)}x${Number(oh.height ?? 480)}`;
+
+    $("toggleOverhead").checked = enabled;
+
+    const camSel = $("overheadCameraSelect");
+    if (document.activeElement !== camSel) {
+      if (![...camSel.options].some((o) => Number(o.value) === camIdx)) {
+        const opt = document.createElement("option");
+        opt.value = String(camIdx);
+        opt.textContent = `Camera ${camIdx}`;
+        camSel.appendChild(opt);
+      }
+      camSel.value = String(camIdx);
+    }
+
+    const resSel = $("overheadResolutionSelect");
+    if (document.activeElement !== resSel) {
+      if ([...resSel.options].some((o) => o.value === resKey)) {
+        resSel.value = resKey;
+      }
+    }
+
+    // Sidebar info box
+    const infoLines = [];
+    if (mode === "webcam" && active) {
+      infoLines.push(`Status : LIVE (Camera ${camIdx})`);
+      infoLines.push(`Stream : ${oh.resolution || resKey} @ ${(oh.fps ?? 0).toFixed(1)} FPS`);
+      infoLines.push(`Record : ${oh.recording ? "SAVING overhead.mp4" : "Ready (follows Record Session)"}`);
+    } else if (mode === "replay" && active) {
+      infoLines.push("Status : REPLAY (overhead.mp4)");
+      infoLines.push(`Stream : ${oh.resolution || "—"} @ ${(oh.fps ?? 0).toFixed(1)} FPS`);
+    } else if (mode === "error" || oh.error) {
+      infoLines.push(`Status : ERROR (Camera ${camIdx})`);
+      infoLines.push(`Detail : ${oh.error || "Failed to open webcam"}`);
+    } else {
+      infoLines.push("Status : OFF");
+    }
+    const infoBox = $("overheadInfoBox");
+    infoBox.style.whiteSpace = "pre-line";
+    infoBox.textContent = infoLines.join("\n");
+
+    // Main viewport overhead card visibility
+    const showCard = enabled || mode === "replay" || Boolean(oh.error);
+    $("overheadCard").classList.toggle("hidden", !showCard);
+    $("overheadCardTitle").textContent =
+      mode === "replay" ? "Overhead Replay (overhead.mp4)" : `Overhead Camera (Camera ${camIdx})`;
+
+    const pill = $("overheadStatusPill");
+    if (mode === "webcam" && active) {
+      pill.textContent = `LIVE • ${oh.resolution || resKey} • ${(oh.fps ?? 0).toFixed(1)} FPS`;
+    } else if (mode === "replay" && active) {
+      pill.textContent = `SYNC REPLAY • ${oh.resolution || ""}`.trim();
+    } else if (mode === "error") {
+      pill.textContent = "ERROR";
+    } else {
+      pill.textContent = "OFF";
+    }
+
+    $("overheadRecBadge").classList.toggle("hidden", !oh.recording);
+
+    const errBanner = $("overheadErrorBanner");
+    if (oh.error) {
+      errBanner.textContent = oh.error;
+      errBanner.classList.remove("hidden");
+    } else {
+      errBanner.textContent = "";
+      errBanner.classList.add("hidden");
+    }
+
+    // Preview image stream lifecycle (disconnect MJPEG when hidden/off to save resources)
+    const wrap = $("overheadStreamWrap");
+    const img = $("overheadStream");
+    const shouldStream = showCard && !state.overheadPreviewCollapsed && (mode === "webcam" || mode === "replay");
+    wrap.classList.toggle("hidden", !shouldStream);
+    $("btnToggleOverheadPreview").textContent = state.overheadPreviewCollapsed ? "Show Preview" : "Hide Preview";
+
+    if (shouldStream && !state.overheadStreamActive) {
+      state.overheadStreamActive = true;
+      img.src = `/overhead.mjpg?t=${Date.now()}`;
+    } else if (!shouldStream && state.overheadStreamActive) {
+      state.overheadStreamActive = false;
+      img.removeAttribute("src");
+    }
+  }
+
+  async function scanOverheadCameras() {
+    const btn = $("btnScanCameras");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Scanning...";
+    try {
+      const data = await apiGet("/api/overhead/cameras");
+      const cams = data.cameras || [];
+      state.scannedCameras = cams;
+      const sel = $("overheadCameraSelect");
+      const activeIdx = String(state.status?.overhead?.camera_index ?? sel.value ?? "0");
+      sel.innerHTML = "";
+      if (cams.length === 0) {
+        for (let i = 0; i < 4; i++) {
+          const opt = document.createElement("option");
+          opt.value = String(i);
+          opt.textContent = `Camera ${i} (not detected)`;
+          sel.appendChild(opt);
+        }
+      } else {
+        for (const c of cams) {
+          const opt = document.createElement("option");
+          opt.value = String(c.index);
+          opt.textContent = c.label;
+          sel.appendChild(opt);
+        }
+      }
+      if (![...sel.options].some((o) => o.value === activeIdx)) {
+        const opt = document.createElement("option");
+        opt.value = activeIdx;
+        opt.textContent = `Camera ${activeIdx}`;
+        sel.appendChild(opt);
+      }
+      sel.value = activeIdx;
+      showError(null);
+    } catch (err) {
+      showError(`Camera scan failed: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
   }
 
   // --- Actions ---
@@ -686,6 +831,39 @@
       });
     });
 
+    $("toggleOverhead").addEventListener("change", (e) => {
+      const resParts = $("overheadResolutionSelect").value.split("x");
+      applySettings({
+        overhead_enabled: e.target.checked,
+        overhead_camera_index: Number($("overheadCameraSelect").value || 0),
+        overhead_width: Number(resParts[0] || 640),
+        overhead_height: Number(resParts[1] || 480),
+      });
+    });
+
+    $("overheadCameraSelect").addEventListener("change", (e) => {
+      applySettings({ overhead_camera_index: Number(e.target.value) });
+    });
+
+    $("overheadResolutionSelect").addEventListener("change", (e) => {
+      const parts = e.target.value.split("x");
+      if (parts.length === 2) {
+        applySettings({
+          overhead_width: Number(parts[0]),
+          overhead_height: Number(parts[1]),
+        });
+      }
+    });
+
+    $("btnScanCameras").addEventListener("click", scanOverheadCameras);
+
+    $("btnToggleOverheadPreview").addEventListener("click", () => {
+      state.overheadPreviewCollapsed = !state.overheadPreviewCollapsed;
+      if (state.status?.overhead) {
+        renderOverheadStatus(state.status.overhead);
+      }
+    });
+
     $("videoSelect").addEventListener("change", (e) => {
       $("videoPathCustom").value = "";
       applySettings({ video_path: e.target.value });
@@ -764,11 +942,21 @@
       btn.addEventListener("lostpointercapture", release);
     });
 
-    // Reconnect MJPEG stream cleanly if dropped
+    // Reconnect MJPEG streams cleanly if dropped
     const img = $("videoStream");
     img.addEventListener("error", () => {
       setTimeout(() => {
         img.src = `/stream.mjpg?t=${Date.now()}`;
+      }, 1000);
+    });
+
+    const ohImg = $("overheadStream");
+    ohImg.addEventListener("error", () => {
+      if (!state.overheadStreamActive) return;
+      setTimeout(() => {
+        if (state.overheadStreamActive) {
+          ohImg.src = `/overhead.mjpg?t=${Date.now()}`;
+        }
       }, 1000);
     });
   }

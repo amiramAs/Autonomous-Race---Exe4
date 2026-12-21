@@ -36,6 +36,10 @@ class SettingsPayload(BaseModel):
     auto_delay_calibration: bool | None = None
     sim_fps: float | None = None
     sim_delay_ms: int | None = None
+    overhead_enabled: bool | None = None
+    overhead_camera_index: int | None = None
+    overhead_width: int | None = None
+    overhead_height: int | None = None
 
 
 class SteerTestPayload(BaseModel):
@@ -107,7 +111,7 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
     async def update_settings(payload: SettingsPayload) -> dict[str, Any]:
         try:
             updates = payload.model_dump(exclude_none=True)
-            return session_manager.update_settings(updates)
+            return await asyncio.to_thread(session_manager.update_settings, updates)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -115,7 +119,7 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
     async def start_session(payload: SettingsPayload | None = None) -> dict[str, Any]:
         try:
             updates = payload.model_dump(exclude_none=True) if payload is not None else None
-            return session_manager.start(updates)
+            return await asyncio.to_thread(session_manager.start, updates)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -179,6 +183,41 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/overhead/cameras")
+    async def list_overhead_cameras() -> dict[str, Any]:
+        cameras = await asyncio.to_thread(session_manager.scan_overhead_cameras)
+        return {"cameras": cameras}
+
+    @app.get("/api/overhead/snapshot.jpg")
+    async def overhead_snapshot() -> Response:
+        jpeg = session_manager.get_latest_overhead_jpeg()
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @app.get("/overhead.mjpg")
+    async def overhead_mjpeg_stream(request: Request) -> StreamingResponse:
+        async def frame_generator():
+            last_seq = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                last_seq, jpeg = await asyncio.to_thread(session_manager.wait_for_next_overhead_jpeg, last_seq, 0.4)
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                )
+                yield header + jpeg + b"\r\n"
+
+        return StreamingResponse(
+            frame_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     @app.get("/api/snapshot.jpg")
     async def snapshot() -> Response:
