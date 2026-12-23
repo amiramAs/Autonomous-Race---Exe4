@@ -305,3 +305,21 @@ def test_optimizer_evaluate_candidate_smoke() -> None:
     )
     assert score.total_off_track == 0
     assert score.avg_speed_mps > 0.12
+
+
+def test_line_chain_vectorized_interpolation_matches_scalar() -> None:
+    from src.autonomy.perception import _LineChain
+
+    ch = _LineChain(
+        points=[(150.0, 90.0, 80.0), (142.0, 75.0, 85.0), (130.0, 55.0, 90.0), (112.0, 30.0, 88.0)],
+    )
+    ys = np.linspace(10.0, 110.0, 41)
+    vec = ch.xs_at_ys(ys)
+    scalar = np.array([ch.x_at_y(float(y)) for y in ys], dtype=np.float64)
+    np.testing.assert_allclose(vec, scalar, atol=1e-9)
+
+    # Appending a new point must invalidate the cached sorted arrays automatically
+    ch.points.append((95.0, 12.0, 92.0))
+    vec2 = ch.xs_at_ys(ys)
+    scalar2 = np.array([ch.x_at_y(float(y)) for y in ys], dtype=np.float64)
+    np.testing.assert_allclose(vec2, scalar2, atol=1e-9)

@@ -51,26 +51,74 @@ class _LineChain:
     is_dashed: bool = False
     is_solid: bool = False
     is_curb_like: bool = False
+    _cache_len: int = field(default=-1, init=False, repr=False, compare=False)
+    _ys_sorted: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _xs_sorted: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _lo_slope: float = field(default=0.0, init=False, repr=False, compare=False)
+    _hi_slope: float = field(default=0.0, init=False, repr=False, compare=False)
+
+    def _ensure_sorted_cache(self) -> tuple[np.ndarray, np.ndarray]:
+        """Lazily build and cache ascending-y arrays and clamped endpoint slopes."""
+        n = len(self.points)
+        if self._cache_len != n or self._ys_sorted is None or self._xs_sorted is None:
+            pts = self.points
+            if n == 1:
+                ys_s = np.array([pts[0][1]], dtype=np.float64)
+                xs_s = np.array([pts[0][0]], dtype=np.float64)
+                self._lo_slope = 0.0
+                self._hi_slope = 0.0
+            else:
+                # Points are built bottom-to-top (decreasing y); reverse in O(n) if already monotonic, else sort.
+                is_desc = all(pts[i][1] >= pts[i + 1][1] for i in range(n - 1))
+                if is_desc:
+                    ordered = pts[::-1]
+                elif all(pts[i][1] <= pts[i + 1][1] for i in range(n - 1)):
+                    ordered = pts
+                else:
+                    ordered = sorted(pts, key=lambda p: p[1])
+                ys_s = np.fromiter((p[1] for p in ordered), dtype=np.float64, count=n)
+                xs_s = np.fromiter((p[0] for p in ordered), dtype=np.float64, count=n)
+                i_lo = min(2, n - 1)
+                dy_lo = max(1.0, float(ys_s[i_lo] - ys_s[0]))
+                lo_s = float(xs_s[i_lo] - xs_s[0]) / dy_lo
+                self._lo_slope = -3.5 if lo_s < -3.5 else (3.5 if lo_s > 3.5 else lo_s)
+                i_hi = max(0, n - 3)
+                dy_hi = max(1.0, float(ys_s[-1] - ys_s[i_hi]))
+                hi_s = float(xs_s[-1] - xs_s[i_hi]) / dy_hi
+                self._hi_slope = -3.5 if hi_s < -3.5 else (3.5 if hi_s > 3.5 else hi_s)
+            self._ys_sorted = ys_s
+            self._xs_sorted = xs_s
+            self._cache_len = n
+        return self._ys_sorted, self._xs_sorted
 
     def x_at_y(self, y: float) -> float:
         """Linearly interpolate/extrapolate chain x at ROI row y."""
-        ys = np.array([p[1] for p in self.points], dtype=np.float64)
-        xs = np.array([p[0] for p in self.points], dtype=np.float64)
-        # points are stored bottom-to-top (decreasing y); reverse for np.interp
-        if len(xs) == 1:
-            return float(xs[0])
-        order = np.argsort(ys)
-        ys_s, xs_s = ys[order], xs[order]
-        if y <= ys_s[0]:
-            dy = max(1.0, ys_s[min(2, len(ys_s) - 1)] - ys_s[0])
-            slope = (xs_s[min(2, len(xs_s) - 1)] - xs_s[0]) / dy
-            return float(xs_s[0] + np.clip(slope, -3.5, 3.5) * (y - ys_s[0]))
-        if y >= ys_s[-1]:
-            i0 = max(0, len(ys_s) - 3)
-            dy = max(1.0, ys_s[-1] - ys_s[i0])
-            slope = (xs_s[-1] - xs_s[i0]) / dy
-            return float(xs_s[-1] + np.clip(slope, -3.5, 3.5) * (y - ys_s[-1]))
+        ys_s, xs_s = self._ensure_sorted_cache()
+        if len(xs_s) == 1:
+            return float(xs_s[0])
+        y0 = float(ys_s[0])
+        if y <= y0:
+            return float(xs_s[0]) + self._lo_slope * (y - y0)
+        y1 = float(ys_s[-1])
+        if y >= y1:
+            return float(xs_s[-1]) + self._hi_slope * (y - y1)
         return float(np.interp(y, ys_s, xs_s))
+
+    def xs_at_ys(self, ys_query: np.ndarray) -> np.ndarray:
+        """Vectorized linear interpolation/extrapolation for an array of ROI rows."""
+        ys_s, xs_s = self._ensure_sorted_cache()
+        if len(xs_s) == 1:
+            return np.full(ys_query.shape, float(xs_s[0]), dtype=np.float64)
+        out = np.interp(ys_query, ys_s, xs_s)
+        y0 = ys_s[0]
+        below = ys_query < y0
+        if np.any(below):
+            out[below] = xs_s[0] + self._lo_slope * (ys_query[below] - y0)
+        y1 = ys_s[-1]
+        above = ys_query > y1
+        if np.any(above):
+            out[above] = xs_s[-1] + self._hi_slope * (ys_query[above] - y1)
+        return out
 
     @property
     def y_bottom(self) -> float:
@@ -89,22 +137,28 @@ def _extract_1d_peaks(
     profile: np.ndarray,
     threshold: float,
     min_merge_dist: int = 6,
+    xs_grid: np.ndarray | None = None,
 ) -> list[tuple[float, float]]:
     """Return [(x_centroid, peak_strength), ...] for above-threshold 1D segments."""
     above = profile > threshold
-    if not np.any(above):
+    if not above.any():
         return []
 
-    padded = np.concatenate([[False], above, [False]])
+    n = len(profile)
+    padded = np.empty(n + 2, dtype=bool)
+    padded[0] = False
+    padded[-1] = False
+    padded[1:-1] = above
     edges = np.flatnonzero(padded[1:] != padded[:-1]).reshape(-1, 2)
+    xs_all = xs_grid if xs_grid is not None else np.arange(n, dtype=np.float32)
+
     raw_peaks: list[tuple[float, float]] = []
     for start, end in edges:
         seg = profile[start:end]
         w_sum = float(seg.sum())
         if w_sum <= 1e-6:
             continue
-        xs = np.arange(start, end, dtype=np.float32)
-        cx = float((xs * seg).sum() / w_sum)
+        cx = float(np.dot(xs_all[start:end], seg) / w_sum)
         strength = float(seg.max())
         raw_peaks.append((cx, strength))
 
@@ -153,7 +207,11 @@ class ContrastLanePerception(Perception):
             self._polarity = "bright_on_dark"
         return self._polarity
 
-    def _compute_contrast_map(self, bgr_roi: np.ndarray, gray_roi: np.ndarray) -> tuple[np.ndarray, float]:
+    def _compute_contrast_map(
+        self,
+        bgr_roi: np.ndarray,
+        gray_roi: np.ndarray,
+    ) -> tuple[np.ndarray, float, np.ndarray | None]:
         """Compute non-negative 2D local contrast map highlighting both vertical AND horizontal corner lines."""
         polarity = self._detect_polarity(gray_roi)
         kx = self.config.bg_blur_kernel_x | 1
@@ -161,11 +219,12 @@ class ContrastLanePerception(Perception):
         gray_f = gray_roi.astype(np.float32)
         bg = cv2.GaussianBlur(gray_f, (kx, ky), 0)
 
+        sat_roi: np.ndarray | None = None
         if polarity == "bright_on_dark":
             resp = np.maximum(0.0, gray_f - bg)
             hsv = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2HSV)
-            sat = hsv[:, :, 1].astype(np.float32)
-            neutral_w = np.clip((self.config.max_white_saturation - sat) / 40.0, 0.0, 1.0)
+            sat_roi = hsv[:, :, 1].astype(np.float32)
+            neutral_w = np.clip((self.config.max_white_saturation - sat_roi) / 40.0, 0.0, 1.0)
             resp *= neutral_w
             p95 = float(np.percentile(resp, 95))
             thresh = max(self.config.bright_line_min_contrast, p95 * 0.42)
@@ -178,7 +237,7 @@ class ContrastLanePerception(Perception):
             p96 = float(np.percentile(resp, 96))
             thresh = max(self.config.dark_line_min_contrast, p96 * 0.38)
 
-        return resp, thresh
+        return resp, thresh, sat_roi
 
     def _build_chains(
         self,
@@ -222,7 +281,11 @@ class ContrastLanePerception(Perception):
                 prev_x, prev_y, _ = ch.points[-1]
                 dy = y - prev_y
                 if abs(dy) > 1e-3:
-                    raw_slope = float(np.clip((px - prev_x) / dy, -3.8, 3.8))
+                    raw_slope = (px - prev_x) / dy
+                    if raw_slope < -3.8:
+                        raw_slope = -3.8
+                    elif raw_slope > 3.8:
+                        raw_slope = 3.8
                     ch.slope_dx_dy = raw_slope if len(ch.points) == 1 else (0.50 * ch.slope_dx_dy + 0.50 * raw_slope)
                 ch.points.append((px, y, pst))
                 ch.last_strip = k
@@ -245,8 +308,12 @@ class ContrastLanePerception(Perception):
         sat_blur: np.ndarray | None = None,
     ) -> None:
         """Measure pixel-level continuity, gaps, and surrounding saturation along each chain."""
+        if not chains:
+            return
         roi_h, roi_w = resp_map.shape
         active_thresh = thresh * 0.65
+        # 1x7 horizontal max dilation replaces per-row [x-3:x+4].max() lookups across all chains
+        dilated_resp = cv2.dilate(resp_map, np.ones((1, 7), dtype=np.uint8), borderType=cv2.BORDER_REPLICATE)
 
         for ch in chains:
             y0 = max(0, int(round(ch.y_top)))
@@ -254,40 +321,20 @@ class ContrastLanePerception(Perception):
             if y1 <= y0 + 2:
                 continue
 
-            ys = np.arange(y0, y1 + 1)
-            active = np.zeros(len(ys), dtype=bool)
-            sat_sum = 0.0
-            for idx, y in enumerate(ys):
-                x = int(round(ch.x_at_y(float(y))))
-                x_lo = max(0, x - 3)
-                x_hi = min(roi_w, x + 4)
-                if x_hi > x_lo and float(resp_map[y, x_lo:x_hi].max()) > active_thresh:
-                    active[idx] = True
-                if sat_blur is not None:
-                    xc = max(0, min(roi_w - 1, x))
-                    sat_sum += float(sat_blur[y, xc])
+            ys = np.arange(y0, y1 + 1, dtype=np.int32)
+            xs_int = np.rint(ch.xs_at_ys(ys.astype(np.float64))).astype(np.int32)
+            xc = np.clip(xs_int, 0, roi_w - 1)
+            in_bounds = (xs_int >= -3) & (xs_int <= roi_w + 2)
+            active = in_bounds & (dilated_resp[ys, xc] > active_thresh)
 
             ch.fill_ratio = float(active.mean())
             # Count distinct inactive gaps of length >= 2 rows between active dashes
-            gaps = 0
-            in_gap = False
-            gap_len = 0
-            seen_active = False
-            for val in active:
-                if val:
-                    if in_gap and gap_len >= 2 and seen_active:
-                        gaps += 1
-                    in_gap = False
-                    gap_len = 0
-                    seen_active = True
-                else:
-                    if seen_active:
-                        in_gap = True
-                        gap_len += 1
+            active_idx = np.flatnonzero(active)
+            gaps = int(np.count_nonzero(np.diff(active_idx) >= 3)) if len(active_idx) >= 2 else 0
 
             ch.num_gaps = gaps
             # Red-white curbs or grass edges on dark_mat have high neighboring saturation (asphalt centerline is neutral)
-            ch.is_curb_like = bool(sat_blur is not None and (sat_sum / len(ys)) > 68.0)
+            ch.is_curb_like = bool(sat_blur is not None and float(sat_blur[ys, xc].mean()) > 68.0)
             if ch.is_curb_like:
                 ch.is_dashed = False
                 ch.is_solid = True
@@ -413,7 +460,11 @@ class ContrastLanePerception(Perception):
                     continue
             # Check spacing at overlapping y region between other and best_c
             y_ov = 0.5 * (min(other.y_bottom, best_c.y_bottom) + max(other.y_top, best_c.y_top))
-            y_ov_rel = float(np.clip(y_ov / max(1.0, roi_h - 1.0), 0.1, 0.95))
+            y_ov_rel = y_ov / max(1.0, roi_h - 1.0)
+            if y_ov_rel < 0.1:
+                y_ov_rel = 0.1
+            elif y_ov_rel > 0.95:
+                y_ov_rel = 0.95
             hw_ov = self._expected_half_width(y_ov_rel, proc_w)
             dx = other.x_at_y(y_ov) - best_c.x_at_y(y_ov)
             err = abs(abs(dx) - hw_ov) / max(hw_ov, 10.0)
@@ -472,24 +523,24 @@ class ContrastLanePerception(Perception):
         gray_roi = gray_full[roi_y0:roi_y1, :]
         roi_h, _ = gray_roi.shape
 
-        resp_map, thresh = self._compute_contrast_map(bgr_roi, gray_roi)
+        resp_map, thresh, sat_roi = self._compute_contrast_map(bgr_roi, gray_roi)
 
         # Stage 3: Extract 1D contrast peaks across bottom-to-top horizontal strips
         n_strips = self.config.num_strips
         y_rels = np.linspace(0.95, 0.08, n_strips)
         y_coords = np.round(y_rels * (roi_h - 1)).astype(np.int32)
         hh = self.config.strip_half_height
+        xs_grid = np.arange(proc_w, dtype=np.float32)
 
         strip_peaks: list[list[tuple[float, float]]] = []
         for y in y_coords:
             band = resp_map[max(0, y - hh) : min(roi_h, y + hh + 1), :]
-            strip_peaks.append(_extract_1d_peaks(band.mean(axis=0), threshold=thresh, min_merge_dist=5))
+            strip_peaks.append(_extract_1d_peaks(band.mean(axis=0), threshold=thresh, min_merge_dist=5, xs_grid=xs_grid))
 
         # Stage 4: Build chains, classify dashed vs. solid, and assign (Left, Center, Right)
         chains = self._build_chains(strip_peaks, y_coords, y_rels, proc_w)
         sat_blur: np.ndarray | None = None
-        if self._polarity == "bright_on_dark":
-            sat_roi = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2HSV)[:, :, 1].astype(np.float32)
+        if sat_roi is not None:
             sat_blur = cv2.boxFilter(sat_roi, -1, (17, 1))
         self._classify_chains(chains, resp_map, thresh, sat_blur=sat_blur)
         left_b, center_c, right_b = self._assign_lane_roles(chains, roi_h, proc_w)
@@ -630,14 +681,24 @@ class ContrastLanePerception(Perception):
         sx = orig_w / float(proc_w)
         sy = orig_h / float(proc_h)
 
+        max_x = orig_w - 1
+        max_y = orig_h - 1
+
         def _to_orig(pts_xy: list[tuple[float, float]]) -> list[tuple[int, int]]:
-            return [
-                (
-                    int(np.clip(round(x * sx), 0, orig_w - 1)),
-                    int(np.clip(round((y + roi_y0) * sy), 0, orig_h - 1)),
-                )
-                for x, y in pts_xy
-            ]
+            out: list[tuple[int, int]] = []
+            for x, y in pts_xy:
+                ix = int(round(x * sx))
+                if ix < 0:
+                    ix = 0
+                elif ix > max_x:
+                    ix = max_x
+                iy = int(round((y + roi_y0) * sy))
+                if iy < 0:
+                    iy = 0
+                elif iy > max_y:
+                    iy = max_y
+                out.append((ix, iy))
+            return out
 
         centerline_pts = _to_orig(list(zip(sample_xs.tolist(), sample_ys.tolist())))
         left_pts = _to_orig([(p[0], p[1]) for p in left_b.points]) if left_b is not None else []

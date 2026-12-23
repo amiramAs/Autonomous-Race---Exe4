@@ -10,6 +10,7 @@ Unifies Simulator, Real Car, and Recording (Passive) modes behind one engine wit
 
 from __future__ import annotations
 
+import queue
 import socket
 import threading
 import time
@@ -1333,13 +1334,66 @@ class AppSessionManager:
         controller.reset()
         manual_wheel = WHEEL_CENTER
         manual_speed = 0.0
-        recorder: RaceRecorder | None = None
 
         with self._lock:
             self._active_actuator = actuator
             self._active_calibration = cal
             init_drive_mode = self._config.drive_mode
             want_auto_delay = self._config.auto_delay_calibration
+
+        # Dedicated background worker for Overlay + RaceRecorder + Web JPEG so disk/UI work
+        # never delays perception -> controller -> UDP actuator dispatch on the control thread.
+        post_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue(maxsize=128)
+        post_thread: threading.Thread | None = None
+        post_started = False
+
+        def _post_worker(fps_val: float) -> None:
+            post_recorder: RaceRecorder | None = None
+            last_jpg_t = 0.0
+            try:
+                while True:
+                    item = post_queue.get()
+                    if item is None:
+                        break
+                    (
+                        p_frame,
+                        p_state,
+                        p_cmd,
+                        p_overlay_on,
+                        p_want_record,
+                        p_rec_name,
+                        p_mode_lbl,
+                        p_ema_fps,
+                        p_overhead_frame,
+                    ) = item
+                    post_recorder = self._sync_recorder(post_recorder, p_want_record, fps_val, "real", p_rec_name)
+
+                    ovl_img: np.ndarray | None = None
+                    if p_overlay_on or post_recorder is not None:
+                        ovl_img = overlay.render(
+                            p_frame,
+                            p_state,
+                            p_cmd,
+                            measured_fps=p_ema_fps,
+                            mode=p_mode_lbl,
+                            elapsed_time=p_frame.timestamp,
+                        )
+
+                    if post_recorder is not None and ovl_img is not None:
+                        post_recorder.record(p_frame, ovl_img, p_cmd, overhead_frame=p_overhead_frame)
+
+                    # Publish JPEG to Web UI; if backlog exists while recording, skip intermediate UI encodes
+                    now_p = time.perf_counter()
+                    if post_queue.qsize() <= 1 or (now_p - last_jpg_t) >= 0.04:
+                        last_jpg_t = now_p
+                        view_img = ovl_img if (p_overlay_on and ovl_img is not None) else p_frame.image
+                        disp = _resize_to_height(view_img, self.video_display_height)
+                        self._publish_jpeg(_encode_jpeg(disp))
+            finally:
+                if post_recorder is not None:
+                    post_recorder.close()
+                with self._lock:
+                    self._active_recording_dir = None
 
         consecutive_timeouts = 0
         reconnect_attempts = 0
@@ -1390,7 +1444,17 @@ class AppSessionManager:
                             self._telemetry.measured_delay_ms = round(float(default_d) * 1000.0, 1)
                             self._telemetry.delay_frames = d_frames
 
+                post_thread = threading.Thread(
+                    target=_post_worker,
+                    args=(source.fps,),
+                    name="real-postproc-worker",
+                    daemon=True,
+                )
+                post_thread.start()
+                post_started = True
+
                 last_frame_t: float | None = None
+                prev_want_record = False
                 while not self._stop_event.is_set():
                     t0 = time.perf_counter()
 
@@ -1409,8 +1473,6 @@ class AppSessionManager:
                         manual_wheel = WHEEL_CENTER
                         manual_speed = 0.0
                         actuator.stop()
-
-                    recorder = self._sync_recorder(recorder, want_record, source.fps, "real", rec_name)
 
                     frame = source.read()
                     if frame is None:
@@ -1439,7 +1501,7 @@ class AppSessionManager:
                     loop_dt = dt if last_frame_t is None else max(0.01, min(0.15, now_t - last_frame_t))
                     last_frame_t = now_t
 
-                    need_perception = (drive_mode == "autonomous") or overlay_on or (recorder is not None)
+                    need_perception = (drive_mode == "autonomous") or overlay_on or want_record
                     state = perception.process(frame) if need_perception else LaneState(is_valid=True, confidence=1.0)
 
                     if drive_mode == "autonomous":
@@ -1464,38 +1526,62 @@ class AppSessionManager:
 
                     proc_s = max(time.perf_counter() - t0, 1e-6)
                     ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
+                    self._update_telemetry(frame, state, cmd, ema_fps)
 
                     suffix = ":DRY" if dry_run else ""
                     mode_lbl = f"REAL:{drive_mode.upper()}{suffix}"
-                    ovl_img: np.ndarray | None = None
-                    if overlay_on or recorder is not None:
-                        ovl_img = overlay.render(
-                            frame,
-                            state,
-                            cmd,
-                            measured_fps=ema_fps,
-                            mode=mode_lbl,
-                            elapsed_time=frame.timestamp,
-                        )
-
-                    if recorder is not None and ovl_img is not None:
-                        recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
-
-                    view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
-                    disp = _resize_to_height(view_img, self.video_display_height)
-                    self._publish_jpeg(_encode_jpeg(disp))
-
-                    self._update_telemetry(frame, state, cmd, ema_fps)
+                    overhead_snap = self._get_current_overhead_frame() if want_record else None
+                    post_item = (
+                        frame,
+                        state,
+                        cmd,
+                        overlay_on,
+                        want_record,
+                        rec_name,
+                        mode_lbl,
+                        ema_fps,
+                        overhead_snap,
+                    )
+                    # When not recording, drop stale preview-only frames so Web UI stays zero-backlog.
+                    if not want_record and not prev_want_record:
+                        while post_queue.qsize() >= 1:
+                            try:
+                                post_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                    try:
+                        post_queue.put_nowait(post_item)
+                    except queue.Full:
+                        # Drop oldest item if disk I/O stalls for >5s so control loop never blocks
+                        try:
+                            post_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            post_queue.put_nowait(post_item)
+                        except queue.Full:
+                            pass
+                    prev_want_record = want_record
         finally:
             with self._lock:
                 self._active_actuator = None
                 self._active_calibration = None
-            if recorder is not None:
-                recorder.close()
             try:
                 actuator.stop()
             except Exception:
                 pass
+            if post_started and post_thread is not None:
+                # Guarantee sentinel delivery even if queue was full, then flush & close recorder cleanly
+                while True:
+                    try:
+                        post_queue.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            post_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                post_thread.join(timeout=10.0)
 
     def _loop_recording(self) -> None:
         with self._lock:

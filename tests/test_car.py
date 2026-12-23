@@ -288,6 +288,9 @@ def test_ffmpeg_pipe_cmd_and_real_video_decode(tmp_path: Path) -> None:
     assert "-threads" in cmd and "1" in cmd
     assert "-rtsp_transport" in cmd and "udp" in cmd
     assert "-flush_packets" in cmd
+    assert "-flags2" in cmd and "fast" in cmd
+    assert "-probesize" in cmd and "-analyzeduration" in cmd
+    assert "-sws_flags" in cmd and "fast_bilinear" in cmd
 
     with pytest.raises(ValueError):
         RtspVideoSource("rtsp://fake", backend="unknown")
