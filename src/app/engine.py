@@ -320,6 +320,7 @@ class AppSessionManager:
             "control_port": p.control_port,
             "rtsp_url": p.rtsp_url,
             "speed_scale": cal.speed_scale,
+            "weak_in_turns": cal.weak_in_turns,
             "steering_center": p.steering_center,
             "steering_min": p.steering_min,
             "steering_max": p.steering_max,
@@ -460,6 +461,7 @@ class AppSessionManager:
         throttle_max_forward: int | None = None,
         invert_throttle: bool | None = None,
         speed_scale: float | None = None,
+        weak_in_turns: bool | None = None,
     ) -> dict[str, Any]:
         """Validate and persist steering/throttle calibration to a named preset or active file."""
         s_min = max(0, min(255, int(steering_min)))
@@ -486,6 +488,7 @@ class AppSessionManager:
             raise ValueError(f"throttle_min_forward ({t_min}) must be less than throttle_max_forward ({t_max}).")
         t_inv = bool(invert_throttle) if invert_throttle is not None else base_cal.protocol.invert_throttle
         new_scale = max(0.1, min(1.5, float(speed_scale))) if speed_scale is not None else base_cal.speed_scale
+        new_weak_turns = bool(weak_in_turns) if weak_in_turns is not None else base_cal.weak_in_turns
 
         updated_proto = replace(
             base_cal.protocol,
@@ -497,7 +500,11 @@ class AppSessionManager:
             throttle_max_forward=t_max,
             invert_throttle=t_inv,
         )
-        updated_cal = CarCalibration(protocol=updated_proto, speed_scale=new_scale)
+        updated_cal = CarCalibration(
+            protocol=updated_proto,
+            speed_scale=new_scale,
+            weak_in_turns=new_weak_turns,
+        )
 
         raw_name = (preset_name or "").strip()
         if raw_name:
@@ -1010,7 +1017,7 @@ class AppSessionManager:
                     right=rgt,
                     target_speed=self._config.manual_target_speed,
                 )
-                immediate_cmd = self._active_calibration.scale_command(raw_cmd)
+                immediate_cmd = self._active_calibration.scale_command(raw_cmd, apply_turn_boost=False)
                 immediate_actuator = self._active_actuator
 
         if immediate_actuator is not None and immediate_cmd is not None:
@@ -1519,7 +1526,7 @@ class AppSessionManager:
 
                     with self._lock:
                         active_cal = self._active_calibration or cal
-                    cmd = active_cal.scale_command(raw_cmd)
+                    cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=(drive_mode == "autonomous"))
                     if drive_mode == "autonomous" and hasattr(controller, "notify_executed_command"):
                         controller.notify_executed_command(cmd)
                     actuator.send(cmd)

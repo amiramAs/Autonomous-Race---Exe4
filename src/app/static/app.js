@@ -117,6 +117,7 @@
     const tMax = Number(cal.throttle_max_forward ?? 160);
     const tInvert = Boolean(cal.invert_throttle);
     const scalePct = Math.round(Number(cal.speed_scale ?? 1.0) * 100);
+    const weakInTurns = Boolean(cal.weak_in_turns);
     state.calDraft = {
       testByte: center,
       center,
@@ -129,6 +130,7 @@
       tMax,
       tInvert,
       scalePct,
+      weakInTurns,
     };
     renderCalibrationDraft(cal);
   }
@@ -152,12 +154,13 @@
     $("calInvertThrottle").checked = Boolean(d.tInvert);
     $("calSpeedScaleRange").value = String(d.scalePct);
     $("calSpeedScaleVal").textContent = `${d.scalePct}%`;
+    $("calWeakInTurns").checked = Boolean(d.weakInTurns);
 
     $("carCalInfo").innerHTML = [
       `Config : ${cal.path || "configs/car_calibration.yaml"}`,
       `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
       `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
-      `Speed  : min=${d.tMin} | max=${d.tMax} | scale=${d.scalePct}%${d.tInvert ? " (INV)" : ""}`,
+      `Speed  : min=${d.tMin} | max=${d.tMax} | scale=${d.scalePct}%${d.weakInTurns ? " | TURN-BOOST" : ""}${d.tInvert ? " (INV)" : ""}`,
     ].join("<br>");
   }
 
@@ -817,6 +820,11 @@
       renderCalibrationDraft();
     });
 
+    $("calWeakInTurns").addEventListener("change", (e) => {
+      state.calDraft.weakInTurns = e.target.checked;
+      renderCalibrationDraft();
+    });
+
     $("btnSaveCarPreset").addEventListener("click", async () => {
       const msgEl = $("calSaveMsg");
       try {
@@ -830,6 +838,7 @@
           throttle_max_forward: state.calDraft.tMax,
           invert_throttle: state.calDraft.tInvert,
           speed_scale: state.calDraft.scalePct / 100.0,
+          weak_in_turns: state.calDraft.weakInTurns,
         });
         if (res.options) renderOptions(res.options);
         if (res.status) renderStatus(res.status);

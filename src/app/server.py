@@ -67,6 +67,7 @@ class CarCalibrationSavePayload(BaseModel):
     throttle_max_forward: int | None = None
     invert_throttle: bool | None = None
     speed_scale: float | None = None
+    weak_in_turns: bool | None = None
 
 
 class ManualInputPayload(BaseModel):
@@ -180,6 +181,7 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
                 throttle_max_forward=payload.throttle_max_forward,
                 invert_throttle=payload.invert_throttle,
                 speed_scale=payload.speed_scale,
+                weak_in_turns=payload.weak_in_turns,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

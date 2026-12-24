@@ -471,6 +471,7 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
                 "throttle_max_forward": 172,
                 "invert_throttle": True,
                 "speed_scale": 0.85,
+                "weak_in_turns": True,
             },
         )
         assert save_t.status_code == 200
@@ -479,6 +480,7 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
         assert reloaded_t["throttle_max_forward"] == 172
         assert reloaded_t["invert_throttle"] is True
         assert reloaded_t["speed_scale"] == pytest.approx(0.85)
+        assert reloaded_t["weak_in_turns"] is True
 
 
 def test_missing_video_file_reports_clean_error() -> None:

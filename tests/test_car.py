@@ -213,6 +213,17 @@ def test_car_calibration_yaml_roundtrip_and_speed_scaling(tmp_path: Path) -> Non
     assert scaled.speed == pytest.approx(52.0)
     assert reloaded.scale_command(ControlCommand.stop()) == ControlCommand.stop()
 
+    # Weak-in-turns mode boosts throttle proportionally to steering angle (autonomous only) & preserves stops
+    weak_cal = CarCalibration(protocol=custom_proto, speed_scale=1.0, weak_in_turns=True)
+    save_car_calibration(out_yaml, weak_cal)
+    reloaded_weak = load_car_calibration(out_yaml)
+    assert reloaded_weak.weak_in_turns is True
+    assert reloaded_weak.scale_command(ControlCommand(wheel=50.0, speed=50.0)).speed == pytest.approx(50.0)
+    assert reloaded_weak.scale_command(ControlCommand(wheel=100.0, speed=25.0)).speed == pytest.approx(55.0)
+    assert reloaded_weak.scale_command(ControlCommand(wheel=0.0, speed=25.0)).speed == pytest.approx(55.0)
+    assert reloaded_weak.scale_command(ControlCommand(wheel=100.0, speed=25.0), apply_turn_boost=False).speed == pytest.approx(25.0)
+    assert reloaded_weak.scale_command(ControlCommand.stop()) == ControlCommand.stop()
+
 
 def test_build_ffmpeg_rtsp_options_and_validation() -> None:
     udp_ll = build_ffmpeg_rtsp_options(transport="udp", low_latency=True)

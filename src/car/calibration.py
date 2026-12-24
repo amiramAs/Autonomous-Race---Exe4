@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from src.car.protocol import DEFAULT_BASE_PACKET_HEX, CarProtocolConfig
-from src.core.models import ControlCommand
+from src.core.models import WHEEL_CENTER, ControlCommand
 
 
 @dataclass(frozen=True)
@@ -17,12 +17,19 @@ class CarCalibration:
 
     protocol: CarProtocolConfig
     speed_scale: float = 1.0
+    weak_in_turns: bool = False
 
-    def scale_command(self, command: ControlCommand) -> ControlCommand:
-        """Apply global speed_scale to an autonomous ControlCommand without changing core autonomy."""
+    def scale_command(self, command: ControlCommand, *, apply_turn_boost: bool = True) -> ControlCommand:
+        """Apply per-car speed_scale and optional weak-in-turns drag boost without changing core autonomy."""
         if command.speed <= 0.0:
             return command
-        return ControlCommand(wheel=command.wheel, speed=command.speed * self.speed_scale)
+        speed = command.speed
+        if self.weak_in_turns and apply_turn_boost:
+            # Compensate heavy front-wheel scrub friction / servo voltage sag on worn cars
+            # so full-lock turns keep rolling (~55-60% instead of stalling at ~25%).
+            steer_effort = min(1.0, abs(command.wheel - WHEEL_CENTER) / 50.0)
+            speed = min(100.0, speed * (1.0 + 1.20 * steer_effort))
+        return ControlCommand(wheel=command.wheel, speed=min(100.0, speed * self.speed_scale))
 
 
 def load_car_calibration(path: str | Path) -> CarCalibration:
@@ -58,7 +65,8 @@ def load_car_calibration(path: str | Path) -> CarCalibration:
         stop_burst_count=int(proto.get("stop_burst_count", 3)),
     )
     speed_scale = max(0.1, min(1.5, float(throt.get("speed_scale", 1.0))))
-    return CarCalibration(protocol=protocol, speed_scale=speed_scale)
+    weak_in_turns = bool(throt.get("weak_in_turns", False))
+    return CarCalibration(protocol=protocol, speed_scale=speed_scale, weak_in_turns=weak_in_turns)
 
 
 def save_car_calibration(path: str | Path, calibration: CarCalibration) -> None:
@@ -93,6 +101,7 @@ def save_car_calibration(path: str | Path, calibration: CarCalibration) -> None:
             "max_forward": p.throttle_max_forward,
             "invert": p.invert_throttle,
             "speed_scale": round(calibration.speed_scale, 3),
+            "weak_in_turns": bool(calibration.weak_in_turns),
         },
     }
     with cfg_path.open("w", encoding="utf-8") as fh:
