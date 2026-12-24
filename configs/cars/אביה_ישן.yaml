@@ -20,7 +20,8 @@ steering:
   invert: false
 throttle:
   stop: 128
-  min_forward: 134
+  min_forward: 138
   max_forward: 160
   invert: false
   speed_scale: 1.0
+  weak_in_turns: true
