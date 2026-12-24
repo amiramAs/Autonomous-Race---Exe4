@@ -178,7 +178,7 @@ def test_simulator_autonomous_speed_selector_live_and_clamping() -> None:
         )
         assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 6)
         full_speed = mgr.get_status()["telemetry"]["speed"]
-        assert full_speed > 55.0
+        assert full_speed > 45.0
 
         # Dial autonomous speed down live to 35% without restarting
         mgr.update_settings({"auto_speed_pct": 35.0})
@@ -530,7 +530,7 @@ def test_fastapi_endpoints_and_offline_static_assets() -> None:
         res_spd = client.post("/api/settings", json={"auto_speed_pct": 80})
         assert res_spd.status_code == 200
         assert res_spd.json()["config"]["auto_speed_pct"] == 80.0
-        assert res_spd.json()["config"]["sim_delay_ms"] == 400
+        assert res_spd.json()["config"]["sim_delay_ms"] == 240
 
         assert client.post("/api/settings", json={"sim_delay_ms": 50}).json()["config"]["sim_delay_ms"] == 100
         assert client.post("/api/settings", json={"sim_delay_ms": 1500}).json()["config"]["sim_delay_ms"] == 1000

@@ -12,16 +12,16 @@ from src.simulator.track import wrap_angle
 
 @dataclass(frozen=True)
 class CarPhysicsConfig:
-    """Measured real-world mini RC car physical parameters (calibrated from אביה_ישן & real FPV videos)."""
+    """Measured real-world mini RC car physical parameters (calibrated from healthy lab car בניה & Dec 24 videos)."""
 
     car_width_m: float = 0.03       # 3.0 cm measured body width
     car_length_m: float = 0.065     # 6.5 cm measured body length
     wheelbase_m: float = 0.04       # 4.0 cm measured wheelbase
-    max_speed_mps: float = 0.40     # Realistic top speed on tabletop (0.25-0.50 m/s across lab pool cars)
-    max_steer_deg: float = 19.0     # Matches calibrated steer lock (min=58, max=202 -> R_min ~11.6 cm)
-    throttle_tau_s: float = 0.16
-    steer_tau_s: float = 0.08
-    command_latency_steps: int = 10  # ~400 ms at 25 FPS (measured E2E delay)
+    max_speed_mps: float = 0.85     # Healthy car speed (measured 0.66-0.79 m/s @ 60%, 0.35-0.50 m/s @ 15-30%)
+    max_steer_deg: float = 21.5     # Healthy steering lock (measured R_p25=9.4-11.5cm, R_med=13.4cm -> ~10.1cm min)
+    throttle_tau_s: float = 0.11    # Crisp healthy motor response
+    steer_tau_s: float = 0.06       # Crisp healthy steering servo
+    command_latency_steps: int = 6  # ~240 ms at 25 FPS (measured 6-7 frames in-motion lag after low-latency opt)
 
 
 @dataclass

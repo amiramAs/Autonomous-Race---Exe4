@@ -69,7 +69,7 @@ class SessionConfig:
     car_dry_run: bool = False
     auto_delay_calibration: bool = True
     sim_fps: float = 25.0
-    sim_delay_ms: int = 400
+    sim_delay_ms: int = 240
     overhead_enabled: bool = False
     overhead_camera_index: int = 0
     overhead_width: int = 640

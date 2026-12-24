@@ -158,6 +158,16 @@ def test_asymmetric_corner_braking_and_calm_straight_vs_snappy_corner() -> None:
     assert abs(cmd_tiny.wheel - WHEEL_CENTER) < 8.5
     assert abs(cmd_tiny.wheel - WHEEL_CENTER) < (cmd_brake.wheel - WHEEL_CENTER) * 0.65
 
+    # Speed-adaptive PP lookahead damps straight-line steering more at high speed than at crawl speed
+    ctrl_slow = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.0))
+    ctrl_slow._record_command(ControlCommand(wheel=WHEEL_CENTER, speed=10.0), 0.04)
+    w_slow = ctrl_slow.compute(tiny_err, dt=0.04).wheel
+
+    ctrl_fast = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.0))
+    ctrl_fast._record_command(ControlCommand(wheel=WHEEL_CENTER, speed=85.0), 0.04)
+    w_fast = ctrl_fast.compute(tiny_err, dt=0.04).wheel
+    assert abs(w_fast - WHEEL_CENTER) < abs(w_slow - WHEEL_CENTER)
+
 
 def test_lone_solid_diagonal_border_not_labeled_as_centerline() -> None:
     from src.autonomy.perception import _LineChain
