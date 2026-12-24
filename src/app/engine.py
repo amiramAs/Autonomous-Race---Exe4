@@ -1408,6 +1408,7 @@ class AppSessionManager:
             with source, actuator:
                 dt = 1.0 / max(source.fps, 1.0)
                 ema_fps = source.fps
+                default_pred_max_speed = float(getattr(getattr(controller, "config", None), "predicted_max_speed_mps", 0.65))
 
                 # Optional single-pulse end-to-end delay calibration at start of real autonomous run
                 if init_drive_mode == "autonomous" and not dry_run and want_auto_delay and not self._stop_event.is_set():
@@ -1526,9 +1527,19 @@ class AppSessionManager:
 
                     with self._lock:
                         active_cal = self._active_calibration or cal
+                    if drive_mode == "autonomous" and hasattr(controller, "set_predicted_max_speed"):
+                        # Weak-in-turns cars move ~0.35-0.40 m/s even with corner drag boost;
+                        # keep healthy fast cars at the controller's default predicted_max_speed_mps.
+                        if active_cal.weak_in_turns:
+                            controller.set_predicted_max_speed(0.38)
+                        else:
+                            controller.set_predicted_max_speed(default_pred_max_speed)
+                    unboosted_cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=False)
                     cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=(drive_mode == "autonomous"))
                     if drive_mode == "autonomous" and hasattr(controller, "notify_executed_command"):
-                        controller.notify_executed_command(cmd)
+                        # Feed pre-boost speed to Smith Predictor: corner boost only overcomes wheel-scrub drag,
+                        # it does not double actual ground speed.
+                        controller.notify_executed_command(unboosted_cmd)
                     actuator.send(cmd)
 
                     proc_s = max(time.perf_counter() - t0, 1e-6)

@@ -27,7 +27,7 @@ class PurePursuitConfig:
     lateral_centering_gain: float = 0.030
     heading_gain: float = 0.012
     error_kd: float = 0.0
-    steering_gain: float = 1.15
+    steering_gain: float = 1.25
     steer_expo: float = 0.48
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
@@ -39,7 +39,7 @@ class PurePursuitConfig:
     speed_lookahead_gain: float = 1.6
     speed_ema_alpha: float = 0.30
     brake_ema_alpha: float = 0.90
-    corner_turnin_gain: float = 0.70
+    corner_turnin_gain: float = 0.80
     max_invalid_coast_frames: int = 5
     hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
@@ -113,6 +113,12 @@ class PurePursuitController(Controller):
         clamped = max(0.0, min(1.0, float(delay_s)))
         self.config = replace(self.config, delay_compensation_s=clamped)
         self._cmd_history.clear()
+
+    def set_predicted_max_speed(self, max_speed_mps: float) -> None:
+        """Adjust Smith Predictor assumed physical top speed to match the active car preset."""
+        clamped = max(0.15, min(1.5, float(max_speed_mps)))
+        if abs(self.config.predicted_max_speed_mps - clamped) > 1e-4:
+            self.config = replace(self.config, predicted_max_speed_mps=clamped)
 
     def _predict_pose_over_delay(self) -> tuple[float, float, float]:
         """Roll forward kinematic bicycle pose (ds_forward, dl_right, dyaw_cw) over in-flight commands.
@@ -220,10 +226,10 @@ class PurePursuitController(Controller):
         self._last_x_target = x_target
 
         # Smith Predictor: transform delayed lookahead target (z_cam, x_obs) into predicted current car frame.
-        # Taper slightly only at extreme full-lock hairpins so prediction never caps a 90/180-deg turn below 100%.
+        # Taper smoothly on committed turns so prediction never starves full-lock steering on slower cars.
         pred_s, pred_l, pred_yaw = self._predict_pose_over_delay()
         if abs(pred_s) > 1e-6 or abs(pred_l) > 1e-6 or abs(pred_yaw) > 1e-6:
-            lock_taper = 1.0 - 0.25 * max(0.0, min(1.0, (look_abs - 0.70) / 0.30))
+            lock_taper = 1.0 - 0.40 * max(0.0, min(1.0, (look_abs - 0.55) / 0.35))
             pred_s *= lock_taper
             pred_l *= lock_taper
             pred_yaw *= lock_taper
@@ -244,12 +250,13 @@ class PurePursuitController(Controller):
             x_eff = x_obs
             ld_eff = z_cam
 
-        # Speed-adaptive Pure Pursuit denominator: grows with actual executed speed on straights to damp
-        # high-speed zigzag, and shrinks back down inside corners for full-lock hairpin authority.
+        # Speed-adaptive Pure Pursuit denominator: damps high-speed STRAIGHTS (corner_signal < 0.35),
+        # and fades completely out as soon as a real corner starts (corner_signal >= 0.70) for full lock!
         exec_spd = self._cmd_history[-1][1].speed if self._cmd_history else self._last_speed
         speed_frac = max(0.0, min(1.0, exec_spd / 100.0))
         ld_speed_span = max(0.0, cfg.lookahead_max_m - cfg.lookahead_min_m)
-        ld_pp = max(ld_eff, 0.11) + ld_speed_span * speed_frac * (1.0 - 0.85 * corner_intensity)
+        straight_damping = 1.0 - max(0.0, min(1.0, (corner_signal - 0.35) / 0.35))
+        ld_pp = max(ld_eff, 0.11) + ld_speed_span * speed_frac * straight_damping
 
         # Pure Pursuit steering law on the current-frame target (s_eff, x_eff)
         alpha = math.atan2(x_eff, s_eff)
