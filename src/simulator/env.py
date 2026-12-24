@@ -167,16 +167,23 @@ class FpvSimulator(VideoSource, CarActuator):
         return self.read(), self.get_ground_truth()
 
     def get_ground_truth(self) -> GroundTruth:
-        """Return exact vehicle & track GroundTruth at the current step."""
+        """Return exact vehicle & track GroundTruth at the current step.
+
+        Uses strict multi-wheel off-track detection: >1 wheel outside the road border counts as off-track.
+        """
         s = self.physics.state
+        cfg = self.physics.config
         proj = self.track.project(s.x, s.y, s.heading)
+        wheels_out = self.track.count_wheels_outside(
+            s.x, s.y, s.heading, car_length_m=cfg.car_length_m, car_width_m=cfg.car_width_m
+        )
         return GroundTruth(
             x=s.x,
             y=s.y,
             heading=s.heading,
             speed=s.speed_mps,
             lateral_offset=proj.lateral_offset,
-            is_off_track=proj.is_off_track,
+            is_off_track=proj.is_off_track or (wheels_out > 1),
             lap_count=self._lap_count,
             elapsed_time=self._elapsed_time,
         )

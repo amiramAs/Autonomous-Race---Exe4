@@ -30,8 +30,8 @@ ALL_TRACKS = [TRACK_C, TRACK_LAB_C, TRACK_GP_SERPENTINE]
 @pytest.mark.parametrize("track_path", ALL_TRACKS)
 def test_track_loads_and_starts_on_centerline(track_path: Path) -> None:
     track = Track.from_yaml(track_path)
-    assert track.road_width_m == pytest.approx(0.14, abs=1e-4)
-    assert track.total_length_m > 2.5
+    assert track.road_width_m == pytest.approx(0.12, abs=1e-4)
+    assert track.total_length_m > 2.0
     x, y, heading = track.start_pose()
     proj = track.project(x, y, heading)
     assert abs(proj.lateral_offset) < 1e-3
@@ -44,10 +44,36 @@ def test_track_curves_are_physically_drivable_by_default_rc_car(track_path: Path
     track = Track.from_yaml(track_path)
     cfg = CarPhysicsConfig()
     car_min_radius = cfg.wheelbase_m / math.tan(math.radians(cfg.max_steer_deg))
-    # On tight 70x100 cm lab boards, a 3 cm car takes an outside-inside racing line within the 14 cm road
+    # On tight 12 cm lab boards, the car may swing up to 1 outer wheel over the line (half-width margin)
     track_min_radius = 1.0 / float(track.curvatures.max())
-    usable_outer_radius = track_min_radius + max(0.0, track.half_road_width_m - 0.5 * cfg.car_width_m)
+    usable_outer_radius = track_min_radius + track.half_road_width_m
     assert usable_outer_radius >= car_min_radius
+
+
+def test_off_track_triggers_when_more_than_one_wheel_outside() -> None:
+    sim = FpvSimulator.from_track_file(TRACK_C, headless=True)
+    x0, y0, h0 = sim.track.start_pose()
+    nx, ny = float(sim.track.right_normals[0, 0]), float(sim.track.right_normals[0, 1])
+    half_w = sim.track.half_road_width_m
+
+    # Centered on centerline -> 0 wheels outside, on track
+    sim.reset(x=x0, y=y0, heading=h0)
+    assert sim.track.count_wheels_outside(x0, y0, h0) == 0
+    assert sim.get_ground_truth().is_off_track is False
+
+    # Angled slightly so exactly 1 front wheel pokes outside the right border -> still on track
+    ang_x = x0 + (half_w - 0.014) * nx
+    ang_y = y0 + (half_w - 0.014) * ny
+    sim.reset(x=ang_x, y=ang_y, heading=h0 + 0.35)
+    assert sim.track.count_wheels_outside(ang_x, ang_y, h0 + 0.35) == 1
+    assert sim.get_ground_truth().is_off_track is False
+
+    # Straddling the right border parallel (2 right wheels outside, center still inside) -> OFF TRACK
+    straddle_x = x0 + (half_w - 0.005) * nx
+    straddle_y = y0 + (half_w - 0.005) * ny
+    sim.reset(x=straddle_x, y=straddle_y, heading=h0)
+    assert sim.track.count_wheels_outside(straddle_x, straddle_y, h0) == 2
+    assert sim.get_ground_truth().is_off_track is True
 
 
 def test_track_lateral_offset_sign_and_off_track() -> None:

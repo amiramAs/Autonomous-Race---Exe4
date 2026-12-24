@@ -184,9 +184,9 @@ class Track:
         cls,
         path: str | Path,
         theme: TrackTheme = "dark_mat",
-        target_road_width_m: float | None = 0.14,
+        target_road_width_m: float | None = 0.12,
     ) -> Track:
-        """Load a Track definition from a YAML config file, scaled to true 1:1 physical road width (default 14 cm)."""
+        """Load a Track definition from a YAML config file, scaled to true 1:1 physical road width (default 12 cm)."""
         cfg_path = Path(path)
         with cfg_path.open("r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
@@ -243,6 +243,33 @@ class Track:
             heading_error=float(heading_err),
             is_off_track=abs(lat_norm) > 1.0,
         )
+
+    def count_wheels_outside(
+        self,
+        x: float,
+        y: float,
+        heading: float,
+        car_length_m: float = 0.065,
+        car_width_m: float = 0.03,
+    ) -> int:
+        """Return how many of the 4 wheel corners lie outside the road borders (0..4)."""
+        ch = math.cos(heading)
+        sh = math.sin(heading)
+        half_wb = 0.32 * float(car_length_m)   # ~2.08 cm (~wheelbase/2)
+        half_tr = 0.48 * float(car_width_m)    # ~1.44 cm (outer edge of tire)
+        outside = 0
+        for lx in (-half_wb, half_wb):
+            for ly in (-half_tr, half_tr):
+                wx = x + lx * ch - ly * sh
+                wy = y + lx * sh + ly * ch
+                dx = self.points[:, 0] - wx
+                dy = self.points[:, 1] - wy
+                idx = int(np.argmin(dx * dx + dy * dy))
+                px, py = float(self.points[idx, 0]), float(self.points[idx, 1])
+                nx, ny = float(self.right_normals[idx, 0]), float(self.right_normals[idx, 1])
+                if abs((wx - px) * nx + (wy - py) * ny) > self.half_road_width_m:
+                    outside += 1
+        return outside
 
     def set_theme(self, theme: TrackTheme) -> None:
         """Switch visual surface theme (cached for fast live toggling)."""

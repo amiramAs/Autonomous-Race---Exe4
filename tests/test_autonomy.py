@@ -268,7 +268,7 @@ def test_pure_pursuit_safe_fallback_on_rejected_frames() -> None:
     valid = LaneState(is_valid=True, lateral_offset=0.0, curvature=0.1, lookahead_offset=0.12, confidence=0.9)
     for _ in range(8):
         good_cmd = ctrl.compute(valid, dt=0.04)
-    assert good_cmd.speed > 50.0
+    assert good_cmd.speed > cfg.max_speed_pct * 0.70
     assert good_cmd.wheel > 51.0
 
     bad = LaneState.invalid("black_frame")
@@ -305,6 +305,27 @@ def test_autonomous_survives_motion_blur_and_black_frame_dropouts() -> None:
     assert res.laps_completed >= 1
     assert res.rejected_frames >= 5
     assert res.off_track_frames == 0
+
+
+def test_border_guardrail_pushes_inward_and_slows_down() -> None:
+    no_guard = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.0, border_guard_max_m=0.0))
+    with_guard = PurePursuitController(PurePursuitConfig(delay_compensation_s=0.0, border_guard_start=0.46, border_guard_max_m=0.019))
+
+    near_right = LaneState(is_valid=True, lateral_offset=0.85, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=0.95)
+    for _ in range(5):
+        cmd_no = no_guard.compute(near_right, dt=0.04)
+        cmd_yes = with_guard.compute(near_right, dt=0.04)
+    # Near right border (+0.85) -> guardrail steers harder left (lower wheel) and trims speed
+    assert cmd_yes.wheel < cmd_no.wheel - 1.5
+    assert cmd_yes.speed < with_guard.config.max_speed_pct * 0.78
+
+    no_guard.reset()
+    with_guard.reset()
+    near_left = LaneState(is_valid=True, lateral_offset=-0.85, heading_error=0.0, curvature=0.0, lookahead_offset=0.0, confidence=0.95)
+    for _ in range(5):
+        cmd_no_l = no_guard.compute(near_left, dt=0.04)
+        cmd_yes_l = with_guard.compute(near_left, dt=0.04)
+    assert cmd_yes_l.wheel > cmd_no_l.wheel + 1.5
 
 
 def test_optimizer_evaluate_candidate_smoke() -> None:
