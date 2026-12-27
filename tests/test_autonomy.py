@@ -292,7 +292,7 @@ def test_pure_pursuit_safe_fallback_on_rejected_frames() -> None:
     ],
 )
 def test_autonomous_completes_clean_lap_across_tracks_and_themes(track_path: Path, theme: str) -> None:
-    res = run_sim_benchmark(track_path, theme=theme, duration_s=48.0, fps=25.0)
+    res = run_sim_benchmark(track_path, theme=theme, duration_s=48.0, fps=25.0, seed=42)
     assert res.laps_completed >= 1
     assert res.off_track_frames == 0
     assert res.mean_abs_lateral_offset < 0.30
@@ -301,7 +301,7 @@ def test_autonomous_completes_clean_lap_across_tracks_and_themes(track_path: Pat
 
 def test_autonomous_survives_motion_blur_and_black_frame_dropouts() -> None:
     noise = NoiseConfig(motion_blur_scale=2.0, brightness_jitter=0.06, black_frame_prob=0.04)
-    res = run_sim_benchmark(TRACK_C, theme="dark_mat", duration_s=44.0, fps=25.0, noise_config=noise)
+    res = run_sim_benchmark(TRACK_C, theme="dark_mat", duration_s=44.0, fps=25.0, noise_config=noise, seed=42)
     assert res.laps_completed >= 1
     assert res.rejected_frames >= 5
     assert res.off_track_frames == 0
@@ -419,3 +419,40 @@ def test_solid_left_right_border_pair_preserves_ordering_when_prior_shifted() ->
     assert center is None
     assert lb is left_border
     assert rb is right_border
+
+
+def test_glare_desaturated_curb_classified_via_chroma_and_never_steals_centerline() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    roi_h, roi_w = 74, 320
+    resp = np.zeros((roi_h, roi_w), dtype=np.float32)
+    sat_blur = np.full((roi_h, roi_w), 25.0, dtype=np.float32)
+    chroma_blur = np.full((roi_h, roi_w), 8.0, dtype=np.float32)
+
+    # Left curb desaturated by additive white glare: HSV S drops to 60 (< 68),
+    # while RGB chroma stays high at 45 (> 34).
+    curb_chain = _LineChain(points=[(30.0 + i * 12.0, 66.0 - i * 5.0, 80.0) for i in range(8)])
+    center_chain = _LineChain(points=[(190.0 + i * 8.0, 66.0 - i * 4.5, 80.0) for i in range(7)])
+
+    for x, y, _ in curb_chain.points:
+        yi, xi = int(round(y)), int(round(x))
+        resp[max(0, yi - 1) : yi + 2, max(0, xi - 2) : xi + 3] = 50.0
+        sat_blur[max(0, yi - 4) : yi + 5, max(0, xi - 8) : xi + 9] = 60.0
+        chroma_blur[max(0, yi - 4) : yi + 5, max(0, xi - 8) : xi + 9] = 45.0
+
+    for x, y, _ in center_chain.points:
+        yi, xi = int(round(y)), int(round(x))
+        resp[max(0, yi - 1) : yi + 2, max(0, xi - 2) : xi + 3] = 50.0
+
+    perc._classify_chains([curb_chain, center_chain], resp, thresh=20.0, sat_blur=sat_blur, chroma_blur=chroma_blur)
+    assert curb_chain.is_curb_like is True
+    assert curb_chain.is_solid is True
+    assert curb_chain.is_dashed is False
+    assert center_chain.is_curb_like is False
+
+    perc._prev_bottom_cx = 175.0
+    lb, center, rb = perc._assign_lane_roles([curb_chain, center_chain], roi_h=roi_h, proc_w=roi_w)
+    assert lb is curb_chain
+    assert center is center_chain
+    assert rb is None

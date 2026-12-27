@@ -101,25 +101,26 @@ The system consists of five decoupled components connected by shared contracts i
 
 ### 3.4 Overlay & Race Recording (`src/telemetry/`)
 - **FR-OVL-01 (Real-Time Overlay)**: For every processed frame, the overlay renderer shall draw:
-  - Detected lane centerline (in yellow by default).
-  - Steering indicator (`Wheel: XX.X%`) with a clear visual direction bar/gauge (50% center, >50% right, <50% left).
+  - Detected lane centerline (yellow), solid left/right borders (cyan), translucent lane fill with border safety-margin bands, and Pure Pursuit lookahead target reticle.
+  - Steering indicator (`Wheel: XX.X%`) with a visual racing gauge (50% center, >50% right, <50% left).
   - Throttle indicator (`Speed: XX.X%`).
-  - Live FPS and frame validity status (`OK` / `REJECTED`).
-- **FR-OVL-02 (Mandatory Race Recording Triplet)**: Whenever recording is enabled (in `sim`, `passive`, or `real` mode), the recorder shall output three synchronized artifacts in a run folder:
+  - Live FPS, frame validity status (`OK` / `REJECTED`), and (in real-car mode) active car preset name & WiFi SSID last-4 badge.
+- **FR-OVL-02 (Mandatory Race Recording Triplet + Optional Overhead)**: Whenever recording is enabled (in `sim`, `passive`/`recording`, or `real` mode), the recorder shall output three synchronized artifacts in a run folder:
   1. `original.mp4` — raw input frames at the source frame rate.
   2. `overlay.mp4` — annotated frames at the source frame rate.
   3. `commands.csv` — CSV file with exact header `time,frame,wheel,speed` logged at the original video frame rate (1 row per frame).
+  4. *(Optional)* `overhead.mp4` — raw overhead USB webcam video frame-synchronized 1:1 with the triplet when overhead capture is enabled.
 - **FR-OVL-03 (Passive Mode Summary)**: After running on a recorded video, passive mode shall print/save a concise summary (total frames, rejected frames %, average FPS, mean/std of wheel and speed).
 
 ### 3.5 Physical RC Car Adapter (`src/car/`)
-- **FR-CAR-01 (Low-Latency RTSP Video)**: The car adapter shall read the RTSP video stream (`rtsp://<car_ip>/live/ch00_1` by default) in a background thread that always exposes the *latest* frame so OpenCV buffer lag never accumulates.
+- **FR-CAR-01 (Low-Latency RTSP Video)**: The car adapter shall read the RTSP video stream (`rtsp://<car_ip>/live/ch00_1` by default) in a low-latency background thread (direct FFmpeg pipe with OpenCV fallback) that always exposes the *latest* frame so buffer lag never accumulates.
 - **FR-CAR-02 (UDP Heartbeat Control)**: The car adapter shall transmit steering and throttle commands as UDP packets at a steady heartbeat rate (~20 Hz), compatible with the reference protocol in `naomital/my-car-control`.
-- **FR-CAR-03 (Calibration & Fail-Safe Stop)**: Steering trim, deadzone, direction inversion, and throttle scaling shall be configurable via a calibration file (`configs/car_calibration.yaml`). On shutdown, crash, Ctrl+C, or stream timeout, the adapter shall immediately send a neutral stop packet (`wheel=50, speed=0`).
+- **FR-CAR-03 (Calibration, WiFi Matching & Fail-Safe Stop)**: Steering trim/limits/inversion, throttle deadzone/cap/scaling, `weak_in_turns` corner boost, and `wifi_ssid` shall be configurable via YAML (`configs/car_calibration.yaml` and per-car presets in `configs/cars/*.yaml`, auto-matched by connected WiFi SSID). On shutdown, crash, Ctrl+C, or stream timeout, the adapter shall immediately send a neutral stop packet (`wheel=50, speed=0`).
 
 ### 3.6 KISS Web Application (`src/app/`)
-- **FR-APP-01 (Mobile-Friendly Interface)**: The web app shall run locally on the host PC and render cleanly in any smartphone or desktop browser on the same network.
-- **FR-APP-02 (Core Controls)**: The UI shall provide large, intuitive controls for **Start**, **Stop**, **Emergency Stop**, **Mode Selection** (`sim` / `passive` / `real`), and **Recording Toggle**.
-- **FR-APP-03 (Live Feedback)**: The UI shall display the live overlay video feed alongside key status metrics (mode, FPS, wheel %, speed %, lap count/timer in sim).
+- **FR-APP-01 (Mobile-Friendly Interface)**: The web app shall run locally on the host PC with zero external CDN dependencies and render cleanly in any smartphone or desktop browser on the same network.
+- **FR-APP-02 (Core Controls)**: The UI shall provide large, intuitive controls for **Start**, **Stop**, **Reset**, **Emergency Stop**, **Source Mode** (`sim` / `real` / `recording`), **Drive Mode** (`autonomous` / `manual`), **Overlay Toggle**, **Recording Toggle**, live **Car Calibration & WiFi Auto-Detect**, and optional **Overhead Webcam** preview/recording.
+- **FR-APP-03 (Live Feedback)**: The UI shall display the live overlay video feed (with optional side-by-side overhead webcam pane) alongside key status metrics (mode, FPS, wheel %, speed %, lateral offset, E2E delay, lap count/timer in sim).
 
 ---
 
@@ -143,7 +144,7 @@ All inter-component communication uses typed Python dataclasses defined in `src/
 | Contract | Key Fields / Methods | Notes |
 | --- | --- | --- |
 | `Frame` | `image: np.ndarray` (BGR), `frame_id: int`, `timestamp: float`, `fps: float` | Immutable per-frame wrapper |
-| `LaneState` | `is_valid: bool`, `lateral_offset: float` (`[-1.0, 1.0]`), `heading_error: float` (rad), `centerline_points: list[tuple[int, int]]`, `confidence: float` (`[0.0, 1.0]`), `rejection_reason: str \| None`, `estimated_speed: float \| None` | Produced by `perception` |
+| `LaneState` | `is_valid: bool`, `lateral_offset: float` (`[-1.0, 1.0]`), `heading_error: float` (rad), `centerline_points`, `left_border_points`, `right_border_points`, `lane_left_edge_points`, `lane_right_edge_points` (`list[tuple[int, int]]`), `lookahead_point: tuple[int, int] \| None`, `curvature: float`, `lookahead_offset: float \| None`, `confidence: float` (`[0.0, 1.0]`), `rejection_reason: str \| None`, `estimated_speed: float \| None` | Produced by `perception` |
 | `ControlCommand` | `wheel: float` (`[0.0, 100.0]`), `speed: float` (`[0.0, 100.0]`) | Auto-clamped on creation; `50.0` = straight |
 | `GroundTruth` | `x: float`, `y: float`, `heading: float`, `speed: float`, `lateral_offset: float`, `is_off_track: bool`, `lap_count: int`, `elapsed_time: float` | Exposed only by simulator |
 | `VideoSource` | `open()`, `read() -> Frame \| None`, `close()`, `fps -> float` | Implemented by Sim, MP4, RTSP, Overhead |

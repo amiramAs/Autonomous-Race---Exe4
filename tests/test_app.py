@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.app import AppSessionManager, create_app
+from src.autonomy import PurePursuitController
 from src.core.interfaces import CarActuator, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame
 from src.telemetry import WebcamDeviceInfo, WebcamVideoSource
@@ -178,7 +179,8 @@ def test_simulator_autonomous_speed_selector_live_and_clamping() -> None:
         )
         assert _wait_until(lambda: mgr.get_status()["telemetry"]["frame_id"] >= 6)
         full_speed = mgr.get_status()["telemetry"]["speed"]
-        assert full_speed > 45.0
+        cfg_max_speed = PurePursuitController().config.max_speed_pct
+        assert full_speed > cfg_max_speed * 0.65
 
         # Dial autonomous speed down live to 35% without restarting
         mgr.update_settings({"auto_speed_pct": 35.0})
@@ -688,7 +690,9 @@ def test_recording_mode_replays_sibling_overhead_video_in_sync(tmp_path: Path) -
             }
         )
         assert _wait_until(
-            lambda: mgr.get_status()["overhead"]["mode"] == "replay" and mgr.get_status()["overhead"]["active"],
+            lambda: mgr.get_status()["overhead"]["mode"] == "replay"
+            and mgr.get_status()["overhead"]["active"]
+            and mgr.get_status()["telemetry"]["frame_id"] >= 1,
             timeout=4.0,
         )
         oh_img = cv2.imdecode(np.frombuffer(mgr.get_latest_overhead_jpeg(), dtype=np.uint8), cv2.IMREAD_COLOR)

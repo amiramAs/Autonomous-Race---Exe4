@@ -53,9 +53,10 @@ def run_sim_benchmark(
     controller_config: PurePursuitConfig | None = None,
     noise_config: NoiseConfig | None = None,
     record_dir: str | Path | None = None,
+    seed: int | None = None,
 ) -> SimBenchmarkResult:
     """Run closed-loop autonomous driving in FpvSimulator and return benchmark metrics."""
-    sim = FpvSimulator.from_track_file(track_path, theme=theme, fps=fps, noise_config=noise_config)
+    sim = FpvSimulator.from_track_file(track_path, theme=theme, fps=fps, noise_config=noise_config, seed=seed)
     perception = ContrastLanePerception(perception_config)
     controller = PurePursuitController(controller_config)
     overlay = OverlayRenderer()

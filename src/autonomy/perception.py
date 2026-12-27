@@ -312,6 +312,7 @@ class ContrastLanePerception(Perception):
         resp_map: np.ndarray,
         thresh: float,
         sat_blur: np.ndarray | None = None,
+        chroma_blur: np.ndarray | None = None,
     ) -> None:
         """Measure pixel-level continuity, gaps, and surrounding saturation along each chain."""
         if not chains:
@@ -339,8 +340,15 @@ class ContrastLanePerception(Perception):
             gaps = int(np.count_nonzero(np.diff(active_idx) >= 3)) if len(active_idx) >= 2 else 0
 
             ch.num_gaps = gaps
-            # Red-white curbs or grass edges on dark_mat have high neighboring saturation (asphalt centerline is neutral)
-            ch.is_curb_like = bool(sat_blur is not None and float(sat_blur[ys, xc].mean()) > 68.0)
+            # Red-white curbs or grass edges on dark_mat have high neighboring saturation (asphalt centerline is neutral).
+            # Overhead white glare compresses HSV saturation (S = chroma / V), whereas raw RGB chroma
+            # (max(B,G,R) - min(B,G,R)) is invariant to additive white glare — catch both!
+            sat_mean = float(sat_blur[ys, xc].mean()) if sat_blur is not None else 0.0
+            chroma_mean = float(chroma_blur[ys, xc].mean()) if chroma_blur is not None else 0.0
+            ch.is_curb_like = bool(
+                sat_blur is not None
+                and (sat_mean > 68.0 or (chroma_blur is not None and chroma_mean > 34.0 and sat_mean > 48.0))
+            )
             if ch.is_curb_like:
                 ch.is_dashed = False
                 ch.is_solid = True
@@ -613,9 +621,12 @@ class ContrastLanePerception(Perception):
         # Stage 4: Build chains, classify dashed vs. solid, and assign (Left, Center, Right)
         chains = self._build_chains(strip_peaks, y_coords, y_rels, proc_w)
         sat_blur: np.ndarray | None = None
+        chroma_blur: np.ndarray | None = None
         if sat_roi is not None:
             sat_blur = cv2.boxFilter(sat_roi, -1, (17, 1))
-        self._classify_chains(chains, resp_map, thresh, sat_blur=sat_blur)
+            chroma_roi = (bgr_roi.max(axis=2).astype(np.float32) - bgr_roi.min(axis=2).astype(np.float32))
+            chroma_blur = cv2.boxFilter(chroma_roi, -1, (17, 1))
+        self._classify_chains(chains, resp_map, thresh, sat_blur=sat_blur, chroma_blur=chroma_blur)
         left_b, center_c, right_b = self._assign_lane_roles(chains, roi_h, proc_w)
 
         # Stage 5: Fuse centerline + border observations across ROI strips

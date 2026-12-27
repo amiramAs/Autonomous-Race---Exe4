@@ -26,10 +26,9 @@
 
 ## 2. Result & Verification
 - **Built**:
-  - `src/telemetry/overlay.py` (`OverlayRenderer` with unified top HUD placed over the ceiling/horizon so 100% of the lower road stays unobstructed, outlined bright-yellow centerline visible on dark/pink/white tracks, `Wheel %` gauge with 50% center marker, `Speed %` bar, FPS & frame status badge).
-  - `src/telemetry/recorder.py` (`RaceRecorder` context manager writing synchronized `original.mp4`, `overlay.mp4`, and `commands.csv` with exact header `time,frame,wheel,speed`).
-  - `src/telemetry/video_source.py` (`VideoFileSource` implementing `VideoSource` over MP4/AVI files with optional `max_frames` and `resize`).
-  - `src/telemetry/passive.py` (`PassiveRunner`, `PassiveSummary`, High-DPI 1:1 preview option, and CLI `py -m src.telemetry.passive`).
-- **Tests**: `pytest -v` -> `29 passed in 3.88s` (10 core + 13 simulator + 6 telemetry tests).
-- **Smoke Test**: Ran `py -m src.telemetry.passive` on real `data/sample_videos/raw.mp4` (`50` frames) -> `122.7 FPS` end-to-end including dual MP4 + CSV recording.
-- **Notes / Limits**: Current passive CLI uses `PassthroughBaselinePerception` / `PassthroughBaselineController` placeholders until M3 plugs in the real autonomous perception and control algorithm.
+  - `src/telemetry/overlay.py`: Resolution-adaptive racing-game `OverlayRenderer` placed over the ceiling/horizon so the lower road stays unobstructed — draws translucent lane fill & border safety-margin bands (`border_guard_start` loaded from `configs/controller.yaml`), cyan outlined solid borders, yellow outlined centerline, dashed midline + Pure Pursuit lookahead reticle, `Wheel %` racing gauge (`50%` center), `Speed %` throttle bar, FPS & validity pill (`OK %` / `REJ`), and real-car preset name + WiFi last-4 badge (with cached Pillow Unicode/Hebrew bitmap support and safe ASCII fallback).
+  - `src/telemetry/recorder.py`: `RaceRecorder` context manager writing synchronized `original.mp4`, `overlay.mp4`, `commands.csv` (`time,frame,wheel,speed`), and optional 1:1 frame-synced raw `overhead.mp4` (Task 4.6).
+  - `src/telemetry/video_source.py` & `src/telemetry/webcam_source.py`: `VideoFileSource` over MP4/MKV/AVI files and threaded USB `WebcamVideoSource` (Task 4.6).
+  - `src/telemetry/passive.py`: `PassiveRunner`, `PassiveSummary`, High-DPI 1:1 preview option, and CLI `py -m src.telemetry.passive` (wired to real M3 `ContrastLanePerception` + `PurePursuitController` by default).
+- **Tests**: `tests/test_telemetry.py` -> **`13 passed`** (covering non-mutation, 360p/1080p scaling, safety bands & lookahead reticle, Hebrew/WiFi badge rendering, synced 3- and 4-file recording, webcam discovery/capture, and passive runner).
+- **Notes / Limits**: Pillow (`PIL`) is optional; when installed, non-ASCII (e.g., Hebrew) car preset names render natively on the HUD, otherwise they gracefully fall back to OpenCV ASCII.

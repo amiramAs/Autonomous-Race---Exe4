@@ -1,8 +1,8 @@
 """Automated controller parameter optimizer on the reality-calibrated FPV simulator (M4.4).
 
-Searches PurePursuitConfig parameters under real RC car dynamics (wheelbase=0.04m,
-max_steer=17.5deg, max_speed=0.50m/s, 6-frame/0.24s RTSP latency) to maximize laps/minute
-while guaranteeing 0 off-track frames and low steering oscillation.
+Searches PurePursuitConfig parameters under calibrated RC car dynamics (from CarPhysicsConfig:
+wheelbase=0.04m, max_steer=21.5deg, max_speed=0.85m/s, 6-frame/0.24s RTSP latency) to maximize
+laps/minute while minimizing off-track frames and steering oscillation.
 
 Usage:
     py -m src.autonomy.optimize --trials 24 --output configs/controller.yaml

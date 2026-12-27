@@ -6,7 +6,7 @@ pixels_per_meter: 420
 dash_length_m: 0.08
 dash_gap_m: 0.07
 smooth_sigma: 16.0
-# Authored in standard 0.44 m road units (auto-scaled to exact 0.14 m = 14 cm road -> ~70 x 100 cm board!)
+# Authored in standard 0.44 m road units (auto-scaled by Track.from_yaml to exact 0.12 m = 12 cm road)
 # Clockwise travel starting on upper-right straight going DOWN (matches physical board #1)
 waypoints:
   # Right straight going DOWN

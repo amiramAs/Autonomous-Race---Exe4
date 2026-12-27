@@ -2,7 +2,7 @@ network:
   car_ip: 172.16.11.1
   control_port: 23458
   rtsp_url: rtsp://172.16.11.1/live/ch00_1
-  wifi_ssid: ""
+  wifi_ssid: ''
 protocol:
   base_packet_hex: ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99
   steering_offset: 9
@@ -15,9 +15,9 @@ protocol:
   heartbeat_hz: 20.0
   stop_burst_count: 3
 steering:
-  center: 128
-  min: 65
-  max: 194
+  center: 120
+  min: 64
+  max: 188
   invert: false
 throttle:
   stop: 128
