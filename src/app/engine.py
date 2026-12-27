@@ -29,6 +29,7 @@ from src.car.calibration import CarCalibration, load_car_calibration, save_car_c
 from src.car.measure_delay import measure_startup_delay_s
 from src.car.protocol import CarProtocolConfig, build_udp_packet
 from src.car.video_source import RtspVideoSource
+from src.car.wifi import car_preset_display_name, extract_wifi_last4, get_connected_wifi_ssid
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
 from src.simulator import SUPPORTED_THEMES, CarPhysicsConfig, FpvSimulator, TrackTheme
@@ -161,6 +162,7 @@ class AppSessionManager:
         real_actuator_factory: Callable[[CarCalibration, bool], CarActuator] | None = None,
         overhead_source_factory: Callable[[int, int, int], VideoSource] | None = None,
         overhead_scanner: Callable[[WebcamDeviceInfo | None], list[WebcamDeviceInfo]] | None = None,
+        wifi_ssid_provider: Callable[[], str | None] | None = None,
         manual_timeout_s: float = 0.6,
         sim_display_height: int = 360,
         video_display_height: int = 450,
@@ -179,6 +181,7 @@ class AppSessionManager:
         self._overhead_scanner = overhead_scanner or (
             lambda active: list_available_webcams(max_index=5, active_device=active)
         )
+        self._wifi_ssid_provider = wifi_ssid_provider or get_connected_wifi_ssid
         self.manual_timeout_s = max(0.1, float(manual_timeout_s))
         self.sim_display_height = int(sim_display_height)
         self.video_display_height = int(video_display_height)
@@ -203,6 +206,7 @@ class AppSessionManager:
         self._active_recording_dir: str | None = None
         self._active_actuator: CarActuator | None = None
         self._active_calibration: CarCalibration | None = None
+        self._connected_wifi_ssid: str | None = None
 
         # Overhead camera state (independent of main car loop for safety & pre-start preview)
         self._overhead_source: VideoSource | None = None
@@ -569,11 +573,14 @@ class AppSessionManager:
                 "error": self._overhead_error,
                 "recording": bool(self._active_recording_dir and self._overhead_mode == "webcam" and self._overhead_active),
             }
+            is_real = cfg["source_mode"] == "real"
             return {
                 "running": running,
                 "state": self._state,
                 "config": cfg,
                 "track_name": self._active_track_name,
+                "car_name": car_preset_display_name(cfg["car_config_path"]) if is_real else None,
+                "wifi_last4": extract_wifi_last4(self._connected_wifi_ssid) if is_real else None,
                 "recording_dir": self._active_recording_dir,
                 "last_error": self._last_error,
                 "telemetry": tel,
@@ -1332,6 +1339,8 @@ class AppSessionManager:
             self._active_track_name = "Physical Track"
 
         cal = self._load_calibration(cal_path)
+        wifi_ssid = self._wifi_ssid_provider()
+        wifi_last4 = extract_wifi_last4(wifi_ssid)
         source = self._real_source_factory(cal)
         actuator = self._real_actuator_factory(cal, dry_run)
         perception = self._perception_factory()
@@ -1345,6 +1354,7 @@ class AppSessionManager:
         with self._lock:
             self._active_actuator = actuator
             self._active_calibration = cal
+            self._connected_wifi_ssid = wifi_ssid
             init_drive_mode = self._config.drive_mode
             want_auto_delay = self._config.auto_delay_calibration
 
@@ -1372,6 +1382,8 @@ class AppSessionManager:
                         p_mode_lbl,
                         p_ema_fps,
                         p_overhead_frame,
+                        p_car_name,
+                        p_wifi_last4,
                     ) = item
                     post_recorder = self._sync_recorder(post_recorder, p_want_record, fps_val, "real", p_rec_name)
 
@@ -1384,6 +1396,8 @@ class AppSessionManager:
                             measured_fps=p_ema_fps,
                             mode=p_mode_lbl,
                             elapsed_time=p_frame.timestamp,
+                            car_name=p_car_name,
+                            wifi_last4=p_wifi_last4,
                         )
 
                     if post_recorder is not None and ovl_img is not None:
@@ -1413,6 +1427,8 @@ class AppSessionManager:
                 # Optional single-pulse end-to-end delay calibration at start of real autonomous run
                 if init_drive_mode == "autonomous" and not dry_run and want_auto_delay and not self._stop_event.is_set():
                     def _show_delay_cal_frame(cal_frame: Frame, banner: str) -> None:
+                        with self._lock:
+                            cal_car_name = car_preset_display_name(self._config.car_config_path)
                         ovl = overlay.render(
                             cal_frame,
                             LaneState(is_valid=True, confidence=1.0),
@@ -1420,6 +1436,8 @@ class AppSessionManager:
                             measured_fps=source.fps,
                             mode=banner,
                             elapsed_time=cal_frame.timestamp,
+                            car_name=cal_car_name,
+                            wifi_last4=wifi_last4,
                         )
                         self._publish_jpeg(_encode_jpeg(_resize_to_height(ovl, self.video_display_height)))
 
@@ -1527,6 +1545,7 @@ class AppSessionManager:
 
                     with self._lock:
                         active_cal = self._active_calibration or cal
+                        active_car_name = car_preset_display_name(self._config.car_config_path)
                     if drive_mode == "autonomous" and hasattr(controller, "set_predicted_max_speed"):
                         # Weak-in-turns cars move ~0.35-0.40 m/s even with corner drag boost;
                         # keep healthy fast cars at the controller's default predicted_max_speed_mps.
@@ -1559,6 +1578,8 @@ class AppSessionManager:
                         mode_lbl,
                         ema_fps,
                         overhead_snap,
+                        active_car_name,
+                        wifi_last4,
                     )
                     # When not recording, drop stale preview-only frames so Web UI stays zero-backlog.
                     if not want_record and not prev_want_record:

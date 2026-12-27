@@ -22,6 +22,7 @@ from src.car.calibration import CarCalibration, load_car_calibration
 from src.car.measure_delay import measure_startup_delay_s
 from src.car.protocol import CarProtocolConfig
 from src.car.video_source import RtspVideoSource
+from src.car.wifi import car_preset_display_name, extract_wifi_last4, get_connected_wifi_ssid
 from src.core.display import enable_high_dpi
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import ControlCommand
@@ -41,6 +42,8 @@ class RealCarRunner:
         controller: Controller | None = None,
         overlay: OverlayRenderer | None = None,
         speed_scale: float = 1.0,
+        car_name: str | None = None,
+        wifi_last4: str | None = None,
     ) -> None:
         self.source = source
         self.actuator = actuator
@@ -48,6 +51,8 @@ class RealCarRunner:
         self.controller = controller or PurePursuitController()
         self.overlay = overlay or OverlayRenderer()
         self.speed_scale = max(0.1, min(1.5, float(speed_scale)))
+        self.car_name = car_name
+        self.wifi_last4 = wifi_last4
 
     def run(
         self,
@@ -125,6 +130,8 @@ class RealCarRunner:
                         measured_fps=ema_fps,
                         mode=mode_lbl,
                         elapsed_time=frame.timestamp,
+                        car_name=self.car_name,
+                        wifi_last4=self.wifi_last4,
                     )
 
                     if recorder is not None:
@@ -189,6 +196,8 @@ def main() -> None:
         source=RtspVideoSource(rtsp_url=proto.rtsp_url),
         actuator=WifiCarActuator(proto, dry_run=args.dry_run),
         speed_scale=speed_scale,
+        car_name=car_preset_display_name(cfg_path),
+        wifi_last4=extract_wifi_last4(get_connected_wifi_ssid()),
     )
     count = runner.run(
         armed=args.armed,

@@ -1,30 +1,31 @@
-# Delay-compensated Pure Pursuit (Smith Predictor) tuned for 12 cm tracks (0.85 m/s, 21.5 deg, 240 ms)
+# Delay-compensated Pure Pursuit (Smith Predictor) tuned for multi-car 12 cm tracks
+# Verified across Benaya (0.65-0.85 m/s, 21.5 deg), Einav (1.05-1.15 m/s, 18.5-19.2 deg), and Avia (0.55 m/s, 19 deg, 320 ms)
 wheelbase_m: 0.04
-max_steer_deg: 21.5
+max_steer_deg: 19.6
 lookahead_min_m: 0.148
 lookahead_max_m: 0.308
 lookahead_lateral_scale_m: 0.142
-lateral_centering_gain: 0.037
+lateral_centering_gain: 0.044
 heading_gain: 0.020
-border_guard_start: 0.46
-border_guard_max_m: 0.019
+border_guard_start: 0.40
+border_guard_max_m: 0.024
 error_kd: 0.0
-steering_gain: 1.15
-steer_expo: 0.48
+steering_gain: 1.24
+steer_expo: 0.44
 steer_ema_alpha: 0.45
 steer_rate_limit: 340.0
-min_speed_pct: 19.0
-max_speed_pct: 52.0
-speed_curvature_gain: 3.4
-speed_steer_gain: 1.9
-speed_heading_gain: 2.4
-speed_lookahead_gain: 2.3
+min_speed_pct: 14.0
+max_speed_pct: 36.0
+speed_curvature_gain: 4.4
+speed_steer_gain: 2.1
+speed_heading_gain: 2.7
+speed_lookahead_gain: 3.2
 speed_ema_alpha: 0.30
 brake_ema_alpha: 0.90
-corner_turnin_gain: 0.70
+corner_turnin_gain: 0.84
 max_invalid_coast_frames: 5
 hairpin_coast_frames: 12
 invalid_speed_decay: 0.80
 delay_compensation_s: 0.24
-delay_comp_gain: 0.70
-predicted_max_speed_mps: 0.75
+delay_comp_gain: 0.65
+predicted_max_speed_mps: 0.80

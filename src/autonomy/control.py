@@ -20,35 +20,35 @@ class PurePursuitConfig:
     """Delay-compensated Pure Pursuit parameters tuned for 12 cm lab tracks (~240 ms, up to 0.85 m/s)."""
 
     wheelbase_m: float = 0.04
-    max_steer_deg: float = 21.5
+    max_steer_deg: float = 19.6
     lookahead_min_m: float = 0.148       # True camera ground-plane Z at lookahead_row_ratio=0.34 (for Smith transform)
     lookahead_max_m: float = 0.308       # Speed-adaptive PP straight-line lookahead ceiling (damps high-speed zigzag)
     lookahead_lateral_scale_m: float = 0.142
-    lateral_centering_gain: float = 0.037
+    lateral_centering_gain: float = 0.044
     heading_gain: float = 0.020
-    border_guard_start: float = 0.46     # |lateral_offset| where quadratic inward border repulsion starts
-    border_guard_max_m: float = 0.019    # Max inward border push (1.9 cm, scaled to 6 cm half-road to avoid bounce)
+    border_guard_start: float = 0.40     # |lateral_offset| where inward border repulsion starts
+    border_guard_max_m: float = 0.024    # Max inward border push (2.4 cm, scaled to 6 cm half-road to avoid bounce)
     error_kd: float = 0.0
-    steering_gain: float = 1.15
-    steer_expo: float = 0.48
+    steering_gain: float = 1.24
+    steer_expo: float = 0.44
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
-    min_speed_pct: float = 19.0
-    max_speed_pct: float = 52.0
-    speed_curvature_gain: float = 3.4
-    speed_steer_gain: float = 1.9
-    speed_heading_gain: float = 2.4
-    speed_lookahead_gain: float = 2.3
+    min_speed_pct: float = 14.0
+    max_speed_pct: float = 36.0
+    speed_curvature_gain: float = 4.4
+    speed_steer_gain: float = 2.1
+    speed_heading_gain: float = 2.7
+    speed_lookahead_gain: float = 3.2
     speed_ema_alpha: float = 0.30
     brake_ema_alpha: float = 0.90
-    corner_turnin_gain: float = 0.70
+    corner_turnin_gain: float = 0.84
     max_invalid_coast_frames: int = 5
     hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.24
-    delay_comp_gain: float = 0.70
-    predicted_max_speed_mps: float = 0.75
+    delay_comp_gain: float = 0.65
+    predicted_max_speed_mps: float = 0.80
 
 
 def load_controller_config(path: str | Path = DEFAULT_CONTROLLER_CONFIG_PATH) -> PurePursuitConfig:
@@ -209,7 +209,20 @@ class PurePursuitController(Controller):
 
         # Compute target lateral position x_target (meters, +right / -left of car nose at t - delay).
         # On real corners, add early heading-based turn-in without sensitizing straight-line corrections.
+        # Border-awareness conflict guard: if the car is already near a border and angled back INWARD
+        # (lateral_offset and heading_error have opposite signs), damp the heading term so it never
+        # steers the car BACK across the border it is trying to escape.
+        lat_abs = abs(state.lateral_offset)
         eff_heading_gain = cfg.heading_gain + 0.072 * corner_intensity * cfg.corner_turnin_gain
+        heading_pushes_into_border = (
+            (state.lateral_offset * state.heading_error) < 0.0
+            and lat_abs > cfg.border_guard_start
+        )
+        if heading_pushes_into_border:
+            escape_span = max(0.20, 0.90 - cfg.border_guard_start)
+            escape_frac = min(1.0, (lat_abs - cfg.border_guard_start) / escape_span)
+            eff_heading_gain *= max(0.15, 1.0 - 0.85 * escape_frac)
+
         if state.lookahead_offset is not None:
             x_target = (
                 state.lookahead_offset * cfg.lookahead_lateral_scale_m
@@ -220,13 +233,12 @@ class PurePursuitController(Controller):
             x_target = -state.lateral_offset * 0.07 - z_cam * math.sin(state.heading_error)
 
         # Physics-scaled border awareness guardrail: once a wheel approaches either solid border
-        # (|lateral_offset| > border_guard_start), add a smooth quadratic inward push capped well below
-        # the 6 cm half-road width so the car stays inside the borders without bouncing across the lane.
-        lat_abs = abs(state.lateral_offset)
+        # (|lateral_offset| > border_guard_start), add a smooth inward push toward the dashed centerline
+        # so two wheels never cross outside the 12 cm borders.
         if cfg.border_guard_max_m > 0.0 and lat_abs > cfg.border_guard_start:
-            guard_span = max(0.25, 1.15 - cfg.border_guard_start)
+            guard_span = max(0.22, 1.05 - cfg.border_guard_start)
             excess = min(1.0, (lat_abs - cfg.border_guard_start) / guard_span)
-            guard_push = cfg.border_guard_max_m * (excess * excess)
+            guard_push = cfg.border_guard_max_m * (0.35 * excess + 0.65 * (excess * excess))
             x_target -= math.copysign(guard_push, state.lateral_offset)
 
         # Optional derivative damping term

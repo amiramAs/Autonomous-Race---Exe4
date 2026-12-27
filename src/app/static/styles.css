@@ -354,6 +354,18 @@ body {
   gap: 8px;
 }
 
+.telemetry-card.compact {
+  padding: 10px 14px;
+}
+
+.telemetry-card.compact .dup-in-overlay {
+  display: none !important;
+}
+
+.telemetry-card.compact .metrics-grid {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
 .metric {
   background: var(--surface-alt);
   border: 1px solid var(--border);

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Autonomous Race — Control Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=46" />
+  <link rel="stylesheet" href="/static/styles.css?v=47" />
 </head>
 <body>
   <header class="topbar">
@@ -30,7 +30,7 @@
       <div class="video-card">
         <div class="video-wrapper">
           <img id="videoStream" src="/stream.mjpg" alt="Live FPV Stream" />
-          <div class="video-pills">
+          <div class="video-pills" id="videoPills">
             <span class="pill" id="pillMode">SIM • AUTO</span>
             <span class="pill" id="pillOverlay">OVERLAY ON</span>
             <span class="pill" id="pillFps">0.0 FPS</span>
@@ -56,9 +56,9 @@
         <div class="error-banner hidden" id="overheadErrorBanner"></div>
       </div>
 
-      <!-- Telemetry Bar -->
-      <div class="card telemetry-card">
-        <div class="gauges-row">
+      <!-- Telemetry Bar (automatically hides items already shown inside the recorded overlay) -->
+      <div class="card telemetry-card" id="telemetryCard">
+        <div class="gauges-row dup-in-overlay" id="telemetryGauges">
           <div class="gauge-block">
             <div class="gauge-head">
               <span class="gauge-label">Wheel Steering</span>
@@ -83,7 +83,7 @@
         </div>
 
         <div class="metrics-grid">
-          <div class="metric">
+          <div class="metric dup-in-overlay">
             <span class="metric-label">Frame</span>
             <span class="metric-val" id="telFrameStatus">OK</span>
           </div>
@@ -91,11 +91,11 @@
             <span class="metric-label">Track / Source</span>
             <span class="metric-val" id="telTrackName">—</span>
           </div>
-          <div class="metric" id="metricLap">
+          <div class="metric dup-in-overlay" id="metricLap">
             <span class="metric-label">Lap</span>
             <span class="metric-val" id="telLap">0</span>
           </div>
-          <div class="metric">
+          <div class="metric dup-in-overlay">
             <span class="metric-label">Elapsed</span>
             <span class="metric-val" id="telTime">0.0s</span>
           </div>
@@ -103,7 +103,15 @@
             <span class="metric-label">Lateral Offset</span>
             <span class="metric-val" id="telLat">0.00</span>
           </div>
-          <div class="metric">
+          <div class="metric hidden" id="metricSpeedMps">
+            <span class="metric-label">Ground Speed</span>
+            <span class="metric-val" id="telSpeedMps">—</span>
+          </div>
+          <div class="metric hidden" id="metricDelay">
+            <span class="metric-label">E2E Delay</span>
+            <span class="metric-val" id="telDelay">—</span>
+          </div>
+          <div class="metric dup-in-overlay">
             <span class="metric-label">FPS</span>
             <span class="metric-val" id="telFps">0.0</span>
           </div>
@@ -460,7 +468,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=46"></script>
+  <script src="/static/app.js?v=47"></script>
 </body>
 </html>
 

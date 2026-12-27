@@ -15,13 +15,13 @@ protocol:
   stop_burst_count: 3
 steering:
   center: 128
-  min: 58
-  max: 202
+  min: 65
+  max: 194
   invert: false
 throttle:
   stop: 128
-  min_forward: 138
-  max_forward: 160
+  min_forward: 144
+  max_forward: 170
   invert: false
   speed_scale: 1.0
   weak_in_turns: true

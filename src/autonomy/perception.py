@@ -704,6 +704,31 @@ class ContrastLanePerception(Perception):
         left_pts = _to_orig([(p[0], p[1]) for p in left_b.points]) if left_b is not None else []
         right_pts = _to_orig([(p[0], p[1]) for p in right_b.points]) if right_b is not None else []
 
+        # Build full matched-row left/right lane edges along sample_ys (using detected borders where
+        # available, falling back to perspective half-width around the fitted centerline).
+        edge_left_raw: list[tuple[float, float]] = []
+        edge_right_raw: list[tuple[float, float]] = []
+        roi_denom = max(1.0, float(roi_h - 1))
+        for cx_val, y_val in zip(sample_xs.tolist(), sample_ys.tolist()):
+            y_rel = max(0.05, min(1.0, y_val / roi_denom))
+            hw = self._expected_half_width(y_rel, proc_w)
+            lx = cx_val - hw
+            if left_b is not None and (left_b.y_top - 4.0) <= y_val <= (left_b.y_bottom + 4.0):
+                cand_l = left_b.x_at_y(y_val)
+                if 0.35 * hw <= (cx_val - cand_l) <= 1.75 * hw:
+                    lx = cand_l
+            rx = cx_val + hw
+            if right_b is not None and (right_b.y_top - 4.0) <= y_val <= (right_b.y_bottom + 4.0):
+                cand_r = right_b.x_at_y(y_val)
+                if 0.35 * hw <= (cand_r - cx_val) <= 1.75 * hw:
+                    rx = cand_r
+            edge_left_raw.append((max(0.0, min(float(proc_w - 1), lx)), y_val))
+            edge_right_raw.append((max(0.0, min(float(proc_w - 1), rx)), y_val))
+
+        lane_left_edge_pts = _to_orig(edge_left_raw)
+        lane_right_edge_pts = _to_orig(edge_right_raw)
+        lookahead_pt = _to_orig([(max(0.0, min(float(proc_w - 1), x_look)), y_look)])[0]
+
         return LaneState(
             is_valid=True,
             lateral_offset=lateral_offset,
@@ -711,6 +736,9 @@ class ContrastLanePerception(Perception):
             centerline_points=centerline_pts,
             left_border_points=left_pts,
             right_border_points=right_pts,
+            lane_left_edge_points=lane_left_edge_pts,
+            lane_right_edge_points=lane_right_edge_pts,
+            lookahead_point=lookahead_pt,
             curvature=curvature,
             lookahead_offset=lookahead_offset,
             confidence=confidence,

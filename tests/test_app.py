@@ -765,3 +765,37 @@ def test_overhead_rest_endpoints_and_camera_scan(tmp_path: Path) -> None:
         assert client.post("/api/settings", json={"overhead_camera_index": -1}).status_code == 400
         assert client.post("/api/settings", json={"overhead_camera_index": 99}).status_code == 400
 
+
+def test_real_car_status_exposes_car_name_and_wifi_last4_only_in_real_mode(tmp_path: Path) -> None:
+    fake_source = _FakeVideoSource(max_frames=None, fps=30.0)
+    mock_actuator = _MockActuator()
+
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: fake_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+        wifi_ssid_provider=lambda: "FPV_CAR_9374",
+    )
+    try:
+        # In simulator mode, car_name and wifi_last4 must be None
+        st_sim = mgr.get_status()
+        assert st_sim["car_name"] is None
+        assert st_sim["wifi_last4"] is None
+
+        # In real car mode, status exposes car preset name and last 4 chars of WiFi SSID
+        mgr.start(
+            {
+                "source_mode": "real",
+                "drive_mode": "manual",
+                "car_config_path": "configs/cars/בניה.yaml",
+                "record_enabled": False,
+            }
+        )
+        assert _wait_until(lambda: mgr.get_status()["wifi_last4"] == "9374", timeout=3.0)
+        st_real = mgr.get_status()
+        assert st_real["car_name"] == "בניה"
+        assert st_real["wifi_last4"] == "9374"
+        mgr.stop()
+    finally:
+        mgr.shutdown()
+

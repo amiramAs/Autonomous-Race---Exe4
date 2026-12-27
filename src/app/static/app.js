@@ -330,15 +330,20 @@
       }
     }
 
-    // Video overlay pills
+    // Video overlay pills (hide redundant pills when recorded overlay HUD is active)
+    const overlayOn = Boolean(cfg.overlay_enabled);
     const modeShort = (cfg.source_mode || "sim").toUpperCase();
     const driveShort = isRecording ? "OPEN-LOOP" : (cfg.drive_mode || "auto").toUpperCase();
     $("pillMode").textContent = `${modeShort} • ${driveShort}`;
-    $("pillOverlay").textContent = cfg.overlay_enabled ? "OVERLAY ON" : "OVERLAY OFF";
+    $("pillOverlay").textContent = overlayOn ? "OVERLAY ON" : "OVERLAY OFF";
     $("pillFps").textContent = `${(tel.fps ?? 0).toFixed(1)} FPS`;
+    $("videoPills").classList.toggle("hidden", overlayOn && Boolean(st.running));
     $("offTrackBanner").classList.toggle("hidden", !tel.is_off_track);
 
-    // Gauges
+    // Deduplicate telemetry below viewport when the recorded overlay already displays those gauges/metrics
+    $("telemetryCard").classList.toggle("compact", overlayOn);
+
+    // Gauges (visible when overlay is OFF)
     const wheel = Number(tel.wheel ?? 50);
     const speed = Number(tel.speed ?? 0);
     $("telWheelText").textContent = `${wheel.toFixed(1)}% (${steerLabel(wheel)})`;
@@ -370,6 +375,19 @@
       ? `${tel.lateral_offset >= 0 ? "+" : ""}${tel.lateral_offset.toFixed(2)}`
       : "—";
     $("telFps").textContent = (tel.fps ?? 0).toFixed(1);
+
+    const hasSpeedMps = tel.speed_mps != null;
+    $("metricSpeedMps").classList.toggle("hidden", !hasSpeedMps);
+    if (hasSpeedMps) {
+      $("telSpeedMps").textContent = `${tel.speed_mps.toFixed(2)} m/s`;
+    }
+
+    const hasDelay = cfg.source_mode === "real" && tel.measured_delay_ms != null;
+    $("metricDelay").classList.toggle("hidden", !hasDelay);
+    if (hasDelay) {
+      const fTxt = tel.delay_frames != null ? ` (${tel.delay_frames}f)` : "";
+      $("telDelay").textContent = `${Math.round(tel.measured_delay_ms)} ms${fTxt}`;
+    }
 
     showError(st.last_error || null);
   }

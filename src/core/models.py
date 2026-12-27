@@ -48,6 +48,9 @@ class LaneState:
     centerline_points: list[tuple[int, int]] = field(default_factory=list)
     left_border_points: list[tuple[int, int]] = field(default_factory=list)
     right_border_points: list[tuple[int, int]] = field(default_factory=list)
+    lane_left_edge_points: list[tuple[int, int]] = field(default_factory=list)
+    lane_right_edge_points: list[tuple[int, int]] = field(default_factory=list)
+    lookahead_point: tuple[int, int] | None = None
     curvature: float = 0.0
     lookahead_offset: float | None = None
     confidence: float = 0.0

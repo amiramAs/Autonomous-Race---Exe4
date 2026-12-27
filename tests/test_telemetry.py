@@ -286,3 +286,68 @@ def test_race_recorder_overhead_mid_run_backfill_and_drop_hold(tmp_path: Path) -
         count += 1
     cap.release()
     assert count == 8
+
+
+def test_overlay_draws_lane_safety_margins_lookahead_and_real_car_wifi_badge() -> None:
+    renderer = OverlayRenderer(safety_margin_ratio=0.40)
+    raw = np.full((360, 640, 3), (42, 42, 46), dtype=np.uint8)
+    frame = Frame(image=raw, frame_id=12, timestamp=1.5, fps=30.0)
+    state = LaneState(
+        is_valid=True,
+        lateral_offset=0.12,
+        heading_error=-0.08,
+        centerline_points=[(320, 350), (332, 260), (344, 210)],
+        left_border_points=[(120, 350), (210, 260), (260, 210)],
+        right_border_points=[(520, 350), (454, 260), (428, 210)],
+        lane_left_edge_points=[(120, 350), (210, 260), (260, 210)],
+        lane_right_edge_points=[(520, 350), (454, 260), (428, 210)],
+        lookahead_point=(332, 260),
+        confidence=0.96,
+    )
+    cmd = ControlCommand(wheel=64.0, speed=52.0)
+
+    out_sim = renderer.render(frame, state, cmd, measured_fps=30.0, mode="SIM:AUTONOMOUS:dark_mat", lap=1, elapsed_time=1.5)
+    out_real = renderer.render(
+        frame,
+        state,
+        cmd,
+        measured_fps=30.0,
+        mode="REAL:AUTONOMOUS",
+        elapsed_time=1.5,
+        car_name="אביה_ישן",
+        wifi_last4="4821",
+    )
+
+    assert out_real.shape == raw.shape
+    # Safe center lane pixel (just left of centerline at y=300) should be tinted greener than raw asphalt
+    safe_px = out_real[300, 295]
+    assert int(safe_px[1]) > int(raw[300, 295, 1]) + 15
+    # Left safety margin shoulder pixel (between left border and 40% inner guard at y=300) should be amber-tinted (R > B)
+    margin_px = out_real[300, 200]
+    assert int(margin_px[2]) > int(margin_px[0]) + 25
+    # Target reticle white center dot at lookahead_point (332, 260)
+    reticle_px = out_real[260, 332]
+    assert int(reticle_px[0]) > 220 and int(reticle_px[1]) > 220 and int(reticle_px[2]) > 220
+    # Real-car HUD row 1 differs from sim HUD row 1 due to car name + WiFi last-4 badge
+    row1_diff = float(np.mean(np.abs(out_real[:28, 95:320].astype(np.float32) - out_sim[:28, 95:320].astype(np.float32))))
+    assert row1_diff > 5.0
+
+
+def test_wifi_ssid_parsing_and_car_preset_name() -> None:
+    from src.car.wifi import car_preset_display_name, extract_wifi_last4, parse_netsh_ssid
+
+    sample_netsh = """
+    There is 1 interface on the system:
+        Name                   : Wi-Fi
+        State                  : connected
+        SSID                   : WIFI_FPV_4821
+        BSSID                  : ec:58:ea:29:b5:ec
+    """
+    ssid = parse_netsh_ssid(sample_netsh)
+    assert ssid == "WIFI_FPV_4821"
+    assert extract_wifi_last4(ssid) == "4821"
+    assert extract_wifi_last4("AB") == "AB"
+    assert extract_wifi_last4("   ") is None
+    assert car_preset_display_name("configs/cars/אביה_ישן.yaml") == "אביה_ישן"
+    assert car_preset_display_name("configs/car_calibration.yaml") == "Default"
+    assert car_preset_display_name(None) is None
