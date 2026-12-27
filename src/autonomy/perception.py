@@ -182,12 +182,18 @@ class ContrastLanePerception(Perception):
         self.config = config or PerceptionConfig()
         self._polarity: str | None = None  # "bright_on_dark" or "dark_on_light"
         self._prev_bottom_cx: float | None = None
+        self._prev_lateral_offset: float | None = None
+        self._prev_lookahead_offset: float | None = None
+        self._invalid_streak: int = 0
         self._width_scale: float = 1.0
 
     def reset(self) -> None:
         """Reset temporal tracking state between separate runs or videos."""
         self._polarity = None
         self._prev_bottom_cx = None
+        self._prev_lateral_offset = None
+        self._prev_lookahead_offset = None
+        self._invalid_streak = 0
         self._width_scale = 1.0
 
     def _expected_half_width(self, y_rel: float, width: int) -> float:
@@ -339,8 +345,19 @@ class ContrastLanePerception(Perception):
                 ch.is_dashed = False
                 ch.is_solid = True
             else:
-                ch.is_dashed = (gaps >= 1 and ch.fill_ratio <= 0.84) or (ch.fill_ratio < 0.68 and len(ch.points) >= 3)
-                ch.is_solid = (ch.fill_ratio >= 0.82 and gaps == 0) or (ch.fill_ratio > 0.84 and gaps <= 2) or (ch.fill_ratio >= 0.88)
+                ch.is_dashed = (
+                    (gaps >= 1 and ch.fill_ratio <= 0.84)
+                    or (gaps >= 2 and ch.fill_ratio <= 0.89)
+                    or (ch.fill_ratio < 0.68 and len(ch.points) >= 3)
+                )
+                ch.is_solid = (
+                    not ch.is_dashed
+                    and (
+                        (ch.fill_ratio >= 0.82 and gaps == 0)
+                        or (ch.fill_ratio > 0.84 and gaps <= 2)
+                        or (ch.fill_ratio >= 0.88)
+                    )
+                )
 
     def _assign_lane_roles(
         self,
@@ -373,7 +390,24 @@ class ContrastLanePerception(Perception):
             if len(ch.points) <= 3 and (x_bot_own <= 8.0 or x_bot_own >= proc_w - 8.0):
                 continue
 
+            # Detect sweeping outer-edge borders: chains whose extrapolated bottom lies off-screen
+            # or that start clipped at the far left/right edge and sweep diagonally inward without
+            # reaching the bottom quarter of the ROI (classic sharp-corner outer border under glare).
+            slope_dx = ch.x_at_y(ch.y_top) - x_bot_own
+            is_outer_left_sweep = (
+                ch.y_bottom < roi_h * 0.72
+                and slope_dx > 12.0
+                and (cx_bot < -12.0 or x_bot_own <= 12.0)
+            )
+            is_outer_right_sweep = (
+                ch.y_bottom < roi_h * 0.72
+                and slope_dx < -12.0
+                and (cx_bot > proc_w + 12.0 or x_bot_own >= proc_w - 12.0)
+            )
+
             score = 0.0
+            if is_outer_left_sweep or is_outer_right_sweep:
+                score -= 4.2
             # Primary cue: dashedness vs. solidness (curbs are strictly borders, never centerline)
             if ch.is_curb_like:
                 score -= 4.5
@@ -415,13 +449,17 @@ class ContrastLanePerception(Perception):
                 best_c_score = score
                 best_c = ch
 
-        # Check if best_c is actually a solid border and there is a clear (solid_L, solid_R) pair straddling prior_cx
+        # Check if best_c is actually a solid border and there is a clear (solid_L, solid_R) pair straddling prior_cx.
+        # Require span >= 1.55 * hw_ref (true left+right borders span ~2.0 * hw_ref) so a (border, centerline)
+        # pair (~1.0-1.4 * hw_ref) is NEVER misclassified as (LB, RB) on sharp turns.
         if best_c is not None and best_c.is_solid and not best_c.is_dashed:
             best_pair: tuple[_LineChain, _LineChain] | None = None
             best_pair_score = -1e9
             for i in range(len(chains)):
                 for j in range(i + 1, len(chains)):
                     a, b = chains[i], chains[j]
+                    if a.is_dashed or b.is_dashed:
+                        continue
                     # Require vertical overlap so disjoint fragments of ONE horizontal border are never paired
                     if min(a.y_bottom, b.y_bottom) - max(a.y_top, b.y_top) < -8.0:
                         continue
@@ -429,7 +467,7 @@ class ContrastLanePerception(Perception):
                     if xa > xb:
                         a, b, xa, xb = b, a, xb, xa
                     span = xb - xa
-                    if 1.15 * hw_ref <= span <= 2.75 * hw_ref:
+                    if 1.55 * hw_ref <= span <= 2.75 * hw_ref:
                         mid = 0.5 * (xa + xb)
                         pscore = 2.0 - abs(mid - prior_cx) / (proc_w * 0.5)
                         if a.is_solid:
@@ -479,14 +517,49 @@ class ContrastLanePerception(Perception):
                 right_b = other
 
         # Safety sanity check: a solid/curb line without flanking borders is a road BORDER, never the centerline!
-        # Without this guard, on sharp 90-deg turns when the dashed line exits frame, the car would lock onto
-        # the solid outer border and drive straight off the board.
+        # Also catch lone sweeping outer-edge borders whose solidness was broken by specular glare.
+        bc_x_bot = best_c.x_at_y(roi_h * 0.88)
+        bc_x_own = best_c.x_at_y(best_c.y_bottom)
+        bc_slope_dx = best_c.x_at_y(best_c.y_top) - bc_x_own
+        lone_outer_left = (
+            left_b is None
+            and right_b is None
+            and best_c.y_bottom < roi_h * 0.72
+            and bc_slope_dx > 12.0
+            and (bc_x_bot < -12.0 or bc_x_own <= 12.0)
+        )
+        lone_outer_right = (
+            left_b is None
+            and right_b is None
+            and best_c.y_bottom < roi_h * 0.72
+            and bc_slope_dx < -12.0
+            and (bc_x_bot > proc_w + 12.0 or bc_x_own >= proc_w - 12.0)
+        )
+        if lone_outer_left:
+            return best_c, None, None
+        if lone_outer_right:
+            return None, None, best_c
+
         if (best_c.is_solid or best_c.is_curb_like) and not best_c.is_dashed:
             if (left_b is None) ^ (right_b is None):
-                if c_ref < prior_cx:
+                neighbor = right_b if right_b is not None else left_b
+                nb_x_own = neighbor.x_at_y(neighbor.y_bottom) if neighbor is not None else proc_w * 0.5
+                nb_is_outer_sweep = neighbor is not None and (
+                    neighbor.y_bottom < roi_h * 0.72
+                    and (nb_x_own <= 12.0 or nb_x_own >= proc_w - 12.0)
+                )
+                if (
+                    best_c.num_gaps >= 1
+                    and not best_c.is_curb_like
+                    and neighbor is not None
+                    and (neighbor.num_gaps == 0 or nb_is_outer_sweep)
+                ):
+                    return left_b, best_c, right_b
+                # Preserve true left/right ordering: never drop right_b and flip a left border into RB
+                if right_b is not None:
                     return best_c, None, right_b
                 return left_b, None, best_c
-            if left_b is None and right_b is None:
+            if left_b is None and right_b is None and (best_c.num_gaps == 0 or best_c.is_curb_like):
                 # Use diagonal sweep slope: an outer left border sweeps bottom-left -> top-right (dx > 0);
                 # an outer right border sweeps bottom-right -> top-left (dx < 0).
                 slope_dx = best_c.x_at_y(best_c.y_top) - best_c.x_at_y(best_c.y_bottom)
@@ -589,6 +662,11 @@ class ContrastLanePerception(Perception):
                 fused_w.append(0.9)
 
         if len(fused_x) < self.config.min_valid_points:
+            self._invalid_streak += 1
+            if self._invalid_streak >= 4:
+                self._prev_bottom_cx = None
+                self._prev_lateral_offset = None
+                self._prev_lookahead_offset = None
             return LaneState.invalid("lane_lost")
 
         if len(measured_ratios) >= 2:
@@ -649,8 +727,6 @@ class ContrastLanePerception(Perception):
         sample_ys = np.linspace(float(ys_arr.max()), float(ys_arr.min()), 12)
         sample_xs = np.clip(poly(sample_ys), 0.0, float(proc_w - 1))
 
-        self._prev_bottom_cx = float(np.clip(poly(float(roi_h - 1) * 0.90), 0.0, float(proc_w - 1)))
-
         # Compute normalized lane geometry & Pure Pursuit target
         img_cx = proc_w * 0.5
         y_near = float(roi_h - 1) * self.config.near_row_ratio
@@ -666,6 +742,32 @@ class ContrastLanePerception(Perception):
         lateral_offset = float(np.clip((img_cx - x_near) / hw_near, -2.0, 2.0))
         lookahead_offset = float(np.clip((x_look - img_cx) / (proc_w * 0.5), -1.5, 1.5))
         heading_error = float(math.atan2(x_near - x_look, max(1.0, y_near - y_look)))
+
+        # Temporal anti-teleport guard (symmetric Left & Right): during a committed turn, a sudden
+        # single-frame lateral teleport (> 0.85 lane half-widths) combined with lookahead sign flip
+        # indicates a glare-induced swap onto an outer border. Reject so the controller holds its
+        # committed hairpin turn instead of steering into the opposite ditch, and do NOT poison priors.
+        if (
+            self._invalid_streak < 3
+            and self._prev_lateral_offset is not None
+            and self._prev_lookahead_offset is not None
+            and abs(self._prev_lookahead_offset) >= 0.25
+            and (self._prev_lookahead_offset * lookahead_offset) < -0.04
+            and abs(lateral_offset - self._prev_lateral_offset) > 0.85
+        ):
+            self._invalid_streak += 1
+            return LaneState.invalid("lane_lost")
+
+        new_bottom_cx = float(np.clip(poly(float(roi_h - 1) * 0.90), 0.0, float(proc_w - 1)))
+        if self._prev_bottom_cx is not None and self._invalid_streak == 0:
+            max_cx_jump = proc_w * 0.16  # ~51 px at 320w: prevents one glitch frame from poisoning prior_cx
+            new_bottom_cx = float(
+                np.clip(new_bottom_cx, self._prev_bottom_cx - max_cx_jump, self._prev_bottom_cx + max_cx_jump)
+            )
+        self._prev_bottom_cx = new_bottom_cx
+        self._prev_lateral_offset = lateral_offset
+        self._prev_lookahead_offset = lookahead_offset
+        self._invalid_streak = 0
 
         x_mid = float(poly(0.5 * (y_near + y_top)))
         bend = abs(x_top - 2.0 * x_mid + x_near) / (proc_w * 0.42)

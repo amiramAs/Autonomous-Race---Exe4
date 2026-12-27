@@ -82,7 +82,8 @@ def run_sim_benchmark(
                 if not state.is_valid:
                     rejected_frames += 1
                 cmd = controller.compute(state, sim.dt)
-                _, gt = sim.step(cmd)
+                sim.send(cmd)
+                gt = sim.get_ground_truth()
 
                 if gt.is_off_track:
                     off_track_frames += 1

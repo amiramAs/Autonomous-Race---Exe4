@@ -60,7 +60,8 @@ def run_autonomous_demo(
 
                 state = perception.process(frame)
                 cmd = controller.compute(state, sim.dt)
-                _, gt = sim.step(cmd)
+                sim.send(cmd)
+                gt = sim.get_ground_truth()
 
                 proc_s = max(time.perf_counter() - t0, 1e-6)
                 ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)

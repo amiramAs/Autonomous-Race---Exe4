@@ -68,6 +68,7 @@ class CarCalibrationSavePayload(BaseModel):
     invert_throttle: bool | None = None
     speed_scale: float | None = None
     weak_in_turns: bool | None = None
+    wifi_ssid: str | None = None
 
 
 class ManualInputPayload(BaseModel):
@@ -150,6 +151,10 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
     async def get_car_calibration() -> dict[str, Any]:
         return session_manager.get_car_calibration()
 
+    @app.post("/api/car/detect-wifi")
+    async def detect_car_by_wifi() -> dict[str, Any]:
+        return await asyncio.to_thread(session_manager.detect_car_by_wifi)
+
     @app.post("/api/car/calibration/test")
     async def test_car_steering(payload: SteerTestPayload) -> dict[str, Any]:
         try:
@@ -182,6 +187,7 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
                 invert_throttle=payload.invert_throttle,
                 speed_scale=payload.speed_scale,
                 weak_in_turns=payload.weak_in_turns,
+                wifi_ssid=payload.wifi_ssid,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

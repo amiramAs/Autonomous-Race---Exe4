@@ -18,6 +18,7 @@ class CarCalibration:
     protocol: CarProtocolConfig
     speed_scale: float = 1.0
     weak_in_turns: bool = False
+    wifi_ssid: str = ""
 
     def scale_command(self, command: ControlCommand, *, apply_turn_boost: bool = True) -> ControlCommand:
         """Apply per-car speed_scale and optional weak-in-turns drag boost without changing core autonomy."""
@@ -66,7 +67,8 @@ def load_car_calibration(path: str | Path) -> CarCalibration:
     )
     speed_scale = max(0.1, min(1.5, float(throt.get("speed_scale", 1.0))))
     weak_in_turns = bool(throt.get("weak_in_turns", False))
-    return CarCalibration(protocol=protocol, speed_scale=speed_scale, weak_in_turns=weak_in_turns)
+    wifi_ssid = str(net.get("wifi_ssid") or "").strip()
+    return CarCalibration(protocol=protocol, speed_scale=speed_scale, weak_in_turns=weak_in_turns, wifi_ssid=wifi_ssid)
 
 
 def save_car_calibration(path: str | Path, calibration: CarCalibration) -> None:
@@ -79,6 +81,7 @@ def save_car_calibration(path: str | Path, calibration: CarCalibration) -> None:
             "car_ip": p.car_ip,
             "control_port": p.control_port,
             "rtsp_url": p.rtsp_url,
+            "wifi_ssid": str(calibration.wifi_ssid or "").strip(),
         },
         "protocol": {
             "base_packet_hex": p.base_packet_hex,

@@ -354,3 +354,68 @@ def test_line_chain_vectorized_interpolation_matches_scalar() -> None:
     vec2 = ch.xs_at_ys(ys)
     scalar2 = np.array([ch.x_at_y(float(y)) for y in ys], dtype=np.float64)
     np.testing.assert_allclose(vec2, scalar2, atol=1e-9)
+
+
+def test_sweeping_outer_border_with_glare_gap_does_not_steal_centerline() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    # Real centerline curving right in lower half (slightly blurred -> high fill_ratio, 1-2 gaps)
+    real_center = _LineChain(
+        points=[(190.0 + i * 7.5, 70.0 - i * 4.5, 95.0) for i in range(9)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=0.89,
+        num_gaps=1,
+    )
+    # Far-left solid outer border broken by specular glare into 1 gap (marked dashed, off-screen bottom!)
+    outer_left = _LineChain(
+        points=[(2.0 + i * 16.0, 40.0 - i * 5.0, 90.0) for i in range(6)],
+        is_solid=False,
+        is_dashed=True,
+        fill_ratio=0.71,
+        num_gaps=1,
+    )
+    lb, center, rb = perc._assign_lane_roles([real_center, outer_left], roi_h=74, proc_w=320)
+    assert center is real_center
+    assert rb is None
+
+    # Symmetric right-side sweeping outer border must also be rejected as lone centerline
+    outer_right = _LineChain(
+        points=[(318.0 - i * 16.0, 40.0 - i * 5.0, 90.0) for i in range(6)],
+        is_solid=False,
+        is_dashed=True,
+        fill_ratio=0.71,
+        num_gaps=1,
+    )
+    lb2, center2, rb2 = perc._assign_lane_roles([outer_right], roi_h=74, proc_w=320)
+    assert center2 is None
+    assert lb2 is None
+    assert rb2 is outer_right
+
+
+def test_solid_left_right_border_pair_preserves_ordering_when_prior_shifted() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    # Simulate a high-pitched camera where LB (x=80..140) and RB (x=222..264) span ~142px,
+    # and prior_cx happened to sit to the left of LB's reference x.
+    perc._prev_bottom_cx = 90.0
+    left_border = _LineChain(
+        points=[(78.0 + i * 7.0, 70.0 - i * 4.5, 100.0) for i in range(10)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=0.98,
+        num_gaps=0,
+    )
+    right_border = _LineChain(
+        points=[(222.0 + i * 4.5, 70.0 - i * 4.5, 100.0) for i in range(10)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=0.98,
+        num_gaps=0,
+    )
+    lb, center, rb = perc._assign_lane_roles([left_border, right_border], roi_h=74, proc_w=320)
+    assert center is None
+    assert lb is left_border
+    assert rb is right_border

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Autonomous Race — Control Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=47" />
+  <link rel="stylesheet" href="/static/styles.css?v=49" />
 </head>
 <body>
   <header class="topbar">
@@ -28,32 +28,37 @@
     <!-- Left / Primary Column: Live Stream + Telemetry + Manual Pad -->
     <section class="viewport-column">
       <div class="video-card">
-        <div class="video-wrapper">
-          <img id="videoStream" src="/stream.mjpg" alt="Live FPV Stream" />
-          <div class="video-pills" id="videoPills">
-            <span class="pill" id="pillMode">SIM • AUTO</span>
-            <span class="pill" id="pillOverlay">OVERLAY ON</span>
-            <span class="pill" id="pillFps">0.0 FPS</span>
+        <div class="viewport-stage" id="viewportStage">
+          <div class="video-wrapper main-video-wrapper">
+            <img id="videoStream" src="/stream.mjpg" alt="Live FPV Stream" />
+            <div class="video-pills" id="videoPills">
+              <span class="pill" id="pillMode">SIM • AUTO</span>
+              <span class="pill" id="pillOverlay">OVERLAY ON</span>
+              <span class="pill" id="pillFps">0.0 FPS</span>
+            </div>
+            <button class="btn btn-xs btn-secondary overhead-restore-btn hidden" id="btnShowOverhead" type="button">
+              Show Overhead
+            </button>
+            <div class="offtrack-banner hidden" id="offTrackBanner">OFF TRACK</div>
           </div>
-          <div class="offtrack-banner hidden" id="offTrackBanner">OFF TRACK</div>
+
+          <!-- Overhead Camera Side Pane (right of main camera, smaller like simulator minimap) -->
+          <div class="overhead-pane hidden" id="overheadCard">
+            <div class="overhead-overlay-bar">
+              <div class="overhead-bar-left">
+                <span class="overhead-title" id="overheadCardTitle">Overhead</span>
+                <span class="pill" id="overheadStatusPill">OFF</span>
+                <span class="badge badge-rec hidden" id="overheadRecBadge"><span class="rec-dot"></span>REC</span>
+              </div>
+              <button class="btn btn-xs btn-secondary" id="btnToggleOverheadPreview" type="button">Hide</button>
+            </div>
+            <div class="video-wrapper overhead-wrapper" id="overheadStreamWrap">
+              <img id="overheadStream" alt="Overhead Camera Stream" />
+            </div>
+            <div class="error-banner hidden" id="overheadErrorBanner"></div>
+          </div>
         </div>
         <div class="error-banner hidden" id="errorBanner"></div>
-      </div>
-
-      <!-- Overhead Camera Live / Replay Viewport -->
-      <div class="video-card hidden" id="overheadCard">
-        <div class="overhead-card-bar">
-          <div class="overhead-bar-left">
-            <span class="overhead-title" id="overheadCardTitle">Overhead Camera (Webcam)</span>
-            <span class="pill" id="overheadStatusPill">OFF</span>
-            <span class="badge badge-rec hidden" id="overheadRecBadge"><span class="rec-dot"></span>REC</span>
-          </div>
-          <button class="btn btn-xs btn-secondary" id="btnToggleOverheadPreview" type="button">Hide Preview</button>
-        </div>
-        <div class="video-wrapper overhead-wrapper" id="overheadStreamWrap">
-          <img id="overheadStream" alt="Overhead Camera Stream" />
-        </div>
-        <div class="error-banner hidden" id="overheadErrorBanner"></div>
       </div>
 
       <!-- Telemetry Bar (automatically hides items already shown inside the recorded overlay) -->
@@ -242,10 +247,10 @@
       <div class="card hidden" id="panelReal">
         <div class="card-header-row">
           <h2>Physical RC Car</h2>
-          <button class="btn btn-xs btn-secondary" id="btnRefreshCarPresets" type="button">Refresh</button>
+          <button class="btn btn-xs btn-secondary" id="btnRefreshCarPresets" type="button">Detect WiFi</button>
         </div>
 
-        <label class="field-label" for="carPresetSelect">Car Preset</label>
+        <label class="field-label" for="carPresetSelect">Car Preset (auto-selected by WiFi)</label>
         <select id="carPresetSelect" class="input-field"></select>
 
         <div class="info-box mt-sm" id="carCalInfo">
@@ -371,6 +376,17 @@
             </label>
           </div>
 
+          <label class="field-label mt-sm" for="calWifiSsid">Car WiFi Network (SSID or last 4)</label>
+          <div class="cal-save-row">
+            <input
+              type="text"
+              id="calWifiSsid"
+              class="input-field"
+              placeholder="e.g. WIFI_FPV_4821 (auto-matches car)"
+            />
+            <button class="btn btn-xs btn-secondary" id="btnUseCurrentWifi" type="button">Use Current</button>
+          </div>
+
           <div class="cal-save-row mt-sm">
             <input
               type="text"
@@ -468,7 +484,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=47"></script>
+  <script src="/static/app.js?v=49"></script>
 </body>
 </html>
 

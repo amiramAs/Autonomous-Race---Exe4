@@ -22,7 +22,12 @@ from src.car.calibration import CarCalibration, load_car_calibration
 from src.car.measure_delay import measure_startup_delay_s
 from src.car.protocol import CarProtocolConfig
 from src.car.video_source import RtspVideoSource
-from src.car.wifi import car_preset_display_name, extract_wifi_last4, get_connected_wifi_ssid
+from src.car.wifi import (
+    car_preset_display_name,
+    extract_wifi_last4,
+    get_connected_wifi_ssid,
+    match_car_config_by_wifi,
+)
 from src.core.display import enable_high_dpi
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import ControlCommand
@@ -169,7 +174,11 @@ class RealCarRunner:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Autonomous WiFi FPV RC car controller (RTSP + UDP heartbeat).")
-    parser.add_argument("--config", default="configs/car_calibration.yaml", help="Path to YAML car calibration file.")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to YAML car calibration file (omit to auto-detect car preset by connected WiFi SSID).",
+    )
     parser.add_argument("--ip", default=None, help="Override RC car WiFi IP address.")
     parser.add_argument("--port", type=int, default=None, help="Override RC car UDP control port.")
     parser.add_argument("--rtsp", default=None, help="Override RTSP URL.")
@@ -181,7 +190,15 @@ def main() -> None:
     parser.add_argument("--no-show", action="store_true", help="Disable live preview window.")
     args = parser.parse_args()
 
-    cfg_path = Path(args.config)
+    wifi_ssid = get_connected_wifi_ssid()
+    if args.config is not None:
+        cfg_path = Path(args.config)
+    else:
+        cfg_path, matched = match_car_config_by_wifi(wifi_ssid)
+        if matched:
+            print(f"[WiFi] Auto-matched SSID {wifi_ssid!r} -> {cfg_path}")
+        else:
+            print(f"[WiFi] Unknown/unmatched SSID {wifi_ssid!r} -> using default {cfg_path}")
     cal = load_car_calibration(cfg_path) if cfg_path.exists() else CarCalibration(protocol=CarProtocolConfig())
     proto = cal.protocol
     car_ip = args.ip or proto.car_ip
@@ -197,7 +214,7 @@ def main() -> None:
         actuator=WifiCarActuator(proto, dry_run=args.dry_run),
         speed_scale=speed_scale,
         car_name=car_preset_display_name(cfg_path),
-        wifi_last4=extract_wifi_last4(get_connected_wifi_ssid()),
+        wifi_last4=extract_wifi_last4(wifi_ssid),
     )
     count = runner.run(
         armed=args.armed,

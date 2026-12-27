@@ -19,6 +19,22 @@ from src.simulator.decorations import (
 
 TrackTheme = Literal["dark_mat", "pink_board", "white_board"]
 SUPPORTED_THEMES: tuple[TrackTheme, ...] = ("dark_mat", "pink_board", "white_board")
+_CAR_SPRITE_PATH = Path(__file__).resolve().parent / "assets" / "rc_car_top.png"
+_CAR_SPRITE_BGRA: np.ndarray | None = None
+_CAR_SPRITE_LOADED: bool = False
+
+
+def _get_car_top_sprite() -> np.ndarray | None:
+    """Lazily load and cache the transparent top-down RC car BGRA sprite (Unicode-path safe)."""
+    global _CAR_SPRITE_BGRA, _CAR_SPRITE_LOADED
+    if not _CAR_SPRITE_LOADED:
+        _CAR_SPRITE_LOADED = True
+        if _CAR_SPRITE_PATH.exists():
+            raw = np.frombuffer(_CAR_SPRITE_PATH.read_bytes(), dtype=np.uint8)
+            loaded = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+            if loaded is not None and loaded.ndim == 3 and loaded.shape[2] == 4:
+                _CAR_SPRITE_BGRA = loaded
+    return _CAR_SPRITE_BGRA
 MatStyle = Literal["classic", "gp_mat"]
 
 
@@ -153,6 +169,8 @@ class Track:
         self.mat_height_px = int(math.ceil((self.y_max - self.y_min) * self.ppm))
 
         self._mat_cache: dict[TrackTheme, np.ndarray] = {}
+        self._minimap_cache: dict[tuple[TrackTheme, int], tuple[np.ndarray, float, int, int]] = {}
+        self._car_sprite_resized_cache: dict[tuple[int, int], np.ndarray] = {}
         self._world_scale: float = 1.0
 
     def apply_world_scale(self, scale: float) -> None:
@@ -178,6 +196,8 @@ class Track:
         self.y_min *= s
         self.y_max *= s
         self.ppm = self.ppm / s
+        self._minimap_cache.clear()
+        self._car_sprite_resized_cache.clear()
 
     @classmethod
     def from_yaml(
@@ -563,31 +583,90 @@ class Track:
         car_width_m: float = 0.03,
     ) -> np.ndarray:
         """Render a compact top-down debug/minimap view with car pose indicator."""
-        mat = self.get_mat_image()
-        mh, mw = mat.shape[:2]
-        scale = min(size / mw, size / mh)
-        new_w, new_h = max(1, int(round(mw * scale))), max(1, int(round(mh * scale)))
-        resized = cv2.resize(mat, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        # Reuse cached resized minimap base (avoids resizing 2400x1800 mat every single frame!)
+        cache_key = (self.theme, size)
+        cached_mini = self._minimap_cache.get(cache_key)
+        if cached_mini is None:
+            mat = self.get_mat_image()
+            mh, mw = mat.shape[:2]
+            scale = min(size / mw, size / mh)
+            new_w, new_h = max(1, int(round(mw * scale))), max(1, int(round(mh * scale)))
+            resized = cv2.resize(mat, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            base_canvas = np.full((size, size, 3), (30, 30, 34), dtype=np.uint8)
+            ox = (size - new_w) // 2
+            oy = (size - new_h) // 2
+            base_canvas[oy : oy + new_h, ox : ox + new_w] = resized
+            cached_mini = (base_canvas, scale, ox, oy)
+            self._minimap_cache[cache_key] = cached_mini
+        base_canvas, scale, ox, oy = cached_mini
+        canvas = base_canvas.copy()
 
-        canvas = np.full((size, size, 3), (30, 30, 34), dtype=np.uint8)
-        ox = (size - new_w) // 2
-        oy = (size - new_h) // 2
-        canvas[oy : oy + new_h, ox : ox + new_w] = resized
-
-        # Draw car footprint / arrow scaled to physical car dimensions (with minimum visibility floor)
+        # Draw top-down real RC car sprite scaled to exact physical car dimensions (car_length_m x car_width_m)
         u_m, v_m = self.world_to_mat_px(car_x, car_y)
         cx = ox + u_m * scale
         cy = oy + v_m * scale
-        fwd = np.array([math.cos(car_heading), math.sin(car_heading)])
-        right = np.array([-math.sin(car_heading), math.cos(car_heading)])
-
         px_per_m = self.ppm * scale
-        half_l = max(8.0, 0.5 * car_length_m * px_per_m)
-        half_w = max(5.0, 0.5 * car_width_m * px_per_m)
-        nose = np.array([cx, cy]) + fwd * half_l
-        rear_l = np.array([cx, cy]) - fwd * (half_l * 0.85) - right * half_w
-        rear_r = np.array([cx, cy]) - fwd * (half_l * 0.85) + right * half_w
-        tri = np.round(np.vstack([nose, rear_l, rear_r])).astype(np.int32)
-        cv2.fillConvexPoly(canvas, tri, (0, 220, 255), lineType=cv2.LINE_AA)
-        cv2.polylines(canvas, [tri], isClosed=True, color=(20, 20, 20), thickness=1, lineType=cv2.LINE_AA)
+
+        sprite = _get_car_top_sprite()
+        if sprite is not None:
+            car_len_px = max(4.0, car_length_m * px_per_m)
+            car_wid_px = max(3.0, car_width_m * px_per_m)
+            w_s = max(2, int(round(car_len_px)))
+            h_s = max(2, int(round(car_wid_px)))
+            resized_car = self._car_sprite_resized_cache.get((w_s, h_s))
+            if resized_car is None:
+                resized_car = cv2.resize(sprite, (w_s, h_s), interpolation=cv2.INTER_AREA)
+                self._car_sprite_resized_cache[(w_s, h_s)] = resized_car
+
+            # Rotate sprite (+X nose) to match car_heading (positive = clockwise in screen coords)
+            diag = int(math.ceil(math.hypot(w_s, h_s))) + 4
+            pad_box = np.zeros((diag, diag, 4), dtype=np.uint8)
+            px0 = (diag - w_s) // 2
+            py0 = (diag - h_s) // 2
+            pad_box[py0 : py0 + h_s, px0 : px0 + w_s] = resized_car
+
+            rot_mat = cv2.getRotationMatrix2D((diag * 0.5, diag * 0.5), -math.degrees(car_heading), 1.0)
+            rotated = cv2.warpAffine(
+                pad_box,
+                rot_mat,
+                (diag, diag),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+
+            # Composite subtle ground drop shadow + rotated car sprite centered at (cx, cy)
+            dst_x1 = int(round(cx - diag * 0.5))
+            dst_y1 = int(round(cy - diag * 0.5))
+            for off_x, off_y, is_shadow in ((1, 1, True), (0, 0, False)):
+                x1 = dst_x1 + off_x
+                y1 = dst_y1 + off_y
+                x2 = x1 + diag
+                y2 = y1 + diag
+                sx1 = max(0, -x1)
+                sy1 = max(0, -y1)
+                cx1 = max(0, x1)
+                cy1 = max(0, y1)
+                cx2 = min(size, x2)
+                cy2 = min(size, y2)
+                if cx2 <= cx1 or cy2 <= cy1:
+                    continue
+                sh_h = cy2 - cy1
+                sh_w = cx2 - cx1
+                patch = rotated[sy1 : sy1 + sh_h, sx1 : sx1 + sh_w]
+                a = (patch[:, :, 3:4].astype(np.float32) / 255.0) * (0.45 if is_shadow else 1.0)
+                roi = canvas[cy1:cy2, cx1:cx2]
+                fg = np.zeros_like(patch[:, :, :3], dtype=np.float32) if is_shadow else patch[:, :, :3].astype(np.float32)
+                roi[:] = np.clip(fg * a + roi.astype(np.float32) * (1.0 - a), 0.0, 255.0).astype(np.uint8)
+        else:
+            fwd = np.array([math.cos(car_heading), math.sin(car_heading)])
+            right = np.array([-math.sin(car_heading), math.cos(car_heading)])
+            half_l = max(3.0, 0.5 * car_length_m * px_per_m)
+            half_w = max(2.0, 0.5 * car_width_m * px_per_m)
+            nose = np.array([cx, cy]) + fwd * half_l
+            rear_l = np.array([cx, cy]) - fwd * (half_l * 0.85) - right * half_w
+            rear_r = np.array([cx, cy]) - fwd * (half_l * 0.85) + right * half_w
+            tri = np.round(np.vstack([nose, rear_l, rear_r])).astype(np.int32)
+            cv2.fillConvexPoly(canvas, tri, (0, 220, 255), lineType=cv2.LINE_AA)
+            cv2.polylines(canvas, [tri], isClosed=True, color=(20, 20, 20), thickness=1, lineType=cv2.LINE_AA)
         return canvas

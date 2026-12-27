@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 _NETSH_SSID_RE = re.compile(r"^\s*SSID\s*:\s*(.+?)\s*$", re.IGNORECASE)
 
 
@@ -95,3 +97,57 @@ def car_preset_display_name(car_config_path: str | Path | None) -> str | None:
     if stem.lower() == "car_calibration":
         return "Default"
     return stem
+
+
+def _read_yaml_wifi_ssid(yaml_path: Path) -> str:
+    """Read network.wifi_ssid from a car calibration YAML file (empty string on error/missing)."""
+    try:
+        with yaml_path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+        if not isinstance(data, dict):
+            return ""
+        net = data.get("network") or {}
+        if not isinstance(net, dict):
+            return ""
+        return str(net.get("wifi_ssid") or "").strip()
+    except Exception:
+        return ""
+
+
+def match_car_config_by_wifi(
+    ssid: str | None,
+    cars_dir: str | Path = Path("configs/cars"),
+    default_config_path: str | Path = Path("configs/car_calibration.yaml"),
+) -> tuple[Path, bool]:
+    """Match a connected WiFi SSID to a car preset YAML, falling back to default for unknown cars.
+
+    Matching priority:
+    1. Exact case-insensitive match on `network.wifi_ssid`.
+    2. Suffix case-insensitive match when `network.wifi_ssid` has >= 4 chars (supports storing just the last 4 digits).
+    3. Fallback to `default_config_path` with matched=False.
+    """
+    default_path = Path(default_config_path)
+    cleaned = (ssid or "").strip()
+    if not cleaned:
+        return default_path, False
+
+    cars_path = Path(cars_dir)
+    if not cars_path.exists():
+        return default_path, False
+
+    target_lower = cleaned.lower()
+    suffix_match: Path | None = None
+
+    for yaml_path in sorted(cars_path.glob("*.yaml")):
+        cfg_ssid = _read_yaml_wifi_ssid(yaml_path)
+        if not cfg_ssid:
+            continue
+        cfg_lower = cfg_ssid.lower()
+        if cfg_lower == target_lower:
+            return yaml_path, True
+        if suffix_match is None and len(cfg_lower) >= 4 and target_lower.endswith(cfg_lower):
+            suffix_match = yaml_path
+
+    if suffix_match is not None:
+        return suffix_match, True
+    return default_path, False

@@ -799,3 +799,69 @@ def test_real_car_status_exposes_car_name_and_wifi_last4_only_in_real_mode(tmp_p
     finally:
         mgr.shutdown()
 
+
+def test_real_car_auto_detects_config_from_wifi_and_falls_back_to_default(tmp_path: Path) -> None:
+    from src.car.calibration import CarCalibration, save_car_calibration
+    from src.car.protocol import CarProtocolConfig
+
+    save_car_calibration(
+        tmp_path / "configs" / "car_calibration.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=128), speed_scale=1.0, wifi_ssid=""),
+    )
+    save_car_calibration(
+        tmp_path / "configs" / "cars" / "בניה.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=113), speed_scale=0.7, wifi_ssid="WIFI_FPV_1111"),
+    )
+    save_car_calibration(
+        tmp_path / "configs" / "cars" / "מאור.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=105), speed_scale=0.9, wifi_ssid="2222"),
+    )
+
+    current_ssid = {"val": "WIFI_FPV_1111"}
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: _FakeVideoSource(max_frames=None, fps=30.0),
+        real_actuator_factory=lambda _cal, _dry: _MockActuator(),
+        wifi_ssid_provider=lambda: current_ssid["val"],
+    )
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        # 1. Entering Real Car mode auto-matches בניה.yaml via exact SSID
+        st1 = client.post("/api/settings", json={"source_mode": "real"}).json()
+        assert st1["car_name"] == "בניה"
+        assert st1["car_auto_matched"] is True
+        assert st1["wifi_ssid"] == "WIFI_FPV_1111"
+        assert st1["config"]["car_config_path"] == "configs/cars/בניה.yaml"
+
+        # 2. Switching laptop to another car's WiFi & calling /api/car/detect-wifi matches מאור.yaml (last-4)
+        current_ssid["val"] = "FPV-CAR-2222"
+        det2 = client.post("/api/car/detect-wifi").json()
+        assert det2["matched"] is True
+        assert det2["car_name"] == "מאור"
+        assert det2["car_config_path"] == "configs/cars/מאור.yaml"
+
+        # 3. Connecting to an unknown car WiFi falls back to Default (configs/car_calibration.yaml)
+        current_ssid["val"] = "UNKNOWN_CAR_9999"
+        det3 = client.post("/api/car/detect-wifi").json()
+        assert det3["matched"] is False
+        assert det3["car_name"] == "Default"
+        assert det3["car_config_path"] == "configs/car_calibration.yaml"
+
+        # 4. Saving a new preset with wifi_ssid stores it and auto-matches immediately
+        save_res = client.post(
+            "/api/car/calibration/save",
+            json={
+                "preset_name": "new_car",
+                "steering_center": 120,
+                "steering_min": 64,
+                "steering_max": 190,
+                "wifi_ssid": "UNKNOWN_CAR_9999",
+            },
+        ).json()
+        assert save_res["calibration"]["wifi_ssid"] == "UNKNOWN_CAR_9999"
+        det4 = client.post("/api/car/detect-wifi").json()
+        assert det4["matched"] is True
+        assert det4["car_name"] == "new_car"
+        assert det4["car_config_path"] == "configs/cars/new_car.yaml"
+

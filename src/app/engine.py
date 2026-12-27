@@ -29,7 +29,12 @@ from src.car.calibration import CarCalibration, load_car_calibration, save_car_c
 from src.car.measure_delay import measure_startup_delay_s
 from src.car.protocol import CarProtocolConfig, build_udp_packet
 from src.car.video_source import RtspVideoSource
-from src.car.wifi import car_preset_display_name, extract_wifi_last4, get_connected_wifi_ssid
+from src.car.wifi import (
+    car_preset_display_name,
+    extract_wifi_last4,
+    get_connected_wifi_ssid,
+    match_car_config_by_wifi,
+)
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
 from src.simulator import SUPPORTED_THEMES, CarPhysicsConfig, FpvSimulator, TrackTheme
@@ -207,6 +212,8 @@ class AppSessionManager:
         self._active_actuator: CarActuator | None = None
         self._active_calibration: CarCalibration | None = None
         self._connected_wifi_ssid: str | None = None
+        self._car_auto_matched: bool = False
+        self._manual_preset_override_ssid: str | None = None
 
         # Overhead camera state (independent of main car loop for safety & pre-start preview)
         self._overhead_source: VideoSource | None = None
@@ -323,6 +330,7 @@ class AppSessionManager:
             "car_ip": p.car_ip,
             "control_port": p.control_port,
             "rtsp_url": p.rtsp_url,
+            "wifi_ssid": cal.wifi_ssid,
             "speed_scale": cal.speed_scale,
             "weak_in_turns": cal.weak_in_turns,
             "steering_center": p.steering_center,
@@ -333,6 +341,45 @@ class AppSessionManager:
             "throttle_min_forward": p.throttle_min_forward,
             "throttle_max_forward": p.throttle_max_forward,
             "invert_throttle": p.invert_throttle,
+        }
+
+    def _apply_wifi_auto_detect(self, *, force: bool = False) -> tuple[str | None, bool, str]:
+        """Detect connected WiFi SSID and auto-select matching car preset (or Default for unknown cars)."""
+        ssid = self._wifi_ssid_provider()
+        ssid_key = (ssid or "").strip()
+        cars_dir = self.project_root / "configs" / "cars"
+        default_path = self.project_root / "configs" / "car_calibration.yaml"
+        matched_path, matched = match_car_config_by_wifi(ssid, cars_dir=cars_dir, default_config_path=default_path)
+        matched_rel = self._to_rel_posix(matched_path)
+
+        with self._lock:
+            self._connected_wifi_ssid = ssid
+            self._car_auto_matched = matched
+            should_apply = force or (self._manual_preset_override_ssid is None) or (self._manual_preset_override_ssid != ssid_key)
+            if force:
+                self._manual_preset_override_ssid = None
+            if should_apply:
+                self._config.car_config_path = matched_rel
+                if self._worker is not None and self._worker.is_alive() and self._config.source_mode == "real":
+                    new_cal = self._load_calibration(matched_rel)
+                    self._active_calibration = new_cal
+                    if isinstance(self._active_actuator, WifiCarActuator):
+                        self._active_actuator.config = new_cal.protocol
+            active_path = self._config.car_config_path
+        return ssid, matched, active_path
+
+    def detect_car_by_wifi(self) -> dict[str, Any]:
+        """Force re-scan of host WiFi SSID and auto-select the matching car preset (or Default)."""
+        ssid, matched, active_path = self._apply_wifi_auto_detect(force=True)
+        return {
+            "ok": True,
+            "wifi_ssid": ssid,
+            "wifi_last4": extract_wifi_last4(ssid),
+            "matched": matched,
+            "car_name": car_preset_display_name(active_path),
+            "car_config_path": active_path,
+            "options": self.get_options(),
+            "status": self.get_status(),
         }
 
     def get_car_calibration(self) -> dict[str, Any]:
@@ -466,6 +513,7 @@ class AppSessionManager:
         invert_throttle: bool | None = None,
         speed_scale: float | None = None,
         weak_in_turns: bool | None = None,
+        wifi_ssid: str | None = None,
     ) -> dict[str, Any]:
         """Validate and persist steering/throttle calibration to a named preset or active file."""
         s_min = max(0, min(255, int(steering_min)))
@@ -493,6 +541,7 @@ class AppSessionManager:
         t_inv = bool(invert_throttle) if invert_throttle is not None else base_cal.protocol.invert_throttle
         new_scale = max(0.1, min(1.5, float(speed_scale))) if speed_scale is not None else base_cal.speed_scale
         new_weak_turns = bool(weak_in_turns) if weak_in_turns is not None else base_cal.weak_in_turns
+        new_wifi_ssid = str(wifi_ssid).strip() if wifi_ssid is not None else base_cal.wifi_ssid
 
         updated_proto = replace(
             base_cal.protocol,
@@ -508,6 +557,7 @@ class AppSessionManager:
             protocol=updated_proto,
             speed_scale=new_scale,
             weak_in_turns=new_weak_turns,
+            wifi_ssid=new_wifi_ssid,
         )
 
         raw_name = (preset_name or "").strip()
@@ -527,6 +577,8 @@ class AppSessionManager:
 
         with self._lock:
             self._config.car_config_path = rel_path
+            if self._connected_wifi_ssid is not None:
+                self._manual_preset_override_ssid = (self._connected_wifi_ssid or "").strip()
             if self._active_calibration is not None:
                 self._active_calibration = updated_cal
             if isinstance(self._active_actuator, WifiCarActuator):
@@ -580,7 +632,9 @@ class AppSessionManager:
                 "config": cfg,
                 "track_name": self._active_track_name,
                 "car_name": car_preset_display_name(cfg["car_config_path"]) if is_real else None,
+                "wifi_ssid": self._connected_wifi_ssid if is_real else None,
                 "wifi_last4": extract_wifi_last4(self._connected_wifi_ssid) if is_real else None,
+                "car_auto_matched": bool(self._car_auto_matched) if is_real else False,
                 "recording_dir": self._active_recording_dir,
                 "last_error": self._last_error,
                 "telemetry": tel,
@@ -825,6 +879,8 @@ class AppSessionManager:
         """Validate and apply settings; hot-applies overlay, drive mode, track, theme, recording, and overhead webcam."""
         must_stop_running = False
         overhead_changed = False
+        entered_real_mode = False
+        explicit_car_config = "car_config_path" in updates and updates["car_config_path"] is not None
         with self._lock:
             running = self._worker is not None and self._worker.is_alive()
             cfg = self._config
@@ -835,6 +891,8 @@ class AppSessionManager:
                     raise ValueError(f"Unsupported source_mode: {mode!r}")
                 if mode != cfg.source_mode:
                     cfg.source_mode = mode  # type: ignore[assignment]
+                    if mode == "real":
+                        entered_real_mode = True
                     # Default recording ON when entering Real Car mode, OFF when leaving (unless explicitly set)
                     if "record_enabled" not in updates or updates["record_enabled"] is None:
                         cfg.record_enabled = mode == "real"
@@ -959,6 +1017,13 @@ class AppSessionManager:
 
         if must_stop_running:
             self.stop()
+        if explicit_car_config:
+            ssid_now = self._wifi_ssid_provider()
+            with self._lock:
+                self._connected_wifi_ssid = ssid_now
+                self._manual_preset_override_ssid = (ssid_now or "").strip()
+        elif entered_real_mode:
+            self._apply_wifi_auto_detect(force=True)
         if overhead_changed:
             if self._config.overhead_enabled and not self._overhead_replay_active:
                 self._publish_overhead_jpeg(
@@ -1258,7 +1323,7 @@ class AppSessionManager:
                     sim.physics.set_command_latency_steps(_delay_steps(new_delay_ms, sim.fps))
 
                 if do_reset:
-                    sim.reset()
+                    sim.reset(randomize_scenery=True)
                     if hasattr(perception, "reset"):
                         perception.reset()
                     controller.reset()
@@ -1295,7 +1360,8 @@ class AppSessionManager:
                     )
                     cmd = ControlCommand(wheel=manual_wheel, speed=manual_speed)
 
-                _, gt = sim.step(cmd)
+                sim.send(cmd)
+                gt = sim.get_ground_truth()
 
                 proc_s = max(time.perf_counter() - t0, 1e-6)
                 ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
@@ -1333,14 +1399,13 @@ class AppSessionManager:
             sim.close()
 
     def _loop_real_car(self) -> None:
+        wifi_ssid, _, cal_path = self._apply_wifi_auto_detect(force=False)
+        wifi_last4 = extract_wifi_last4(wifi_ssid)
         with self._lock:
-            cal_path = self._config.car_config_path
             dry_run = self._config.car_dry_run
             self._active_track_name = "Physical Track"
 
         cal = self._load_calibration(cal_path)
-        wifi_ssid = self._wifi_ssid_provider()
-        wifi_last4 = extract_wifi_last4(wifi_ssid)
         source = self._real_source_factory(cal)
         actuator = self._real_actuator_factory(cal, dry_run)
         perception = self._perception_factory()

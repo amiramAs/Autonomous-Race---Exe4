@@ -258,3 +258,147 @@ def test_manual_controls_return_to_zero_and_center_on_release() -> None:
     )
     assert speed == pytest.approx(0.0)
 
+
+@pytest.mark.parametrize("track_path", ALL_TRACKS)
+def test_world_scenery_props_stay_clear_of_road_and_randomize(track_path: Path) -> None:
+    track = Track.from_yaml(track_path)
+    sim = FpvSimulator(track, seed=123)
+    scenery_a = sim.renderer.get_scenery(track)
+    assert len(scenery_a.props) >= 8
+    assert len(scenery_a.lights) >= 2
+    assert len(scenery_a.shadows) >= 2
+
+    # Every generated prop must keep its full width outside the drivable road
+    for prop in scenery_a.props:
+        dx = track.points[:, 0] - prop.x
+        dy = track.points[:, 1] - prop.y
+        min_d = float(np.sqrt(np.min(dx * dx + dy * dy)))
+        assert min_d >= track.half_road_width_m + 0.5 * prop.width_m + 0.05
+
+    # Resetting with randomize_scenery=True generates a distinct random prop layout
+    sim.reset(randomize_scenery=True)
+    scenery_b = sim.renderer.get_scenery(track)
+    coords_a = [(round(p.x, 3), round(p.y, 3)) for p in scenery_a.props]
+    coords_b = [(round(p.x, 3), round(p.y, 3)) for p in scenery_b.props]
+    assert coords_a != coords_b
+
+
+def test_distance_blur_and_glare_optical_effects() -> None:
+    # Distance blur softens far road near horizon relative to zero-blur baseline
+    sim_sharp = FpvSimulator.from_track_file(
+        TRACK_C,
+        theme="dark_mat",
+        noise_config=NoiseConfig(
+            lens_blur_sigma=0.0,
+            distance_blur_sigma=0.0,
+            glare_intensity=0.0,
+            shadow_intensity=0.0,
+            vignette_strength=0.0,
+            barrel_distortion_k1=0.0,
+            chroma_compression=0.0,
+            brightness_jitter=0.0,
+            gaussian_noise_std=0.0,
+            roll_jitter_deg=0.0,
+        ),
+        seed=11,
+    )
+    sim_dist_blur = FpvSimulator.from_track_file(
+        TRACK_C,
+        theme="dark_mat",
+        noise_config=NoiseConfig(
+            lens_blur_sigma=0.0,
+            distance_blur_sigma=2.4,
+            glare_intensity=0.0,
+            shadow_intensity=0.0,
+            vignette_strength=0.0,
+            barrel_distortion_k1=0.0,
+            chroma_compression=0.0,
+            brightness_jitter=0.0,
+            gaussian_noise_std=0.0,
+            roll_jitter_deg=0.0,
+        ),
+        seed=11,
+    )
+    f_sharp = sim_sharp.read()
+    f_blur = sim_dist_blur.read()
+    assert f_sharp is not None and f_blur is not None
+    # Far road strip just below horizon (y=190..235) is noticeably softer with distance blur enabled
+    far_sharp = cv2.cvtColor(f_sharp.image[190:235, :], cv2.COLOR_BGR2GRAY)
+    far_blur = cv2.cvtColor(f_blur.image[190:235, :], cv2.COLOR_BGR2GRAY)
+    assert float(cv2.Laplacian(far_blur, cv2.CV_64F).var()) < float(cv2.Laplacian(far_sharp, cv2.CV_64F).var()) * 0.75
+
+    # Specular glare increases road luminance compared to zero-glare baseline
+    sim_glare = FpvSimulator.from_track_file(
+        TRACK_C,
+        theme="white_board",
+        noise_config=NoiseConfig(
+            lens_blur_sigma=0.0,
+            distance_blur_sigma=0.0,
+            glare_intensity=0.45,
+            shadow_intensity=0.0,
+            vignette_strength=0.0,
+            barrel_distortion_k1=0.0,
+            chroma_compression=0.0,
+            brightness_jitter=0.0,
+            gaussian_noise_std=0.0,
+            roll_jitter_deg=0.0,
+        ),
+        seed=11,
+    )
+    sim_no_glare = FpvSimulator.from_track_file(
+        TRACK_C,
+        theme="white_board",
+        noise_config=NoiseConfig(
+            lens_blur_sigma=0.0,
+            distance_blur_sigma=0.0,
+            glare_intensity=0.0,
+            shadow_intensity=0.0,
+            vignette_strength=0.0,
+            barrel_distortion_k1=0.0,
+            chroma_compression=0.0,
+            brightness_jitter=0.0,
+            gaussian_noise_std=0.0,
+            roll_jitter_deg=0.0,
+        ),
+        seed=11,
+    )
+    fg = sim_glare.read()
+    fng = sim_no_glare.read()
+    assert fg is not None and fng is not None
+    assert float(fg.image.mean()) > float(fng.image.mean())
+
+
+def test_minimap_renders_top_down_real_car_sprite_at_physical_scale() -> None:
+    from src.simulator.track import _get_car_top_sprite
+
+    sprite = _get_car_top_sprite()
+    assert sprite is not None
+    assert sprite.ndim == 3 and sprite.shape[2] == 4
+
+    track = Track.from_yaml(TRACK_LAB_C, theme="dark_mat")
+    x, y, h = track.start_pose()
+    cfg = CarPhysicsConfig()
+    mini = track.render_top_down(x, y, h, size=360, car_length_m=cfg.car_length_m, car_width_m=cfg.car_width_m)
+    assert mini.shape == (360, 360, 3)
+
+    # Compare against empty mat resized without car -> difference region matches exact physical car footprint
+    mat = track.get_mat_image()
+    mh, mw = mat.shape[:2]
+    scale = min(360 / mw, 360 / mh)
+    new_w, new_h = int(round(mw * scale)), int(round(mh * scale))
+    ox, oy = (360 - new_w) // 2, (360 - new_h) // 2
+    base = np.full((360, 360, 3), (30, 30, 34), dtype=np.uint8)
+    base[oy : oy + new_h, ox : ox + new_w] = cv2.resize(mat, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    diff_mask = np.abs(mini.astype(np.int16) - base.astype(np.int16)).max(axis=2) > 15
+    ys, xs = np.where(diff_mask)
+    assert len(xs) > 30
+    px_per_m = track.ppm * scale
+    expected_len = cfg.car_length_m * px_per_m
+    expected_wid = cfg.car_width_m * px_per_m
+    bbox_w = int(xs.max() - xs.min() + 1)
+    bbox_h = int(ys.max() - ys.min() + 1)
+    # Longest and shortest bbox sides stay close to true physical car length & width (within +5px for drop shadow/rotation)
+    assert abs(max(bbox_w, bbox_h) - expected_len) <= 5.0
+    assert abs(min(bbox_w, bbox_h) - expected_wid) <= 5.0
+

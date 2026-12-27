@@ -77,8 +77,12 @@ class FpvSimulator(VideoSource, CarActuator):
         x: float | None = None,
         y: float | None = None,
         heading: float | None = None,
+        *,
+        randomize_scenery: bool = False,
     ) -> GroundTruth:
         """Reset car to the start line (or custom pose) and zero race timers/laps."""
+        if randomize_scenery:
+            self.renderer.randomize_scenery(self.track)
         sx, sy, sh = self.track.start_pose()
         self.physics.reset(
             sx if x is None else x,

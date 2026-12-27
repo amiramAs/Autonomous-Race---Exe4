@@ -118,6 +118,7 @@
     const tInvert = Boolean(cal.invert_throttle);
     const scalePct = Math.round(Number(cal.speed_scale ?? 1.0) * 100);
     const weakInTurns = Boolean(cal.weak_in_turns);
+    const wifiSsid = String(cal.wifi_ssid ?? "").trim();
     state.calDraft = {
       testByte: center,
       center,
@@ -131,6 +132,7 @@
       tInvert,
       scalePct,
       weakInTurns,
+      wifiSsid,
     };
     renderCalibrationDraft(cal);
   }
@@ -155,9 +157,21 @@
     $("calSpeedScaleRange").value = String(d.scalePct);
     $("calSpeedScaleVal").textContent = `${d.scalePct}%`;
     $("calWeakInTurns").checked = Boolean(d.weakInTurns);
+    if (document.activeElement !== $("calWifiSsid")) {
+      $("calWifiSsid").value = d.wifiSsid || "";
+    }
+
+    const st = state.status || {};
+    const liveSsid = st.wifi_ssid;
+    let wifiLine = `WiFi   : ${d.wifiSsid || "(not set)"}`;
+    if (liveSsid) {
+      const matchTag = st.car_auto_matched ? "AUTO-MATCHED" : "UNKNOWN -> DEFAULT";
+      wifiLine = `WiFi   : ${liveSsid} (${matchTag})`;
+    }
 
     $("carCalInfo").innerHTML = [
       `Config : ${cal.path || "configs/car_calibration.yaml"}`,
+      wifiLine,
       `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
       `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
       `Speed  : min=${d.tMin} | max=${d.tMax} | scale=${d.scalePct}%${d.weakInTurns ? " | TURN-BOOST" : ""}${d.tInvert ? " (INV)" : ""}`,
@@ -318,6 +332,13 @@
         presetSel.value = cfg.car_config_path;
       }
     }
+    if (cfg.source_mode === "real") {
+      if (cfg.car_config_path && state.options?.calibration?.path && cfg.car_config_path !== state.options.calibration.path) {
+        apiGet("/api/options").then((opts) => renderOptions(opts)).catch(() => {});
+      } else {
+        renderCalibrationDraft();
+      }
+    }
     if (document.activeElement !== $("manualSpeedRange")) {
       const spd = Math.round(cfg.manual_target_speed ?? 60);
       $("manualSpeedRange").value = String(spd);
@@ -444,19 +465,21 @@
     infoBox.style.whiteSpace = "pre-line";
     infoBox.textContent = infoLines.join("\n");
 
-    // Main viewport overhead card visibility
-    const showCard = enabled || mode === "replay" || mode === "connecting" || Boolean(oh.error);
-    $("overheadCard").classList.toggle("hidden", !showCard);
+    // Side-by-side overhead pane visibility (sits right of main camera like the simulator minimap)
+    const hasOverhead = enabled || mode === "replay" || mode === "connecting" || Boolean(oh.error);
+    const showPane = hasOverhead && !state.overheadPreviewCollapsed;
+    $("overheadCard").classList.toggle("hidden", !showPane);
+    $("btnShowOverhead").classList.toggle("hidden", !(hasOverhead && state.overheadPreviewCollapsed));
     $("overheadCardTitle").textContent =
-      mode === "replay" ? "Overhead Replay (overhead.mp4)" : `Overhead Camera (Camera ${camIdx})`;
+      mode === "replay" ? "Overhead" : `Cam ${camIdx}`;
 
     const pill = $("overheadStatusPill");
     if (mode === "webcam" && active) {
-      pill.textContent = `LIVE • ${oh.resolution || resKey} • ${(oh.fps ?? 0).toFixed(1)} FPS`;
+      pill.textContent = `LIVE • ${(oh.fps ?? 0).toFixed(0)} FPS`;
     } else if (mode === "connecting") {
-      pill.textContent = "CONNECTING...";
+      pill.textContent = "CONNECTING";
     } else if (mode === "replay" && active) {
-      pill.textContent = `SYNC REPLAY • ${oh.resolution || ""}`.trim();
+      pill.textContent = "REPLAY";
     } else if (mode === "error") {
       pill.textContent = "ERROR";
     } else {
@@ -478,9 +501,9 @@
     const wrap = $("overheadStreamWrap");
     const img = $("overheadStream");
     const shouldStream =
-      showCard && !state.overheadPreviewCollapsed && (mode === "webcam" || mode === "replay" || mode === "connecting");
+      showPane && (mode === "webcam" || mode === "replay" || mode === "connecting");
     wrap.classList.toggle("hidden", !shouldStream);
-    $("btnToggleOverheadPreview").textContent = state.overheadPreviewCollapsed ? "Show Preview" : "Hide Preview";
+    $("btnToggleOverheadPreview").textContent = "Hide";
 
     if (shouldStream && !state.overheadStreamActive) {
       state.overheadStreamActive = true;
@@ -724,7 +747,14 @@
     $("btnEstopPanel").addEventListener("click", triggerEstop);
 
     document.querySelectorAll("#sourceModeGroup .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => applySettings({ source_mode: btn.dataset.source }));
+      btn.addEventListener("click", async () => {
+        await applySettings({ source_mode: btn.dataset.source });
+        if (btn.dataset.source === "real") {
+          try {
+            renderOptions(await apiGet("/api/options"));
+          } catch (_) {}
+        }
+      });
     });
 
     document.querySelectorAll("#driveModeGroup .seg-btn").forEach((btn) => {
@@ -758,7 +788,29 @@
 
     $("btnRefreshCarPresets").addEventListener("click", async () => {
       try {
-        renderOptions(await apiGet("/api/options"));
+        const res = await apiPost("/api/car/detect-wifi");
+        if (res.status) renderStatus(res.status);
+        if (res.options) renderOptions(res.options);
+        showError(null);
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    $("calWifiSsid").addEventListener("input", (e) => {
+      state.calDraft.wifiSsid = e.target.value.trim();
+    });
+
+    $("btnUseCurrentWifi").addEventListener("click", async () => {
+      try {
+        const res = await apiPost("/api/car/detect-wifi");
+        const liveSsid = res.wifi_ssid || "";
+        if (liveSsid) {
+          state.calDraft.wifiSsid = liveSsid;
+          $("calWifiSsid").value = liveSsid;
+        }
+        if (res.status) renderStatus(res.status);
+        showError(null);
       } catch (err) {
         showError(err.message);
       }
@@ -857,6 +909,7 @@
           invert_throttle: state.calDraft.tInvert,
           speed_scale: state.calDraft.scalePct / 100.0,
           weak_in_turns: state.calDraft.weakInTurns,
+          wifi_ssid: $("calWifiSsid").value.trim(),
         });
         if (res.options) renderOptions(res.options);
         if (res.status) renderStatus(res.status);
@@ -908,7 +961,14 @@
     $("btnScanCameras").addEventListener("click", () => scanOverheadCameras(false));
 
     $("btnToggleOverheadPreview").addEventListener("click", () => {
-      state.overheadPreviewCollapsed = !state.overheadPreviewCollapsed;
+      state.overheadPreviewCollapsed = true;
+      if (state.status?.overhead) {
+        renderOverheadStatus(state.status.overhead);
+      }
+    });
+
+    $("btnShowOverhead").addEventListener("click", () => {
+      state.overheadPreviewCollapsed = false;
       if (state.status?.overhead) {
         renderOverheadStatus(state.status.overhead);
       }

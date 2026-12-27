@@ -376,5 +376,49 @@ def test_measure_startup_delay_pulse_detects_motion_and_stops() -> None:
     assert act.stop_calls >= 2
 
 
+def test_car_calibration_wifi_ssid_roundtrip_and_auto_matching(tmp_path: Path) -> None:
+    from src.car.wifi import match_car_config_by_wifi
+
+    cars_dir = tmp_path / "configs" / "cars"
+    default_cfg = tmp_path / "configs" / "car_calibration.yaml"
+    save_car_calibration(default_cfg, CarCalibration(protocol=CarProtocolConfig(), speed_scale=1.0, wifi_ssid=""))
+    save_car_calibration(
+        cars_dir / "בניה.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=113), speed_scale=0.7, wifi_ssid="WIFI_FPV_1111"),
+    )
+    save_car_calibration(
+        cars_dir / "עינב.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=108), speed_scale=1.0, wifi_ssid="4821"),
+    )
+
+    # Round-trip preserves wifi_ssid
+    reloaded = load_car_calibration(cars_dir / "בניה.yaml")
+    assert reloaded.wifi_ssid == "WIFI_FPV_1111"
+
+    # Exact case-insensitive match
+    matched_path, ok = match_car_config_by_wifi("wifi_fpv_1111", cars_dir=cars_dir, default_config_path=default_cfg)
+    assert ok is True
+    assert matched_path == cars_dir / "בניה.yaml"
+
+    # Suffix match (last 4 digits stored in config)
+    matched_path2, ok2 = match_car_config_by_wifi("Flow-5G-4821", cars_dir=cars_dir, default_config_path=default_cfg)
+    assert ok2 is True
+    assert matched_path2 == cars_dir / "עינב.yaml"
+
+    # Unknown WiFi or disconnected -> falls back to Default
+    fallback_path, ok3 = match_car_config_by_wifi("UNKNOWN_CAR_9999", cars_dir=cars_dir, default_config_path=default_cfg)
+    assert ok3 is False
+    assert fallback_path == default_cfg
+
+    fallback_none, ok4 = match_car_config_by_wifi(None, cars_dir=cars_dir, default_config_path=default_cfg)
+    assert ok4 is False
+    assert fallback_none == default_cfg
+
+    # All shipped car config files load cleanly and expose wifi_ssid attribute
+    for shipped in [Path("configs/car_calibration.yaml"), *sorted(Path("configs/cars").glob("*.yaml"))]:
+        cal = load_car_calibration(shipped)
+        assert isinstance(cal.wifi_ssid, str)
+
+
 
 
