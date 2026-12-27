@@ -6,14 +6,14 @@
 [![Tests](https://img.shields.io/badge/pytest-110%20tests-2EA043?logo=pytest&logoColor=white)](docs/testing-strategy.md)
 [![YouTube Demo](https://img.shields.io/badge/YouTube-Live%20Demo-FF0000?logo=youtube&logoColor=white)](https://youtu.be/weOO9RUt2Ro)
 
-An end-to-end autonomous driving framework for a mini WiFi FPV RC car. Given a live video feed, the system detects the track centerline and lane borders in real time and autonomously controls steering and throttle to complete as many laps as possible in 1 minute without leaving the lane — with zero human in the loop.
+An end-to-end autonomous driving framework for a [mini WiFi FPV RC car](https://www.aliexpress.com/item/1005009086580696.html). Given a live video feed, the system detects the track centerline and lane borders in real time and autonomously controls steering and throttle to complete as many laps as possible in 1 minute without leaving the lane — with zero human in the loop.
 
 ---
 
 ## Demo & Visual Showcase
 
 ### Live Physical Car Demo (YouTube)
-[![Autonomous Race Demo](https://img.youtube.com/vi/weOO9RUt2Ro/maxresdefault.jpg)](https://youtu.be/weOO9RUt2Ro)
+[![Autonomous Race Demo](docs/images/youtube-demo-thumb.jpg)](https://youtu.be/weOO9RUt2Ro)
 
 *Click the thumbnail above to watch the live autonomous driving demo on YouTube: [https://youtu.be/weOO9RUt2Ro](https://youtu.be/weOO9RUt2Ro)*
 
@@ -219,6 +219,7 @@ py -m src.car.runner --output recordings/real_race_01
 ## Key Documents & References
 
 - [Live Demo Video (YouTube)](https://youtu.be/weOO9RUt2Ro)
+- Physical Hardware (Mini WiFi FPV RC Car): [AliExpress Product Page](https://www.aliexpress.com/item/1005009086580696.html)
 - [Software Requirements Specification (SRS)](docs/SRS.md)
 - [Project Roadmap & Task Tracker](TASKS.md)
 - [Testing Strategy & Verification Suite](docs/testing-strategy.md)
