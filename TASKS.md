@@ -73,24 +73,51 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 
 ---
 
-## Phase 2 — Final Project Extensions
+## Phase 2 — Final Project: Sequential ArUco Gate Racing & 2-Car Competition
 
-> Built as modular layers on top of Phase 1 contracts without breaking core Ex4 racing mode.
+> Built on `part2/gate-racing` on top of Phase 1 (`v1.0-part1`) core contracts (`src/core`, `src/car`, `src/telemetry`, `src/app`) without breaking Phase 1 lane-racing mode.
+>
+> **Arena & Format**: 10 numbered miniature racing gates with unique double-sided **ArUco** markers placed sequentially in a `2×2 m` arena (Gate 1 with smartphone traffic light, Gate 10 with checkered finish flags), progressing from **Single-Car (Phase 2A)** to **2-Car Head-to-Head Competition (Phase 2B)**.
 
-### F1 — Overhead Camera Control (Without Onboard FPV Camera)
-- [ ] **F1.1** Overhead camera calibration & perspective homography (Bird's-Eye View of the track).
-- [ ] **F1.2** Top-down vehicle pose detection (`x, y, heading` via marker/ArUco or color/shape) and track centerline extraction.
-- [ ] **F1.3** Overhead camera view in simulator + `OverheadPerception` plugging into the existing `ControlCommand` & `CarActuator` pipeline.
-- [ ] **F1.4** Overhead-mode Overlay and end-to-end tests in simulator and on the physical track.
+---
 
-### F2 — Traffic Lights (Phone App or Arduino), Traffic Signs & Crosswalks
-- [ ] **F2.1** Controllable physical/virtual traffic light (phone web app or Arduino) + simulator support for traffic lights, signs (Stop / Slow / Speed Limit), and crosswalks.
-- [ ] **F2.2** Real-time visual detection module for traffic lights (Red/Yellow/Green), traffic signs, and crosswalks.
-- [ ] **F2.3** Traffic-Rules Behavior Planner layered above base controller: smooth stop at stop line/crosswalk, slow down on yellow/sign, resume on green.
-- [ ] **F2.4** Scenario tests in simulator and physical track (sudden red light, crosswalk + sign combinations).
+### Phase 2A — Single-Car 10-Gate ArUco Racing (Sim + Physical Car)
 
-### F3 — Obstacle & Other-Vehicle Avoidance and Overtaking
-- [ ] **F3.1** Add static obstacles and dynamic NPC vehicles to the simulator.
-- [ ] **F3.2** Obstacle & vehicle detection with free-space / distance estimation (from FPV and/or overhead camera).
-- [ ] **F3.3** Local Avoidance & Overtaking Planner: safe lane-offset overtaking maneuver, smooth return to lane, and emergency brake when blocked.
-- [ ] **F3.4** Edge-case tests in simulator and physical track (obstacle on curve, slow car ahead, full blockage).
+#### M6 — Reverse Driving & Control Contract Extension
+- [ ] **6.1** Extend `ControlCommand.speed` to `[-100, 100]` (`src/core/models.py`), add reverse kinematics to `src/simulator/physics.py`, and add reverse throttle byte mapping (`< 0x80`, `throttle_min_reverse` / `throttle_max_reverse`) in `src/car/protocol.py` and `src/car/calibration.py`.
+- [ ] **6.2** Enable reverse driving (`S`/`Down` & touch D-pad) in manual simulator driving, the Unified Web Control Center (`src/app/`), and live car calibration (`src/car/calibrate.py`), with unit and physics tests.
+
+#### M7 — Physical Gate Standard & Printable ArUco Generator
+- [ ] **7.1** Define the 10-gate physical & marker spec (`2×2 m` arena, `~20–24 cm` inner opening width × `~14–16 cm` height, cardboard/foamboard slot-fit design, `DICT_4X4_50` unique ArUco IDs per gate on front & back pillars + upper lintel, Gate 1 traffic-light mount, Gate 10 checkered finish flags).
+- [ ] **7.2** Build a printable ArUco marker & gate cutout template generator (PNG/PDF at 1:1 physical scale) to support building all 10 physical gates cleanly.
+
+#### M8 — 2×2 m Gate-Arena FPV Simulator
+- [ ] **8.1** Gate-arena world & random sequential layout generator: randomly place 10 gates in `2×2 m` while guaranteeing that Gate `i+1` is visible within camera FOV when exiting Gate `i`, respects the car's turning radius, and avoids physical gate overlaps.
+- [ ] **8.2** 3D FPV gate renderer & Ground Truth API: render physical-scale 3D gates with real scannable double-sided ArUco markers, checkered finish flags on Gate 10, and a virtual start traffic light (Red/Yellow/Green) on Gate 1; expose Ground Truth (current target gate, gate pass events, split times, gate collisions).
+
+#### M9 — Gate Perception, Traffic Light, Active-Search Autonomy & Arcade Overlay
+- [ ] **9.1** ArUco gate perception module: real-time `cv2.aruco` detection + `solvePnP` 3D distance/heading-angle estimation, front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).
+- [ ] **9.2** Traffic light module: full-screen smartphone traffic-light page (`/traffic-light` served by `src/app/`) + real-time Red/Yellow/Green detector for Gate 1 race start (works identically on the virtual simulator light and physical phone).
+- [ ] **9.3** Gate-navigation & active-search controller (`WAIT_GREEN -> APPROACH_GATE -> PASS_GATE -> SEARCH_REVERSE -> FINISH`): aligns vehicle cleanly through the gate center, and executes a reverse + steering scan arc whenever the target gate leaves FOV.
+- [ ] **9.4** Arcade gate-pass HUD overlay (`src/telemetry/overlay.py`): animated visual burst on gate crossing (`+GATE k/10 ✓`), split timers, gate progress bar, and target-gate indicator.
+- [ ] **9.5** Phase 2A verification & live physical demo: automated simulator benchmark across randomized 10-gate layouts + live physical car run through the 10 built cardboard gates with smartphone traffic light.
+
+---
+
+### Phase 2B — Two-Car Head-to-Head Competition
+
+#### M10 — Multi-Process 2-Car Simulator Architecture
+- [ ] **10.1** Standalone simulator server process: manages 2 independent cars in the shared `2×2 m` gate arena (car-to-car & car-to-gate collision physics, independent per-car FPV cameras rendering the rival car in view, shared race timer & gate scoreboard).
+- [ ] **10.2** Decoupled autonomous car client processes: run 2 completely separate autonomous processes on the same machine connecting only to their own FPV stream and command endpoint (zero inter-car communication).
+
+#### M11 — Gate-Blockage Recovery & Physical 2-Car Networking
+- [ ] **11.1** Collision & gate-blockage recovery: stuck detection (frame motion / marker-growth stagnation under throttle) + asymmetric `RECOVERY` maneuver (reverse with lateral offset + randomized backoff to avoid symmetrical deadlocks; optional rival-car visual detection).
+- [ ] **11.2** Dual physical car execution setup: support running 2 real RC cars on separate WiFi APs (both at `172.16.11.1`) via either 2 PCs or a low-latency Android USB pass-through relay (`adb forward` for RTSP + UDP without IP subnet conflicts).
+- [ ] **11.3** Phase 2B verification & live competition demo: automated 2-car collision/deadlock scenarios in the multi-process simulator + live 2-car physical race.
+
+---
+
+### Phase 2C — Optional Future Extension *(Deferred / Low Priority)*
+
+#### M12 — Two-Car Race on Phase 1 Lane Track
+- [ ] **12.1** *(Optional)* Adapt the multi-process 2-car simulator and overtaking/recovery behavior to race on the existing Phase 1 lane tracks (`c_circuit`, `lab_c_sharp`, `gp_serpentine`).
