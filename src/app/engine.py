@@ -37,7 +37,21 @@ from src.car.wifi import (
 )
 from src.core.interfaces import CarActuator, Controller, Perception, VideoSource
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, GroundTruth, LaneState
-from src.simulator import SUPPORTED_THEMES, CarPhysicsConfig, FpvSimulator, TrackTheme
+from src.simulator import (
+    SUPPORTED_DIFFICULTIES,
+    SUPPORTED_FLOOR_THEMES,
+    SUPPORTED_REALISM_PROFILES,
+    SUPPORTED_THEMES,
+    SUPPORTED_TRAFFIC_LIGHT_MODES,
+    ArenaFloorTheme,
+    CarPhysicsConfig,
+    FpvSimulator,
+    GateArenaSimulator,
+    GateLayoutDifficulty,
+    RealismProfile,
+    TrackTheme,
+    TrafficLightMode,
+)
 from src.simulator.manual import update_manual_controls
 from src.telemetry import (
     OverlayRenderer,
@@ -50,21 +64,29 @@ from src.telemetry import (
 
 SourceMode = Literal["sim", "real", "recording"]
 DriveMode = Literal["autonomous", "manual"]
+ArenaMode = Literal["track", "gates"]
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov"}
 VALID_SOURCE_MODES: tuple[SourceMode, ...] = ("sim", "real", "recording")
 VALID_DRIVE_MODES: tuple[DriveMode, ...] = ("autonomous", "manual")
+VALID_ARENA_MODES: tuple[ArenaMode, ...] = ("track", "gates")
 
 
 @dataclass
 class SessionConfig:
     """Mutable configuration controlled by the Web GUI."""
 
+    arena_mode: ArenaMode = "track"
     source_mode: SourceMode = "sim"
     drive_mode: DriveMode = "autonomous"
     overlay_enabled: bool = True
     track_path: str = "configs/tracks/c_circuit.yaml"
     theme: TrackTheme = "dark_mat"
+    gate_floor_theme: ArenaFloorTheme = "lab_tiles"
+    gate_difficulty: GateLayoutDifficulty = "standard"
+    gate_realism_profile: RealismProfile = "realistic"
+    gate_traffic_light_mode: TrafficLightMode = "auto"
+    gate_seed: int = 42
     video_path: str = ""
     loop_video: bool = True
     record_enabled: bool = False
@@ -112,6 +134,16 @@ class TelemetrySnapshot:
     is_off_track: bool = False
     measured_delay_ms: float | None = None
     delay_frames: int | None = None
+    # Phase 2 Gate Arena telemetry (None / default in Track mode)
+    target_gate: int | None = None
+    gates_passed: int | None = None
+    gate_count: int | None = None
+    traffic_light_state: str | None = None
+    false_start: bool = False
+    gate_collision: bool = False
+    gate_collision_count: int = 0
+    wall_collision: bool = False
+    race_finished: bool = False
 
 
 def _encode_jpeg(image: np.ndarray, quality: int = 82) -> bytes:
@@ -232,6 +264,10 @@ class AppSessionManager:
         self._pending_theme_change: bool = False
         self._pending_drive_mode_change: bool = False
         self._pending_delay_change: bool = False
+        self._pending_gate_reload: bool = False
+        self._pending_gate_floor_change: bool = False
+        self._pending_gate_realism_change: bool = False
+        self._pending_gate_light_change: bool = False
 
         # Frame broadcast buffers
         self._latest_jpeg: bytes = _render_idle_frame()
@@ -619,10 +655,15 @@ class AppSessionManager:
             cal_path = self._config.car_config_path
         cal = self._load_calibration(cal_path)
         return {
+            "arena_modes": list(VALID_ARENA_MODES),
             "source_modes": list(VALID_SOURCE_MODES),
             "drive_modes": list(VALID_DRIVE_MODES),
             "tracks": self._discover_tracks(),
             "themes": list(SUPPORTED_THEMES),
+            "gate_floor_themes": list(SUPPORTED_FLOOR_THEMES),
+            "gate_difficulties": list(SUPPORTED_DIFFICULTIES),
+            "gate_realism_profiles": list(SUPPORTED_REALISM_PROFILES),
+            "gate_traffic_light_modes": list(SUPPORTED_TRAFFIC_LIGHT_MODES),
             "videos": self._discover_videos(),
             "car_presets": self._discover_car_presets(),
             "calibration": self._serialize_calibration(cal, cal_path),
@@ -906,6 +947,20 @@ class AppSessionManager:
             running = self._worker is not None and self._worker.is_alive()
             cfg = self._config
 
+            if "arena_mode" in updates and updates["arena_mode"] is not None:
+                amode = str(updates["arena_mode"])
+                if amode not in VALID_ARENA_MODES:
+                    raise ValueError(f"Unsupported arena_mode: {amode!r}. Expected one of {VALID_ARENA_MODES}")
+                if amode != cfg.arena_mode:
+                    cfg.arena_mode = amode  # type: ignore[assignment]
+                    if amode == "gates":
+                        # Gate Arena M8 runs Manual Drive until M9 gate autonomy is added
+                        cfg.drive_mode = "manual"
+                        if cfg.source_mode == "recording":
+                            cfg.source_mode = "sim"
+                    if running:
+                        must_stop_running = True
+
             if "source_mode" in updates and updates["source_mode"] is not None:
                 mode = str(updates["source_mode"])
                 if mode not in VALID_SOURCE_MODES:
@@ -947,6 +1002,49 @@ class AppSessionManager:
                     cfg.theme = theme  # type: ignore[assignment]
                     if running and cfg.source_mode == "sim":
                         self._pending_theme_change = True
+
+            if "gate_floor_theme" in updates and updates["gate_floor_theme"] is not None:
+                gfloor = str(updates["gate_floor_theme"])
+                if gfloor not in SUPPORTED_FLOOR_THEMES:
+                    raise ValueError(f"Unsupported gate_floor_theme: {gfloor!r}")
+                if gfloor != cfg.gate_floor_theme:
+                    cfg.gate_floor_theme = gfloor  # type: ignore[assignment]
+                    if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
+                        self._pending_gate_floor_change = True
+
+            if "gate_difficulty" in updates and updates["gate_difficulty"] is not None:
+                gdiff = str(updates["gate_difficulty"])
+                if gdiff not in SUPPORTED_DIFFICULTIES:
+                    raise ValueError(f"Unsupported gate_difficulty: {gdiff!r}")
+                if gdiff != cfg.gate_difficulty:
+                    cfg.gate_difficulty = gdiff  # type: ignore[assignment]
+                    if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
+                        self._pending_gate_reload = True
+
+            if "gate_realism_profile" in updates and updates["gate_realism_profile"] is not None:
+                greal = str(updates["gate_realism_profile"])
+                if greal not in SUPPORTED_REALISM_PROFILES:
+                    raise ValueError(f"Unsupported gate_realism_profile: {greal!r}")
+                if greal != cfg.gate_realism_profile:
+                    cfg.gate_realism_profile = greal  # type: ignore[assignment]
+                    if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
+                        self._pending_gate_realism_change = True
+
+            if "gate_traffic_light_mode" in updates and updates["gate_traffic_light_mode"] is not None:
+                glight = str(updates["gate_traffic_light_mode"])
+                if glight not in SUPPORTED_TRAFFIC_LIGHT_MODES:
+                    raise ValueError(f"Unsupported gate_traffic_light_mode: {glight!r}")
+                if glight != cfg.gate_traffic_light_mode:
+                    cfg.gate_traffic_light_mode = glight  # type: ignore[assignment]
+                    if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
+                        self._pending_gate_light_change = True
+
+            if "gate_seed" in updates and updates["gate_seed"] is not None:
+                gseed = max(0, min(999999, int(updates["gate_seed"])))
+                if gseed != cfg.gate_seed:
+                    cfg.gate_seed = gseed
+                    if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
+                        self._pending_gate_reload = True
 
             if "video_path" in updates and updates["video_path"] is not None:
                 vpath = str(updates["video_path"]).strip()
@@ -1151,6 +1249,12 @@ class AppSessionManager:
             self._pending_theme_change = False
             self._pending_drive_mode_change = False
             self._pending_delay_change = False
+            self._pending_gate_reload = False
+            self._pending_gate_floor_change = False
+            self._pending_gate_realism_change = False
+            self._pending_gate_light_change = False
+            if self._config.arena_mode == "gates" and self._config.source_mode == "sim":
+                self._config.drive_mode = "manual"
             self._manual = ManualInputState()
             self._telemetry = TelemetrySnapshot()
             self._last_error = None
@@ -1259,9 +1363,13 @@ class AppSessionManager:
     def _run_worker(self) -> None:
         with self._lock:
             source_mode = self._config.source_mode
+            arena_mode = self._config.arena_mode
         try:
             if source_mode == "sim":
-                self._loop_simulator()
+                if arena_mode == "gates":
+                    self._loop_gate_simulator()
+                else:
+                    self._loop_simulator()
             elif source_mode == "real":
                 self._loop_real_car()
             elif source_mode == "recording":
@@ -1279,6 +1387,166 @@ class AppSessionManager:
                 self._active_actuator = None
                 if self._state == "running":
                     self._state = "stopped"
+
+    def _loop_gate_simulator(self) -> None:
+        """Closed-loop Phase 2 2x2 m Gate-Arena simulator loop (Manual Drive in M8; M9 adds autonomy)."""
+        overlay = OverlayRenderer()
+
+        def _delay_steps(delay_ms: int, fps: float) -> int:
+            return max(1, int(round((float(delay_ms) / 1000.0) * float(fps))))
+
+        with self._lock:
+            fps = self._config.sim_fps
+            delay_ms = self._config.sim_delay_ms
+            floor_theme = self._config.gate_floor_theme
+            difficulty = self._config.gate_difficulty
+            realism = self._config.gate_realism_profile
+            light_mode = self._config.gate_traffic_light_mode
+            seed = self._config.gate_seed
+
+        phys_cfg = CarPhysicsConfig(command_latency_steps=_delay_steps(delay_ms, fps))
+        sim = GateArenaSimulator(
+            fps=fps,
+            seed=seed,
+            difficulty=difficulty,
+            floor_theme=floor_theme,
+            realism_profile=realism,
+            traffic_light_mode=light_mode,
+            physics_config=phys_cfg,
+        )
+        sim.open()
+        with self._lock:
+            self._active_track_name = f"Gate Arena #{sim.seed} ({sim.difficulty})"
+
+        manual_wheel = WHEEL_CENTER
+        manual_speed = 0.0
+        ema_fps = sim.fps
+        recorder: RaceRecorder | None = None
+
+        try:
+            while not self._stop_event.is_set():
+                t0 = time.perf_counter()
+
+                with self._lock:
+                    overlay_on = self._config.overlay_enabled
+                    want_record = self._config.record_enabled
+                    rec_name = self._config.record_name
+                    target_speed = self._config.manual_target_speed
+                    do_reload = self._pending_gate_reload
+                    do_floor = self._pending_gate_floor_change
+                    do_realism = self._pending_gate_realism_change
+                    do_light = self._pending_gate_light_change
+                    do_reset = self._pending_reset
+                    do_delay = self._pending_delay_change
+                    new_floor = self._config.gate_floor_theme
+                    new_diff = self._config.gate_difficulty
+                    new_realism = self._config.gate_realism_profile
+                    new_light = self._config.gate_traffic_light_mode
+                    new_seed = self._config.gate_seed
+                    new_delay_ms = self._config.sim_delay_ms
+                    self._pending_gate_reload = False
+                    self._pending_gate_floor_change = False
+                    self._pending_gate_realism_change = False
+                    self._pending_gate_light_change = False
+                    self._pending_reset = False
+                    self._pending_delay_change = False
+
+                if do_floor:
+                    sim.set_floor_theme(new_floor)
+                if do_realism:
+                    sim.set_realism_profile(new_realism)
+                if do_light:
+                    sim.set_traffic_light_mode(new_light)
+                if do_delay:
+                    sim.physics.set_command_latency_steps(_delay_steps(new_delay_ms, sim.fps))
+                if do_reload:
+                    sim.regenerate_layout(seed=new_seed, difficulty=new_diff)
+                    manual_wheel, manual_speed = WHEEL_CENTER, 0.0
+                    with self._lock:
+                        self._active_track_name = f"Gate Arena #{sim.seed} ({sim.difficulty})"
+                elif do_reset:
+                    sim.reset()
+                    manual_wheel, manual_speed = WHEEL_CENTER, 0.0
+
+                recorder = self._sync_recorder(recorder, want_record, sim.fps, "gates", rec_name)
+
+                frame = sim.read()
+                assert frame is not None
+
+                fwd, rev, brk, lft, rgt = self._read_manual_flags()
+                manual_wheel, manual_speed = update_manual_controls(
+                    manual_wheel,
+                    manual_speed,
+                    forward=fwd,
+                    reverse=rev,
+                    brake=brk,
+                    left=lft,
+                    right=rgt,
+                    dt=sim.dt,
+                    target_speed=target_speed,
+                )
+                cmd = ControlCommand(wheel=manual_wheel, speed=manual_speed)
+                sim.send(cmd)
+                gt = sim.get_ground_truth()
+
+                proc_s = max(time.perf_counter() - t0, 1e-6)
+                ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
+
+                ovl_img: np.ndarray | None = None
+                if overlay_on or recorder is not None:
+                    g_lbl = f"GATES:MANUAL:{sim.floor_theme}"
+                    ovl_img = overlay.render(
+                        frame,
+                        LaneState(is_valid=True, confidence=1.0),
+                        cmd,
+                        measured_fps=ema_fps,
+                        mode=g_lbl,
+                        lap=gt.gates_passed,
+                        elapsed_time=gt.elapsed_time,
+                    )
+
+                if recorder is not None and ovl_img is not None:
+                    recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
+
+                disp_fpv = ovl_img if (overlay_on and ovl_img is not None) else frame.image
+                minimap = sim.render_top_down(size=self.sim_display_height)
+                combined = _compose_sim_display(disp_fpv, minimap, height=self.sim_display_height)
+                self._publish_jpeg(_encode_jpeg(combined, quality=82))
+
+                with self._lock:
+                    self._telemetry = TelemetrySnapshot(
+                        fps=round(ema_fps, 1),
+                        frame_id=frame.frame_id,
+                        wheel=round(cmd.wheel, 1),
+                        speed=round(cmd.speed, 1),
+                        frame_valid=True,
+                        rejection_reason=None,
+                        confidence=1.0,
+                        lap=gt.gates_passed,
+                        elapsed_time=round(gt.elapsed_time, 2),
+                        lateral_offset=None,
+                        speed_mps=round(gt.speed, 2),
+                        is_off_track=gt.false_start or gt.wall_collision or gt.prop_collision,
+                        target_gate=gt.target_gate,
+                        gates_passed=gt.gates_passed,
+                        gate_count=sim.spec.gate_count,
+                        traffic_light_state=gt.traffic_light_state,
+                        false_start=gt.false_start,
+                        gate_collision=gt.gate_collision,
+                        gate_collision_count=gt.gate_collision_count,
+                        wall_collision=gt.wall_collision or gt.prop_collision,
+                        race_finished=gt.race_finished,
+                    )
+
+                sleep_s = sim.dt - (time.perf_counter() - t0)
+                if sleep_s > 0.0:
+                    self._stop_event.wait(timeout=sleep_s)
+        finally:
+            if recorder is not None:
+                recorder.close()
+                with self._lock:
+                    self._active_recording_dir = None
+            sim.close()
 
     def _loop_simulator(self) -> None:
         perception = self._perception_factory()

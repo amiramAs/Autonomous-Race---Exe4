@@ -92,8 +92,8 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [x] **7.2** Build a 1:1 physical-scale A4 printable ArUco marker & gate cutout template generator (`src/gates/printable.py`, PNG + combined `gate_print_pack_A4.pdf` with 100 mm scale verification ruler) verified by automated OpenCV `ArucoDetector` tests (`tests/test_gates.py`).
 
 #### M8 — 2×2 m Gate-Arena FPV Simulator
-- [ ] **8.1** Gate-arena world & random sequential layout generator: randomly place 10 gates in `2×2 m` while guaranteeing that Gate `i+1` is visible within camera FOV when exiting Gate `i`, respects the car's turning radius, and avoids physical gate overlaps.
-- [ ] **8.2** 3D FPV gate renderer & Ground Truth API: render physical-scale 3D gates with real scannable double-sided ArUco markers, checkered finish flags on Gate 10, and a virtual start traffic light (Red/Yellow/Green) on Gate 1; expose Ground Truth (current target gate, gate pass events, split times, gate collisions).
+- [x] **8.1** Gate-arena world & random sequential layout generator: randomly place 10 gates in `2×2 m` while guaranteeing that Gate `i+1` is visible within camera FOV when exiting Gate `i`, respects the car's turning radius, and avoids physical gate overlaps.
+- [x] **8.2** 3D FPV gate renderer & Ground Truth API: render physical-scale 3D gates with real scannable double-sided ArUco markers, checkered finish flags on Gate 10, and a virtual start traffic light (Red/Yellow/Green) on Gate 1; expose Ground Truth (current target gate, gate pass events, split times, gate collisions).
 
 #### M9 — Gate Perception, Live 2D Mapping, Traffic Light, Active-Search Autonomy & Arcade Overlay
 - [ ] **9.1** ArUco gate perception module: real-time `cv2.aruco` detection + multi-marker `solvePnP` 3D distance/heading-angle estimation (reusing calibrated `88°` HFOV camera intrinsics `K`, with optional chessboard distortion refinement), front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).

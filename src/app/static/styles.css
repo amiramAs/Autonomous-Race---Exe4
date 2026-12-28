@@ -94,6 +94,37 @@ body {
   gap: 10px;
 }
 
+.arena-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.arena-tab {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.arena-tab:hover {
+  color: var(--text);
+}
+
+.arena-tab.active {
+  background: var(--accent-strong);
+  color: #ffffff;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

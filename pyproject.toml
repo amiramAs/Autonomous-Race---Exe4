@@ -2,3 +2,8 @@
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "phase1: Phase 1 lane-racing tests (tracks, lane perception, Pure Pursuit)",
+    "phase2: Phase 2 gate-racing tests (ArUco gates, gate arena sim, traffic light, 2-car)",
+    "shared: Shared core, car adapter, telemetry, and Web UI tests used by both phases",
+]

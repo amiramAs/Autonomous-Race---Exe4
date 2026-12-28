@@ -20,11 +20,17 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class SettingsPayload(BaseModel):
     """Partial configuration update payload accepted by /api/settings and /api/start."""
 
+    arena_mode: str | None = None
     source_mode: str | None = None
     drive_mode: str | None = None
     overlay_enabled: bool | None = None
     track_path: str | None = None
     theme: str | None = None
+    gate_floor_theme: str | None = None
+    gate_difficulty: str | None = None
+    gate_realism_profile: str | None = None
+    gate_traffic_light_mode: str | None = None
+    gate_seed: int | None = None
     video_path: str | None = None
     loop_video: bool | None = None
     record_enabled: bool | None = None

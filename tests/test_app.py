@@ -924,3 +924,56 @@ def test_real_car_auto_detects_config_from_wifi_and_falls_back_to_default(tmp_pa
         assert det4["car_name"] == "new_car"
         assert det4["car_config_path"] == "configs/cars/new_car.yaml"
 
+
+@pytest.mark.phase2
+def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
+    mgr = AppSessionManager()
+    app = create_app(mgr)
+    with TestClient(app) as client:
+        opts = client.get("/api/options").json()
+        assert opts["arena_modes"] == ["track", "gates"]
+        assert "lab_tiles" in opts["gate_floor_themes"]
+        assert "dark_parquet" in opts["gate_floor_themes"]
+        assert "white_surface" in opts["gate_floor_themes"]
+
+        # Switch to Gate Arena mode -> forces manual drive mode cleanly
+        st = client.post(
+            "/api/settings",
+            json={
+                "arena_mode": "gates",
+                "gate_floor_theme": "dark_parquet",
+                "gate_difficulty": "standard",
+                "gate_realism_profile": "realistic",
+                "gate_traffic_light_mode": "green",
+                "gate_seed": 42,
+            },
+        ).json()
+        assert st["config"]["arena_mode"] == "gates"
+        assert st["config"]["drive_mode"] == "manual"
+        assert st["config"]["gate_floor_theme"] == "dark_parquet"
+
+        # Start Gate Arena session and drive forward/reverse via /api/manual
+        start_res = client.post("/api/start")
+        assert start_res.status_code == 200
+        assert _wait_until(
+            lambda: (client.get("/api/status").json()["telemetry"]["frame_id"] or 0) >= 2,
+            timeout=3.0,
+        )
+        st_live = client.get("/api/status").json()
+        assert st_live["telemetry"]["target_gate"] == 1
+        assert st_live["telemetry"]["gate_count"] == 10
+        assert st_live["telemetry"]["traffic_light_state"] == "green"
+
+        # Hot-switch floor & traffic light while running
+        assert client.post("/api/settings", json={"gate_floor_theme": "white_surface", "gate_traffic_light_mode": "red"}).status_code == 200
+        assert _wait_until(
+            lambda: client.get("/api/status").json()["telemetry"]["traffic_light_state"] == "red",
+            timeout=2.0,
+        )
+
+        # Switching back to Track mode stops the running Gate Arena session cleanly
+        back = client.post("/api/settings", json={"arena_mode": "track"}).json()
+        assert back["config"]["arena_mode"] == "track"
+        assert back["running"] is False
+
+

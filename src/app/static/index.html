@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Autonomous Race — Control Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=50" />
+  <link rel="stylesheet" href="/static/styles.css?v=51" />
 </head>
 <body>
   <header class="topbar">
@@ -14,6 +14,10 @@
         <h1>Autonomous Race</h1>
         <span class="subtitle">Unified Control Center</span>
       </div>
+    </div>
+    <div class="arena-switcher" id="arenaModeGroup" role="tablist" aria-label="Project Mode">
+      <button class="arena-tab active" data-arena="track" type="button">Track Mode (Part 1)</button>
+      <button class="arena-tab" data-arena="gates" type="button">Gate Arena (Part 2)</button>
     </div>
     <div class="topbar-right">
       <span class="badge badge-neutral" id="statusBadge">IDLE</span>
@@ -97,8 +101,20 @@
             <span class="metric-val" id="telTrackName">—</span>
           </div>
           <div class="metric dup-in-overlay" id="metricLap">
-            <span class="metric-label">Lap</span>
+            <span class="metric-label" id="metricLapLabel">Lap</span>
             <span class="metric-val" id="telLap">0</span>
+          </div>
+          <div class="metric hidden" id="metricTargetGate">
+            <span class="metric-label">Target Gate</span>
+            <span class="metric-val" id="telTargetGate">1 / 10</span>
+          </div>
+          <div class="metric hidden" id="metricTrafficLight">
+            <span class="metric-label">Traffic Light</span>
+            <span class="metric-val" id="telTrafficLight">RED</span>
+          </div>
+          <div class="metric hidden" id="metricGateHits">
+            <span class="metric-label">Pillar Hits</span>
+            <span class="metric-val" id="telGateHits">0</span>
           </div>
           <div class="metric dup-in-overlay">
             <span class="metric-label">Elapsed</span>
@@ -247,6 +263,53 @@
             <button class="preset-btn" data-delay="400" type="button">400ms</button>
             <button class="preset-btn" data-delay="600" type="button">600ms</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Gate Arena Simulator Settings (Phase 2) -->
+      <div class="card hidden" id="panelGates">
+        <div class="card-header-row">
+          <h2>Gate Arena (2&times;2 m in 4&times;4 m)</h2>
+          <button class="btn btn-xs btn-secondary" id="btnRandomGateSeed" type="button">New Seed</button>
+        </div>
+
+        <label class="field-label" for="gateSeedInput">Layout Seed</label>
+        <input type="number" id="gateSeedInput" class="input-field" min="0" max="999999" value="42" />
+
+        <h2 class="mt-md">Floor Surface</h2>
+        <div class="segmented" id="gateFloorGroup">
+          <button class="seg-btn active" data-floor="lab_tiles" type="button">Lab Tiles</button>
+          <button class="seg-btn" data-floor="dark_parquet" type="button">Dark Parquet</button>
+          <button class="seg-btn" data-floor="white_surface" type="button">White</button>
+        </div>
+
+        <h2 class="mt-md">Course Difficulty</h2>
+        <div class="segmented" id="gateDiffGroup">
+          <button class="seg-btn active" data-diff="standard" type="button">Standard</button>
+          <button class="seg-btn" data-diff="hard" type="button">Hard</button>
+        </div>
+
+        <h2 class="mt-md">Realism Profile</h2>
+        <div class="segmented" id="gateRealismGroup">
+          <button class="seg-btn" data-realism="clean" type="button">Clean</button>
+          <button class="seg-btn active" data-realism="realistic" type="button">Realistic</button>
+          <button class="seg-btn" data-realism="stress" type="button">Stress</button>
+        </div>
+
+        <h2 class="mt-md">Gate 1 Traffic Light</h2>
+        <div class="segmented" id="gateLightGroup">
+          <button class="seg-btn active" data-light="auto" type="button">Auto</button>
+          <button class="seg-btn" data-light="red" type="button">Red</button>
+          <button class="seg-btn" data-light="yellow" type="button">Yellow</button>
+          <button class="seg-btn" data-light="green" type="button">Green</button>
+        </div>
+
+        <div class="auto-speed-box mt-md" id="gateDelayBox">
+          <div class="auto-speed-head">
+            <span class="toggle-title">Simulated Delay</span>
+            <strong class="auto-speed-val" id="gateDelayVal">240 ms</strong>
+          </div>
+          <input type="range" id="gateDelayRange" class="range-full" min="100" max="1000" step="20" value="240" />
         </div>
       </div>
 
@@ -501,7 +564,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=50"></script>
+  <script src="/static/app.js?v=51"></script>
 </body>
 </html>
 

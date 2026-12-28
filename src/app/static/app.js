@@ -263,32 +263,69 @@
     $("btnStart").disabled = Boolean(st.running);
     $("btnStop").disabled = !st.running;
 
-    // Source Mode buttons
+    // Top Arena Mode Switcher (Track Part 1 vs Gate Arena Part 2)
+    const isGateArena = cfg.arena_mode === "gates";
+    document.querySelectorAll("#arenaModeGroup .arena-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.arena === (cfg.arena_mode || "track"));
+    });
+
+    // Source Mode buttons (hide Part 1 Recording playback tab when in Gate Arena mode)
     document.querySelectorAll("#sourceModeGroup .seg-btn").forEach((btn) => {
+      const isRecBtn = btn.dataset.source === "recording";
+      btn.classList.toggle("hidden", isGateArena && isRecBtn);
       btn.classList.toggle("active", btn.dataset.source === cfg.source_mode);
     });
 
-    // Drive Mode buttons (manual disabled in recording mode)
-    const isRecording = cfg.source_mode === "recording";
+    // Drive Mode buttons (hide Autonomous completely in Gate Arena mode until M9)
+    const isRecording = !isGateArena && cfg.source_mode === "recording";
     document.querySelectorAll("#driveModeGroup .seg-btn").forEach((btn) => {
       const isManualBtn = btn.dataset.drive === "manual";
+      const isAutoBtn = btn.dataset.drive === "autonomous";
+      btn.classList.toggle("hidden", isGateArena && isAutoBtn);
       btn.disabled = isRecording && isManualBtn;
       btn.classList.toggle(
         "active",
-        isRecording ? btn.dataset.drive === "autonomous" : btn.dataset.drive === cfg.drive_mode
+        isGateArena
+          ? isManualBtn
+          : isRecording
+            ? isAutoBtn
+            : btn.dataset.drive === cfg.drive_mode
       );
     });
     $("recordingDriveNote").classList.toggle("hidden", !isRecording);
 
-    // Panels visibility
-    $("panelSim").classList.toggle("hidden", cfg.source_mode !== "sim");
+    // Panels visibility (strict separation: Track panels never show in Gate Arena & vice versa)
+    $("panelSim").classList.toggle("hidden", isGateArena || cfg.source_mode !== "sim");
+    $("panelGates").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "sim");
     $("panelReal").classList.toggle("hidden", cfg.source_mode !== "real");
-    $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
+    $("panelRecording").classList.toggle("hidden", isGateArena || cfg.source_mode !== "recording");
 
     // Manual pad & Autonomous speed box visibility
-    const showManual = cfg.drive_mode === "manual" && !isRecording;
+    const showManual = isGateArena || (cfg.drive_mode === "manual" && !isRecording);
     $("manualCard").classList.toggle("hidden", !showManual);
     $("autoSpeedBox").classList.toggle("hidden", showManual);
+
+    // Sync Gate Arena panel controls
+    document.querySelectorAll("#gateFloorGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.floor === (cfg.gate_floor_theme || "lab_tiles"));
+    });
+    document.querySelectorAll("#gateDiffGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.diff === (cfg.gate_difficulty || "standard"));
+    });
+    document.querySelectorAll("#gateRealismGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.realism === (cfg.gate_realism_profile || "realistic"));
+    });
+    document.querySelectorAll("#gateLightGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.light === (cfg.gate_traffic_light_mode || "auto"));
+    });
+    if (document.activeElement !== $("gateSeedInput") && cfg.gate_seed != null) {
+      $("gateSeedInput").value = String(cfg.gate_seed);
+    }
+    const gateDelay = Math.round(cfg.sim_delay_ms ?? 240);
+    if (document.activeElement !== $("gateDelayRange")) {
+      $("gateDelayRange").value = String(gateDelay);
+      $("gateDelayVal").textContent = `${gateDelay} ms`;
+    }
 
     // Sync Autonomous speed slider & presets
     const autoSpd = Math.round(cfg.auto_speed_pct ?? 100);
@@ -398,12 +435,32 @@
     }
 
     $("telTrackName").textContent = st.track_name || "—";
+    $("metricLapLabel").textContent = isGateArena ? "Gates Passed" : "Lap";
     $("telLap").textContent = tel.lap != null ? String(tel.lap) : "—";
     $("telTime").textContent = `${(tel.elapsed_time ?? 0).toFixed(1)}s`;
     $("telLat").textContent = tel.lateral_offset != null
       ? `${tel.lateral_offset >= 0 ? "+" : ""}${tel.lateral_offset.toFixed(2)}`
       : "—";
     $("telFps").textContent = (tel.fps ?? 0).toFixed(1);
+
+    // Gate Arena telemetry metrics
+    const showGateMetrics = isGateArena && cfg.source_mode === "sim";
+    $("metricTargetGate").classList.toggle("hidden", !showGateMetrics);
+    $("metricTrafficLight").classList.toggle("hidden", !showGateMetrics);
+    $("metricGateHits").classList.toggle("hidden", !showGateMetrics);
+    if (showGateMetrics) {
+      const totalG = tel.gate_count ?? 10;
+      $("telTargetGate").textContent = tel.race_finished
+        ? "DONE!"
+        : `${tel.target_gate ?? 1} / ${totalG}`;
+      const tlState = (tel.traffic_light_state || "red").toUpperCase();
+      $("telTrafficLight").textContent = tel.false_start ? `${tlState} (FALSE)` : tlState;
+      $("telTrafficLight").className = "metric-val " + (tlState === "GREEN" && !tel.false_start ? "ok" : "bad");
+      $("telGateHits").textContent = String(tel.gate_collision_count ?? 0);
+      $("offTrackBanner").textContent = tel.false_start ? "FALSE START" : "WALL / PROP HIT";
+    } else {
+      $("offTrackBanner").textContent = "OFF TRACK";
+    }
 
     const hasSpeedMps = tel.speed_mps != null;
     $("metricSpeedMps").classList.toggle("hidden", !hasSpeedMps);
@@ -753,6 +810,45 @@
     $("btnReset").addEventListener("click", resetSession);
     $("btnEstopTop").addEventListener("click", triggerEstop);
     $("btnEstopPanel").addEventListener("click", triggerEstop);
+
+    document.querySelectorAll("#arenaModeGroup .arena-tab").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ arena_mode: btn.dataset.arena }));
+    });
+
+    document.querySelectorAll("#gateFloorGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ gate_floor_theme: btn.dataset.floor }));
+    });
+
+    document.querySelectorAll("#gateDiffGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ gate_difficulty: btn.dataset.diff }));
+    });
+
+    document.querySelectorAll("#gateRealismGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ gate_realism_profile: btn.dataset.realism }));
+    });
+
+    document.querySelectorAll("#gateLightGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ gate_traffic_light_mode: btn.dataset.light }));
+    });
+
+    $("gateSeedInput").addEventListener("change", (e) => {
+      const v = Math.max(0, Math.min(999999, Math.round(Number(e.target.value) || 0)));
+      applySettings({ gate_seed: v });
+    });
+
+    $("btnRandomGateSeed").addEventListener("click", () => {
+      const nextSeed = Math.floor(Math.random() * 90000) + 1;
+      $("gateSeedInput").value = String(nextSeed);
+      applySettings({ gate_seed: nextSeed });
+    });
+
+    $("gateDelayRange").addEventListener("input", (e) => {
+      $("gateDelayVal").textContent = `${e.target.value} ms`;
+    });
+
+    $("gateDelayRange").addEventListener("change", (e) => {
+      applySettings({ sim_delay_ms: Number(e.target.value) });
+    });
 
     document.querySelectorAll("#sourceModeGroup .seg-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
