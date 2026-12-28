@@ -88,19 +88,20 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [x] **6.2** Enable reverse driving (`S`/`Down` & touch D-pad) in manual simulator driving, the Unified Web Control Center (`src/app/`), and live car calibration (`src/car/calibrate.py`), with unit and physics tests.
 
 #### M7 — Physical Gate Standard & Printable ArUco Generator
-- [ ] **7.1** Define the 10-gate physical & marker spec (`2×2 m` arena, `~20–24 cm` inner opening width × `~14–16 cm` height, cardboard/foamboard slot-fit design, `DICT_4X4_50` unique ArUco IDs per gate on front & back pillars + upper lintel, Gate 1 traffic-light mount, Gate 10 checkered finish flags).
-- [ ] **7.2** Build a printable ArUco marker & gate cutout template generator (PNG/PDF at 1:1 physical scale) to support building all 10 physical gates cleanly.
+- [x] **7.1** Define the 10-gate physical & marker spec (`configs/gate_spec.yaml`, `src/gates/spec.py`): `2×2 m` arena, `210×145 mm` inner opening (`278×183 mm` outer arch fitting 1:1 on A4 Landscape), cardboard/foamboard slot-fit feet, `DICT_4X4_100` unique IDs (`5` per gate: `3` front L/TOP/R + `2` back pillars L/R = IDs `0..49`, plus reserved IDs `60` traffic-light anchor & `70/71` rival cars), Gate 1 traffic-light mount, and Gate 10 checkered finish flags.
+- [x] **7.2** Build a 1:1 physical-scale A4 printable ArUco marker & gate cutout template generator (`src/gates/printable.py`, PNG + combined `gate_print_pack_A4.pdf` with 100 mm scale verification ruler) verified by automated OpenCV `ArucoDetector` tests (`tests/test_gates.py`).
 
 #### M8 — 2×2 m Gate-Arena FPV Simulator
 - [ ] **8.1** Gate-arena world & random sequential layout generator: randomly place 10 gates in `2×2 m` while guaranteeing that Gate `i+1` is visible within camera FOV when exiting Gate `i`, respects the car's turning radius, and avoids physical gate overlaps.
 - [ ] **8.2** 3D FPV gate renderer & Ground Truth API: render physical-scale 3D gates with real scannable double-sided ArUco markers, checkered finish flags on Gate 10, and a virtual start traffic light (Red/Yellow/Green) on Gate 1; expose Ground Truth (current target gate, gate pass events, split times, gate collisions).
 
-#### M9 — Gate Perception, Traffic Light, Active-Search Autonomy & Arcade Overlay
-- [ ] **9.1** ArUco gate perception module: real-time `cv2.aruco` detection + `solvePnP` 3D distance/heading-angle estimation, front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).
-- [ ] **9.2** Traffic light module: full-screen smartphone traffic-light page (`/traffic-light` served by `src/app/`) + real-time Red/Yellow/Green detector for Gate 1 race start (works identically on the virtual simulator light and physical phone).
-- [ ] **9.3** Gate-navigation & active-search controller (`WAIT_GREEN -> APPROACH_GATE -> PASS_GATE -> SEARCH_REVERSE -> FINISH`): aligns vehicle cleanly through the gate center, and executes a reverse + steering scan arc whenever the target gate leaves FOV.
-- [ ] **9.4** Arcade gate-pass HUD overlay (`src/telemetry/overlay.py`): animated visual burst on gate crossing (`+GATE k/10 ✓`), split timers, gate progress bar, and target-gate indicator.
-- [ ] **9.5** Phase 2A verification & live physical demo: automated simulator benchmark across randomized 10-gate layouts + live physical car run through the 10 built cardboard gates with smartphone traffic light.
+#### M9 — Gate Perception, Live 2D Mapping, Traffic Light, Active-Search Autonomy & Arcade Overlay
+- [ ] **9.1** ArUco gate perception module: real-time `cv2.aruco` detection + multi-marker `solvePnP` 3D distance/heading-angle estimation (reusing calibrated `88°` HFOV camera intrinsics `K`, with optional chessboard distortion refinement), front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).
+- [ ] **9.2** Live 2D arena & gate mapping (ArUco Landmark SLAM): fuse kinematic odometry with front/back multi-marker `solvePnP` updates to localize the car and build a live 2D map of discovered gate `(x, y, yaw)` poses (with optional loop-closure refinement); validate map accuracy passively against simulator Ground Truth before enabling map-assisted control.
+- [ ] **9.3** Traffic light module: full-screen smartphone traffic-light page (`/traffic-light` served by `src/app/`) + real-time Red/Yellow/Green detector for Gate 1 race start (works identically on the virtual simulator light and physical phone).
+- [ ] **9.4** Gate-navigation & map-assisted active-search controller (`WAIT_GREEN -> APPROACH_GATE -> PASS_GATE -> SEARCH_REVERSE -> FINISH`): aligns vehicle cleanly through the gate center, leverages mapped gate poses to steer toward lost gates, handles rear-gate sightings cleanly, and executes a reverse + steering scan arc whenever the target gate leaves FOV.
+- [ ] **9.5** Arcade gate-pass HUD overlay (`src/telemetry/overlay.py`): animated visual burst on gate crossing (`+GATE k/10 ✓`), split timers, gate progress bar, live 2D discovered-gate minimap, and target-gate indicator.
+- [ ] **9.6** Phase 2A verification & live physical demo: automated simulator benchmark across randomized 10-gate layouts (including mapping accuracy check) + live physical car run through the 10 built cardboard gates with smartphone traffic light.
 
 ---
 

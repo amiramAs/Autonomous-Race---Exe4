@@ -1,0 +1,49 @@
+# Phase 2 Gate Racing Standard — 10 Sequential ArUco Racing Gates (M7.1)
+# Single source of truth shared by:
+#   - M7 printable 1:1 A4 cutout & ArUco sticker generator (src/gates/printable.py)
+#   - M8 2x2 m gate-arena 3D FPV simulator
+#   - M9 ArUco gate perception & solvePnP 3D pose estimator
+
+arena:
+  width_m: 2.0
+  height_m: 2.0
+  gate_count: 10
+  min_gate_spacing_m: 0.40
+  max_gate_spacing_m: 0.85
+
+geometry:
+  # All gate arch dimensions fit 1:1 on a single A4 Landscape page (297 x 210 mm)
+  # Total outer width  = 210 + 2 * 34 = 278 mm (9.5 mm margin per side)
+  # Total outer height = 145 + 38     = 183 mm (13.5 mm margin top/bottom)
+  inner_width_mm: 210.0
+  inner_height_mm: 145.0
+  pillar_width_mm: 34.0
+  lintel_height_mm: 38.0
+  chamfer_mm: 24.0
+  material_thickness_mm: 3.0
+  foot_width_mm: 70.0
+  foot_height_mm: 32.0
+  foot_slot_depth_mm: 16.0
+
+aruco:
+  # DICT_4X4_100 shares the exact 4x4 bit grid and maxCorrectionBits=1 as DICT_4X4_50
+  # while providing 100 unique IDs (60 gate markers + reserved utility IDs).
+  dictionary: DICT_4X4_100
+  border_bits: 1
+  quiet_zone_mm: 4.0
+  pillar_marker_size_mm: 26.0
+  pillar_marker_center_z_mm: 52.0   # Sits cleanly above the 32 mm foot tab at FPV lens height
+  lintel_marker_size_mm: 30.0       # Larger top marker on front face for long-range detection across 2x2 m
+  markers_per_gate: 5               # 3 front (L/TOP/R) + 2 back (L/R pillars) -> IDs 0..49 for Gates 1..10
+  reserved_ids:
+    traffic_light_anchor: 60
+    rival_car_1: 70
+    rival_car_2: 71
+
+special_gates:
+  start_gate_number: 1              # Gate 1: smartphone traffic-light start gate
+  finish_gate_number: 10            # Gate 10: checkered finish flags
+  finish_flag_width_mm: 52.0
+  finish_flag_height_mm: 34.0
+  finish_flag_cols: 6
+  finish_flag_rows: 4
