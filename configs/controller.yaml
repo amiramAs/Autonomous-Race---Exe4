@@ -14,8 +14,8 @@ steering_gain: 1.16
 steer_expo: 0.44
 steer_ema_alpha: 0.45
 steer_rate_limit: 340.0
-min_speed_pct: 16.0
-max_speed_pct: 46.0
+min_speed_pct: 28.0
+max_speed_pct: 65.0
 speed_curvature_gain: 4.8
 speed_steer_gain: 2.3
 speed_heading_gain: 2.9

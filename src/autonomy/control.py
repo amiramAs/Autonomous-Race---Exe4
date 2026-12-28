@@ -33,8 +33,8 @@ class PurePursuitConfig:
     steer_expo: float = 0.44
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
-    min_speed_pct: float = 16.0
-    max_speed_pct: float = 46.0
+    min_speed_pct: float = 28.0
+    max_speed_pct: float = 65.0
     speed_curvature_gain: float = 4.8
     speed_steer_gain: float = 2.3
     speed_heading_gain: float = 2.9
