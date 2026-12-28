@@ -379,6 +379,10 @@ body {
   transition: width 0.08s linear;
 }
 
+.speed-fill.reverse {
+  background: linear-gradient(90deg, #a855f7, #ec4899);
+}
+
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -534,6 +538,11 @@ body {
 .dpad-brake.pressed {
   background: var(--red-dark);
   border-color: var(--red);
+}
+
+.dpad-reverse.pressed {
+  background: #7e22ce;
+  border-color: #c084fc;
 }
 
 .dpad-arrow { font-size: 1.2rem; line-height: 1; }

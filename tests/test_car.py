@@ -89,13 +89,21 @@ def test_command_to_bytes_mapping_and_inversions() -> None:
     # Full left & full right
     assert command_to_bytes(ControlCommand(wheel=0.0, speed=0.0), cfg)[0] == cfg.steering_min
     assert command_to_bytes(ControlCommand(wheel=100.0, speed=0.0), cfg)[0] == cfg.steering_max
-    # Max forward
+    # Max forward & max reverse
     assert command_to_bytes(ControlCommand(wheel=50.0, speed=100.0), cfg)[1] == cfg.throttle_max_forward
+    assert command_to_bytes(ControlCommand(wheel=50.0, speed=-100.0), cfg)[1] == cfg.throttle_max_reverse
+    assert cfg.throttle_max_reverse < cfg.throttle_min_reverse < cfg.throttle_stop
+    # Deadzone around 0 returns exact neutral stop
+    assert command_to_bytes(ControlCommand(wheel=50.0, speed=-0.3), cfg)[1] == cfg.throttle_stop
+    # Mid reverse interpolates linearly between min_reverse and max_reverse
+    mid_rev = command_to_bytes(ControlCommand(wheel=50.0, speed=-50.0), cfg)[1]
+    assert cfg.throttle_max_reverse < mid_rev < cfg.throttle_min_reverse
 
-    # Inverted steering swaps left/right cleanly
+    # Inverted steering swaps left/right and inverted throttle swaps forward/reverse around stop
     inv_cfg = CarProtocolConfig(invert_steering=True, invert_throttle=True)
     assert command_to_bytes(ControlCommand(wheel=100.0, speed=0.0), inv_cfg)[0] == inv_cfg.steering_min
     assert command_to_bytes(ControlCommand(wheel=50.0, speed=100.0), inv_cfg)[1] < inv_cfg.throttle_stop
+    assert command_to_bytes(ControlCommand(wheel=50.0, speed=-100.0), inv_cfg)[1] > inv_cfg.throttle_stop
 
 
 def test_wifi_car_actuator_real_localhost_udp_heartbeat_and_failsafe_stop() -> None:
@@ -191,7 +199,7 @@ def test_car_calibration_yaml_roundtrip_and_speed_scaling(tmp_path: Path) -> Non
     assert default_cal.protocol.control_port == 23458
     assert 0.1 <= default_cal.speed_scale <= 1.5
 
-    # Save modified calibration & reload verbatim
+    # Save modified calibration & reload verbatim (including reverse bounds)
     custom_proto = CarProtocolConfig(
         car_ip="192.168.4.1",
         control_port=12345,
@@ -200,6 +208,8 @@ def test_car_calibration_yaml_roundtrip_and_speed_scaling(tmp_path: Path) -> Non
         invert_steering=True,
         throttle_min_forward=138,
         throttle_max_forward=168,
+        throttle_min_reverse=120,
+        throttle_max_reverse=88,
     )
     custom_cal = CarCalibration(protocol=custom_proto, speed_scale=0.65)
     out_yaml = tmp_path / "my_car.yaml"
@@ -211,7 +221,16 @@ def test_car_calibration_yaml_roundtrip_and_speed_scaling(tmp_path: Path) -> Non
     scaled = reloaded.scale_command(ControlCommand(wheel=60.0, speed=80.0))
     assert scaled.wheel == pytest.approx(60.0)
     assert scaled.speed == pytest.approx(52.0)
+    scaled_rev = reloaded.scale_command(ControlCommand(wheel=40.0, speed=-80.0))
+    assert scaled_rev.wheel == pytest.approx(40.0)
+    assert scaled_rev.speed == pytest.approx(-52.0)
     assert reloaded.scale_command(ControlCommand.stop()) == ControlCommand.stop()
+
+    # Legacy YAML without min_reverse / max_reverse loads safe defaults below stop
+    legacy_yaml = tmp_path / "legacy_car.yaml"
+    legacy_yaml.write_text("throttle:\n  stop: 128\n  min_forward: 134\n  max_forward: 164\n", encoding="utf-8")
+    legacy_cal = load_car_calibration(legacy_yaml)
+    assert legacy_cal.protocol.throttle_max_reverse < legacy_cal.protocol.throttle_min_reverse < 128
 
     # Weak-in-turns mode boosts throttle proportionally to steering angle (autonomous only) & preserves stops
     weak_cal = CarCalibration(protocol=custom_proto, speed_scale=1.0, weak_in_turns=True)

@@ -87,6 +87,7 @@ class ManualInputState:
     """Latest keyboard/touch control state with timestamp for dead-man timeout."""
 
     forward: bool = False
+    reverse: bool = False
     brake: bool = False
     left: bool = False
     right: bool = False
@@ -340,6 +341,8 @@ class AppSessionManager:
             "throttle_stop": p.throttle_stop,
             "throttle_min_forward": p.throttle_min_forward,
             "throttle_max_forward": p.throttle_max_forward,
+            "throttle_min_reverse": p.throttle_min_reverse,
+            "throttle_max_reverse": p.throttle_max_reverse,
             "invert_throttle": p.invert_throttle,
         }
 
@@ -510,6 +513,8 @@ class AppSessionManager:
         invert_steering: bool = False,
         throttle_min_forward: int | None = None,
         throttle_max_forward: int | None = None,
+        throttle_min_reverse: int | None = None,
+        throttle_max_reverse: int | None = None,
         invert_throttle: bool | None = None,
         speed_scale: float | None = None,
         weak_in_turns: bool | None = None,
@@ -538,6 +543,20 @@ class AppSessionManager:
         )
         if t_min >= t_max:
             raise ValueError(f"throttle_min_forward ({t_min}) must be less than throttle_max_forward ({t_max}).")
+        t_min_rev = (
+            max(0, min(255, int(throttle_min_reverse)))
+            if throttle_min_reverse is not None
+            else base_cal.protocol.throttle_min_reverse
+        )
+        t_max_rev = (
+            max(0, min(255, int(throttle_max_reverse)))
+            if throttle_max_reverse is not None
+            else base_cal.protocol.throttle_max_reverse
+        )
+        if t_max_rev >= t_min_rev:
+            raise ValueError(
+                f"throttle_max_reverse ({t_max_rev}) must be less than throttle_min_reverse ({t_min_rev})."
+            )
         t_inv = bool(invert_throttle) if invert_throttle is not None else base_cal.protocol.invert_throttle
         new_scale = max(0.1, min(1.5, float(speed_scale))) if speed_scale is not None else base_cal.speed_scale
         new_weak_turns = bool(weak_in_turns) if weak_in_turns is not None else base_cal.weak_in_turns
@@ -551,6 +570,8 @@ class AppSessionManager:
             invert_steering=bool(invert_steering),
             throttle_min_forward=t_min,
             throttle_max_forward=t_max,
+            throttle_min_reverse=t_min_rev,
+            throttle_max_reverse=t_max_rev,
             invert_throttle=t_inv,
         )
         updated_cal = CarCalibration(
@@ -1043,9 +1064,16 @@ class AppSessionManager:
         left: bool,
         right: bool,
         target_speed: float,
+        reverse: bool = False,
     ) -> ControlCommand:
         """Immediate zero-ramp manual command for physical RC car control (eliminates virtual ramp lag)."""
-        speed = 0.0 if (brake or not forward) else max(0.0, min(100.0, float(target_speed)))
+        clamped_target = max(0.0, min(100.0, float(target_speed)))
+        if brake or (forward == reverse):
+            speed = 0.0
+        elif forward:
+            speed = clamped_target
+        else:
+            speed = -clamped_target
         if left and not right:
             wheel = 0.0
         elif right and not left:
@@ -1058,18 +1086,20 @@ class AppSessionManager:
         self,
         *,
         forward: bool = False,
+        reverse: bool = False,
         brake: bool = False,
         left: bool = False,
         right: bool = False,
     ) -> None:
         """Update keyboard/touch manual control state and immediately transmit UDP in real-car manual mode."""
-        fwd, brk, lft, rgt = bool(forward), bool(brake), bool(left), bool(right)
+        fwd, rev, brk, lft, rgt = bool(forward), bool(reverse), bool(brake), bool(left), bool(right)
         immediate_actuator: CarActuator | None = None
         immediate_cmd: ControlCommand | None = None
 
         with self._lock:
             self._manual = ManualInputState(
                 forward=fwd,
+                reverse=rev,
                 brake=brk,
                 left=lft,
                 right=rgt,
@@ -1084,6 +1114,7 @@ class AppSessionManager:
             ):
                 raw_cmd = self._direct_real_manual_command(
                     forward=fwd,
+                    reverse=rev,
                     brake=brk,
                     left=lft,
                     right=rgt,
@@ -1181,13 +1212,13 @@ class AppSessionManager:
 
     # --- Internal Worker & Mode Loops ---
 
-    def _read_manual_flags(self) -> tuple[bool, bool, bool, bool]:
+    def _read_manual_flags(self) -> tuple[bool, bool, bool, bool, bool]:
         now = time.monotonic()
         with self._lock:
             m = self._manual
             if (now - m.updated_at) > self.manual_timeout_s:
-                return False, False, False, False
-            return m.forward, m.brake, m.left, m.right
+                return False, False, False, False, False
+            return m.forward, m.reverse, m.brake, m.left, m.right
 
     def _make_recording_dir(self, source_mode: str, custom_name: str) -> Path:
         safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in custom_name).strip("_")
@@ -1220,8 +1251,8 @@ class AppSessionManager:
 
     @staticmethod
     def _scale_auto_command(cmd: ControlCommand, auto_speed_pct: float) -> ControlCommand:
-        """Apply autonomous speed selector percentage (10..100%) while preserving full stops."""
-        if cmd.speed <= 0.0:
+        """Apply autonomous speed selector percentage (10..100%) while preserving full stops and direction."""
+        if abs(cmd.speed) <= 1e-6:
             return cmd
         return ControlCommand(wheel=cmd.wheel, speed=cmd.speed * (auto_speed_pct / 100.0))
 
@@ -1347,11 +1378,12 @@ class AppSessionManager:
                     if hasattr(controller, "notify_executed_command"):
                         controller.notify_executed_command(cmd)
                 else:
-                    fwd, brk, lft, rgt = self._read_manual_flags()
+                    fwd, rev, brk, lft, rgt = self._read_manual_flags()
                     manual_wheel, manual_speed = update_manual_controls(
                         manual_wheel,
                         manual_speed,
                         forward=fwd,
+                        reverse=rev,
                         brake=brk,
                         left=lft,
                         right=rgt,
@@ -1598,9 +1630,10 @@ class AppSessionManager:
                     if drive_mode == "autonomous":
                         raw_cmd = self._scale_auto_command(controller.compute(state, loop_dt), auto_speed_pct)
                     else:
-                        fwd, brk, lft, rgt = self._read_manual_flags()
+                        fwd, rev, brk, lft, rgt = self._read_manual_flags()
                         raw_cmd = self._direct_real_manual_command(
                             forward=fwd,
+                            reverse=rev,
                             brake=brk,
                             left=lft,
                             right=rgt,

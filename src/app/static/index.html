@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Autonomous Race — Control Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=49" />
+  <link rel="stylesheet" href="/static/styles.css?v=50" />
 </head>
 <body>
   <header class="topbar">
@@ -128,7 +128,7 @@
         <div class="card-header-row">
           <div>
             <h2>Manual Drive Controls</h2>
-            <p class="hint">Hold <strong>W/A/S/D</strong> or <strong>Arrow Keys</strong>, <strong>Space</strong> to brake — or hold buttons below</p>
+            <p class="hint">Hold <strong>W/S/A/D</strong> or <strong>Arrow Keys</strong> (<strong>S/Down</strong> = Reverse, <strong>Space</strong> = Brake) — or hold buttons below</p>
           </div>
           <div class="speed-slider-wrap">
             <label for="manualSpeedRange">Max Speed: <strong id="manualSpeedVal">60%</strong></label>
@@ -156,6 +156,13 @@
             <span class="dpad-arrow">&#9654;</span>
             <span class="dpad-sub">D / Right</span>
           </button>
+
+          <div class="dpad-spacer"></div>
+          <button class="dpad-btn dpad-reverse" data-key="reverse" type="button">
+            <span class="dpad-arrow">&#9660;</span>
+            <span class="dpad-sub">S / Rev</span>
+          </button>
+          <div class="dpad-spacer"></div>
         </div>
       </div>
     </section>
@@ -326,9 +333,9 @@
             <span class="toggle-title">Speed / Throttle Calibration</span>
             <strong class="auto-speed-val" id="calThrottleVal">134 (0x86)</strong>
           </div>
-          <p class="hint">Slider does not spin the motor. Click <strong>Pulse</strong> for a safe 0.25s burst (auto-stops). Set Min (barely moves) &amp; Max (safe top speed).</p>
+          <p class="hint">Slider does not spin the motor (&gt;128 Forward, &lt;128 Reverse). Click <strong>Pulse</strong> for a safe 0.25s burst (auto-stops).</p>
 
-          <input type="range" id="calThrottleRange" class="range-full mt-sm" min="128" max="200" step="1" value="134" />
+          <input type="range" id="calThrottleRange" class="range-full mt-sm" min="56" max="200" step="1" value="134" />
 
           <div class="cal-nudge-row mt-sm" id="throttleNudgeRow">
             <button class="preset-btn" data-nudge="-4" type="button">-4</button>
@@ -340,11 +347,21 @@
 
           <div class="cal-capture-row mt-sm">
             <button class="btn btn-xs btn-secondary" id="btnSetThrotMin" type="button">
-              Set Min (<span id="calThrotMinVal">134</span>)
+              Fwd Min (<span id="calThrotMinVal">134</span>)
             </button>
             <button class="btn btn-xs btn-secondary" id="btnCalStopThrottle" type="button">Stop</button>
             <button class="btn btn-xs btn-secondary" id="btnSetThrotMax" type="button">
-              Set Max (<span id="calThrotMaxVal">160</span>)
+              Fwd Max (<span id="calThrotMaxVal">160</span>)
+            </button>
+          </div>
+
+          <div class="cal-capture-row mt-sm">
+            <button class="btn btn-xs btn-secondary" id="btnSetThrotMaxRev" type="button">
+              Rev Max (<span id="calThrotMaxRevVal">92</span>)
+            </button>
+            <button class="btn btn-xs btn-secondary" id="btnCalResetStop" type="button">128</button>
+            <button class="btn btn-xs btn-secondary" id="btnSetThrotMinRev" type="button">
+              Rev Min (<span id="calThrotMinRevVal">122</span>)
             </button>
           </div>
 
@@ -484,7 +501,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=49"></script>
+  <script src="/static/app.js?v=50"></script>
 </body>
 </html>
 

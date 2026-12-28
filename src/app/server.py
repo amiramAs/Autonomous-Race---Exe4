@@ -65,6 +65,8 @@ class CarCalibrationSavePayload(BaseModel):
     invert_steering: bool = False
     throttle_min_forward: int | None = None
     throttle_max_forward: int | None = None
+    throttle_min_reverse: int | None = None
+    throttle_max_reverse: int | None = None
     invert_throttle: bool | None = None
     speed_scale: float | None = None
     weak_in_turns: bool | None = None
@@ -75,6 +77,7 @@ class ManualInputPayload(BaseModel):
     """Keyboard/touch manual driving control state."""
 
     forward: bool = False
+    reverse: bool = False
     brake: bool = False
     left: bool = False
     right: bool = False
@@ -141,6 +144,7 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
     async def manual_control(payload: ManualInputPayload) -> dict[str, bool]:
         session_manager.set_manual_input(
             forward=payload.forward,
+            reverse=payload.reverse,
             brake=payload.brake,
             left=payload.left,
             right=payload.right,
@@ -184,6 +188,8 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
                 invert_steering=payload.invert_steering,
                 throttle_min_forward=payload.throttle_min_forward,
                 throttle_max_forward=payload.throttle_max_forward,
+                throttle_min_reverse=payload.throttle_min_reverse,
+                throttle_max_reverse=payload.throttle_max_reverse,
                 invert_throttle=payload.invert_throttle,
                 speed_scale=payload.speed_scale,
                 weak_in_turns=payload.weak_in_turns,

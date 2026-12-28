@@ -10,7 +10,8 @@ import numpy as np
 WHEEL_MIN: float = 0.0
 WHEEL_CENTER: float = 50.0
 WHEEL_MAX: float = 100.0
-SPEED_MIN: float = 0.0
+SPEED_MIN: float = -100.0
+SPEED_STOP: float = 0.0
 SPEED_MAX: float = 100.0
 
 
@@ -68,11 +69,11 @@ class ControlCommand:
     """Normalized steering and throttle command.
 
     wheel: 0.0 (full left) .. 50.0 (straight) .. 100.0 (full right).
-    speed: 0.0 (stop) .. 100.0 (max forward).
+    speed: -100.0 (max reverse) .. 0.0 (stop) .. 100.0 (max forward).
     """
 
     wheel: float = WHEEL_CENTER
-    speed: float = SPEED_MIN
+    speed: float = SPEED_STOP
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "wheel", _clamp(self.wheel, WHEEL_MIN, WHEEL_MAX))
@@ -81,7 +82,7 @@ class ControlCommand:
     @classmethod
     def stop(cls) -> ControlCommand:
         """Return a safe neutral-steering full-stop command."""
-        return cls(wheel=WHEEL_CENTER, speed=SPEED_MIN)
+        return cls(wheel=WHEEL_CENTER, speed=SPEED_STOP)
 
 
 @dataclass(frozen=True)

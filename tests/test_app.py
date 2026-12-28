@@ -460,7 +460,21 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
         )
         assert bad_t.status_code == 400
 
-        # Save throttle bounds + speed_scale and reload
+        # Reject invalid reverse throttle bounds (max_reverse >= min_reverse)
+        bad_rev = client.post(
+            "/api/car/calibration/save",
+            json={
+                "preset_name": "bad_rev",
+                "steering_center": 128,
+                "steering_min": 64,
+                "steering_max": 192,
+                "throttle_min_reverse": 100,
+                "throttle_max_reverse": 115,
+            },
+        )
+        assert bad_rev.status_code == 400
+
+        # Save throttle bounds (forward + reverse) + speed_scale and reload
         save_t = client.post(
             "/api/car/calibration/save",
             json={
@@ -471,6 +485,8 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
                 "invert_steering": True,
                 "throttle_min_forward": 138,
                 "throttle_max_forward": 172,
+                "throttle_min_reverse": 120,
+                "throttle_max_reverse": 88,
                 "invert_throttle": True,
                 "speed_scale": 0.85,
                 "weak_in_turns": True,
@@ -480,9 +496,48 @@ def test_car_steering_calibration_endpoints_and_named_presets(tmp_path: Path) ->
         reloaded_t = client.get("/api/car/calibration").json()["calibration"]
         assert reloaded_t["throttle_min_forward"] == 138
         assert reloaded_t["throttle_max_forward"] == 172
+        assert reloaded_t["throttle_min_reverse"] == 120
+        assert reloaded_t["throttle_max_reverse"] == 88
         assert reloaded_t["invert_throttle"] is True
         assert reloaded_t["speed_scale"] == pytest.approx(0.85)
         assert reloaded_t["weak_in_turns"] is True
+
+
+def test_real_car_manual_reverse_via_api(tmp_path: Path) -> None:
+    fake_source = _FakeVideoSource(max_frames=None, fps=30.0)
+    mock_actuator = _MockActuator()
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=lambda _cal: fake_source,
+        real_actuator_factory=lambda _cal, _dry: mock_actuator,
+        wifi_ssid_provider=lambda: None,
+    )
+    app = create_app(mgr)
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/start",
+            json={
+                "source_mode": "real",
+                "drive_mode": "manual",
+                "manual_target_speed": 55.0,
+                "record_enabled": False,
+                "auto_delay_calibration": False,
+            },
+        )
+        assert res.status_code == 200
+        assert _wait_until(lambda: len(mock_actuator.commands) >= 1, timeout=2.0)
+
+        rev_res = client.post("/api/manual", json={"reverse": True, "right": True})
+        assert rev_res.status_code == 200
+        assert _wait_until(
+            lambda: any(c.speed < -10.0 and c.wheel > 55.0 for c in mock_actuator.commands),
+            timeout=2.0,
+        )
+
+        # Simultaneous forward + reverse safely commands 0 speed
+        both_res = client.post("/api/manual", json={"forward": True, "reverse": True})
+        assert both_res.status_code == 200
+        assert _wait_until(lambda: mock_actuator.commands[-1].speed == pytest.approx(0.0), timeout=1.0)
 
 
 def test_missing_video_file_reports_clean_error() -> None:

@@ -84,8 +84,8 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 ### Phase 2A — Single-Car 10-Gate ArUco Racing (Sim + Physical Car)
 
 #### M6 — Reverse Driving & Control Contract Extension
-- [ ] **6.1** Extend `ControlCommand.speed` to `[-100, 100]` (`src/core/models.py`), add reverse kinematics to `src/simulator/physics.py`, and add reverse throttle byte mapping (`< 0x80`, `throttle_min_reverse` / `throttle_max_reverse`) in `src/car/protocol.py` and `src/car/calibration.py`.
-- [ ] **6.2** Enable reverse driving (`S`/`Down` & touch D-pad) in manual simulator driving, the Unified Web Control Center (`src/app/`), and live car calibration (`src/car/calibrate.py`), with unit and physics tests.
+- [x] **6.1** Extend `ControlCommand.speed` to `[-100, 100]` (`src/core/models.py`), add reverse kinematics to `src/simulator/physics.py`, and add reverse throttle byte mapping (`< 0x80`, `throttle_min_reverse` / `throttle_max_reverse`) in `src/car/protocol.py` and `src/car/calibration.py`.
+- [x] **6.2** Enable reverse driving (`S`/`Down` & touch D-pad) in manual simulator driving, the Unified Web Control Center (`src/app/`), and live car calibration (`src/car/calibrate.py`), with unit and physics tests.
 
 #### M7 — Physical Gate Standard & Printable ArUco Generator
 - [ ] **7.1** Define the 10-gate physical & marker spec (`2×2 m` arena, `~20–24 cm` inner opening width × `~14–16 cm` height, cardboard/foamboard slot-fit design, `DICT_4X4_50` unique ArUco IDs per gate on front & back pillars + upper lintel, Gate 1 traffic-light mount, Gate 10 checkered finish flags).

@@ -23,6 +23,8 @@ throttle:
   stop: 128
   min_forward: 133
   max_forward: 173
+  min_reverse: 122
+  max_reverse: 92
   invert: false
   speed_scale: 1.0
   weak_in_turns: false

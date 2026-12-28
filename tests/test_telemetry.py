@@ -68,6 +68,10 @@ def test_overlay_renders_valid_and_rejected_without_mutating_input(shape: tuple[
     bad_out = renderer.render(frame, LaneState.invalid("black_frame"), ControlCommand.stop())
     assert bad_out.shape == shape
 
+    # Reverse command renders cleanly without raising
+    rev_out = renderer.render(frame, valid_state, ControlCommand(wheel=35.0, speed=-60.0), mode="SIM / MANUAL")
+    assert rev_out.shape == shape
+
 
 def test_overlay_single_centerline_point() -> None:
     renderer = OverlayRenderer()

@@ -10,6 +10,7 @@ import pytest
 from src.core import (
     SPEED_MAX,
     SPEED_MIN,
+    SPEED_STOP,
     WHEEL_CENTER,
     WHEEL_MAX,
     WHEEL_MIN,
@@ -62,13 +63,16 @@ class _DummyActuator(CarActuator):
 
 
 def test_control_command_clamps_out_of_range_values() -> None:
-    cmd_low = ControlCommand(wheel=-25.0, speed=-10.0)
+    cmd_low = ControlCommand(wheel=-25.0, speed=-150.0)
     assert cmd_low.wheel == WHEEL_MIN
-    assert cmd_low.speed == SPEED_MIN
+    assert cmd_low.speed == SPEED_MIN == -100.0
+
+    cmd_rev = ControlCommand(wheel=50.0, speed=-45.0)
+    assert cmd_rev.speed == -45.0
 
     cmd_high = ControlCommand(wheel=150.0, speed=120.0)
     assert cmd_high.wheel == WHEEL_MAX
-    assert cmd_high.speed == SPEED_MAX
+    assert cmd_high.speed == SPEED_MAX == 100.0
 
 
 @pytest.mark.parametrize("bad_value", [math.nan, math.inf, -math.inf])
@@ -82,7 +86,7 @@ def test_control_command_rejects_non_finite_values(bad_value: float) -> None:
 def test_control_command_stop_helper() -> None:
     stop_cmd = ControlCommand.stop()
     assert stop_cmd.wheel == WHEEL_CENTER
-    assert stop_cmd.speed == SPEED_MIN
+    assert stop_cmd.speed == SPEED_STOP == 0.0
 
 
 def test_frame_dimensions_and_metadata() -> None:

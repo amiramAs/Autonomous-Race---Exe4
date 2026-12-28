@@ -21,16 +21,18 @@ class CarCalibration:
     wifi_ssid: str = ""
 
     def scale_command(self, command: ControlCommand, *, apply_turn_boost: bool = True) -> ControlCommand:
-        """Apply per-car speed_scale and optional weak-in-turns drag boost without changing core autonomy."""
-        if command.speed <= 0.0:
+        """Apply per-car speed_scale and optional weak-in-turns drag boost for forward or reverse."""
+        if abs(command.speed) <= 1e-6:
             return command
-        speed = command.speed
+        sign = 1.0 if command.speed >= 0.0 else -1.0
+        mag = abs(command.speed)
         if self.weak_in_turns and apply_turn_boost:
             # Compensate heavy front-wheel scrub friction / servo voltage sag on worn cars
             # so full-lock turns keep rolling (~55-60% instead of stalling at ~25%).
             steer_effort = min(1.0, abs(command.wheel - WHEEL_CENTER) / 50.0)
-            speed = min(100.0, speed * (1.0 + 1.20 * steer_effort))
-        return ControlCommand(wheel=command.wheel, speed=min(100.0, speed * self.speed_scale))
+            mag = min(100.0, mag * (1.0 + 1.20 * steer_effort))
+        scaled_mag = min(100.0, mag * self.speed_scale)
+        return ControlCommand(wheel=command.wheel, speed=sign * scaled_mag)
 
 
 def load_car_calibration(path: str | Path) -> CarCalibration:
@@ -44,6 +46,7 @@ def load_car_calibration(path: str | Path) -> CarCalibration:
     steer = data.get("steering", {})
     throt = data.get("throttle", {})
 
+    throttle_stop = int(throt.get("stop", 128))
     car_ip = str(net.get("car_ip", "172.16.11.1"))
     protocol = CarProtocolConfig(
         car_ip=car_ip,
@@ -58,9 +61,11 @@ def load_car_calibration(path: str | Path) -> CarCalibration:
         steering_min=int(steer.get("min", 64)),
         steering_max=int(steer.get("max", 192)),
         invert_steering=bool(steer.get("invert", False)),
-        throttle_stop=int(throt.get("stop", 128)),
+        throttle_stop=throttle_stop,
         throttle_min_forward=int(throt.get("min_forward", 134)),
         throttle_max_forward=int(throt.get("max_forward", 160)),
+        throttle_min_reverse=int(throt.get("min_reverse", max(0, throttle_stop - 6))),
+        throttle_max_reverse=int(throt.get("max_reverse", max(0, throttle_stop - 36))),
         invert_throttle=bool(throt.get("invert", False)),
         heartbeat_hz=float(proto.get("heartbeat_hz", 20.0)),
         stop_burst_count=int(proto.get("stop_burst_count", 3)),
@@ -102,6 +107,8 @@ def save_car_calibration(path: str | Path, calibration: CarCalibration) -> None:
             "stop": p.throttle_stop,
             "min_forward": p.throttle_min_forward,
             "max_forward": p.throttle_max_forward,
+            "min_reverse": p.throttle_min_reverse,
+            "max_reverse": p.throttle_max_reverse,
             "invert": p.invert_throttle,
             "speed_scale": round(calibration.speed_scale, 3),
             "weak_in_turns": bool(calibration.weak_in_turns),

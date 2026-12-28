@@ -799,20 +799,26 @@ class OverlayRenderer:
         thick = max(1, int(round(1.1 * scale)))
         thick_b = max(1, int(round(1.5 * scale)))
 
-        if speed <= 0.5:
+        is_reverse = speed < -0.5
+        abs_speed = abs(speed)
+
+        if abs_speed <= 0.5:
             val_col = (145, 155, 172)
-        elif speed < 45.0:
+        elif is_reverse:
+            val_col = (245, 130, 255)  # Bright violet-magenta for reverse gear
+        elif abs_speed < 45.0:
             val_col = (95, 235, 85)
-        elif speed < 70.0:
+        elif abs_speed < 70.0:
             val_col = (240, 225, 55)
-        elif speed < 85.0:
+        elif abs_speed < 85.0:
             val_col = (35, 195, 255)
         else:
             val_col = (60, 80, 255)
 
         lbl_y = row_top + int(round(16 * scale))
-        cv2.putText(canvas, "THROTTLE", (x1, lbl_y), font, font_xs, (155, 168, 188), thick, cv2.LINE_AA)
-        spd_txt = f"{speed:4.1f}%"
+        gauge_lbl = "REVERSE" if is_reverse else "THROTTLE"
+        cv2.putText(canvas, gauge_lbl, (x1, lbl_y), font, font_xs, val_col if is_reverse else (155, 168, 188), thick, cv2.LINE_AA)
+        spd_txt = f"{speed:+5.1f}%" if is_reverse else f"{speed:4.1f}%"
         (sw, _), _ = cv2.getTextSize(spd_txt, font, font_val, thick_b)
         cv2.putText(canvas, spd_txt, (max(x1 + int(round(68 * scale)), x2 - sw), lbl_y), font, font_val, val_col, thick_b, cv2.LINE_AA)
 
@@ -826,8 +832,8 @@ class OverlayRenderer:
         usable_w = max(20.0, (x2 - x1) - skew - seg_gap * (n_segs - 1))
         seg_w = usable_w / n_segs
 
-        spd_frac = max(0.0, min(1.0, speed / 100.0))
-        lit_count = int(math.ceil(spd_frac * n_segs - 1e-6)) if speed > 0.5 else 0
+        spd_frac = max(0.0, min(1.0, abs_speed / 100.0))
+        lit_count = int(math.ceil(spd_frac * n_segs - 1e-6)) if abs_speed > 0.5 else 0
         unlit_bgr = (34, 38, 48)
 
         for i in range(n_segs):
@@ -838,7 +844,9 @@ class OverlayRenderer:
             t_ramp = i / float(max(1, n_segs - 1))
             sy1 = bar_y_top_max - t_ramp * (bar_y_top_max - bar_y_top_min)
 
-            if frac <= 0.42:
+            if is_reverse:
+                seg_col = (245, 130, 255) if frac <= 0.70 else (180, 75, 255)
+            elif frac <= 0.42:
                 seg_col = (95, 235, 80)  # Neon green
             elif frac <= 0.68:
                 seg_col = (235, 225, 55)  # Electric cyan-lime

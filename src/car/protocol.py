@@ -29,10 +29,12 @@ class CarProtocolConfig:
     steering_max: int = 0xC0
     invert_steering: bool = False
 
-    # Throttle byte range (0x80 = motor off; >0x80 forward by default)
+    # Throttle byte range (0x80 = motor off; >0x80 forward, <0x80 reverse by default)
     throttle_stop: int = 0x80
-    throttle_min_forward: int = 0x86  # Lowest byte that overcomes static motor deadzone
+    throttle_min_forward: int = 0x86  # Lowest byte that overcomes static forward deadzone
     throttle_max_forward: int = 0xA4  # Safe upper forward speed cap (tunable in M4.2)
+    throttle_min_reverse: int = 0x7A  # Highest byte (<0x80) that overcomes static reverse deadzone
+    throttle_max_reverse: int = 0x5C  # Generic 100% reverse byte (<0x80, tunable per car in M6)
     invert_throttle: bool = False
 
     heartbeat_hz: float = 20.0
@@ -44,7 +46,7 @@ def _clamp_byte(value: int, low: int = 0, high: int = 255) -> int:
 
 
 def command_to_bytes(command: ControlCommand, cfg: CarProtocolConfig | None = None) -> tuple[int, int]:
-    """Convert normalized ControlCommand(wheel: 0..100, speed: 0..100) into (steering_byte, throttle_byte)."""
+    """Convert normalized ControlCommand(wheel: 0..100, speed: -100..100) into (steering_byte, throttle_byte)."""
     c = cfg or CarProtocolConfig()
 
     # Map wheel in [0, 100] -> [-1.0, +1.0] around WHEEL_CENTER (50.0)
@@ -58,10 +60,10 @@ def command_to_bytes(command: ControlCommand, cfg: CarProtocolConfig | None = No
         steer_byte = int(round(c.steering_center + steer_norm * (c.steering_center - c.steering_min)))
     steer_byte = _clamp_byte(steer_byte, min(c.steering_min, c.steering_max), max(c.steering_min, c.steering_max))
 
-    # Map speed in [0, 100]: 0 -> exact stop; >0 -> linear across [min_forward, max_forward]
-    if command.speed <= 0.5:
+    # Map speed in [-100, 100]: |speed| <= 0.5 -> exact stop; >0 forward; <0 reverse
+    if abs(command.speed) <= 0.5:
         throttle_byte = c.throttle_stop
-    else:
+    elif command.speed > 0.0:
         frac = command.speed / 100.0
         if not c.invert_throttle:
             raw_t = c.throttle_min_forward + frac * (c.throttle_max_forward - c.throttle_min_forward)
@@ -71,6 +73,17 @@ def command_to_bytes(command: ControlCommand, cfg: CarProtocolConfig | None = No
             delta_min = c.throttle_min_forward - c.throttle_stop
             delta_max = c.throttle_max_forward - c.throttle_stop
             raw_t = c.throttle_stop - (delta_min + frac * (delta_max - delta_min))
+            throttle_byte = _clamp_byte(int(round(raw_t)), 0, 255)
+    else:
+        frac = abs(command.speed) / 100.0
+        if not c.invert_throttle:
+            raw_t = c.throttle_min_reverse + frac * (c.throttle_max_reverse - c.throttle_min_reverse)
+            throttle_byte = _clamp_byte(int(round(raw_t)), 0, 255)
+        else:
+            # Inverted firmware where higher bytes drive reverse
+            delta_min = c.throttle_stop - c.throttle_min_reverse
+            delta_max = c.throttle_stop - c.throttle_max_reverse
+            raw_t = c.throttle_stop + (delta_min + frac * (delta_max - delta_min))
             throttle_byte = _clamp_byte(int(round(raw_t)), 0, 255)
 
     return steer_byte, throttle_byte

@@ -74,6 +74,7 @@ def update_manual_controls(
     left: bool,
     right: bool,
     dt: float,
+    reverse: bool = False,
     throttle_rate: float = 180.0,
     steer_rate: float = 140.0,
     return_rate: float = 240.0,
@@ -81,7 +82,8 @@ def update_manual_controls(
 ) -> tuple[float, float]:
     """Update manual (wheel, speed) with smooth hold-to-drive and automatic return to neutral.
 
-    - Holding forward ramps speed toward target_speed; releasing returns speed to 0%.
+    - Holding forward ramps speed toward +target_speed; holding reverse ramps toward -target_speed.
+    - Releasing throttle smoothly returns speed toward 0% from either direction.
     - Holding brake immediately zeros speed.
     - Holding left/right steers smoothly; releasing both returns steering smoothly to 50% (center).
     """
@@ -89,13 +91,22 @@ def update_manual_controls(
 
     if brake:
         speed = 0.0
-    elif forward:
+    elif forward and not reverse:
         if speed < target_speed:
             speed = min(target_speed, speed + throttle_rate * dt)
         else:
             speed = max(target_speed, speed - return_rate * dt)
+    elif reverse and not forward:
+        neg_target = -target_speed
+        if speed > neg_target:
+            speed = max(neg_target, speed - throttle_rate * dt)
+        else:
+            speed = min(neg_target, speed + return_rate * dt)
     else:
-        speed = max(0.0, speed - return_rate * dt)
+        if speed > 0.0:
+            speed = max(0.0, speed - return_rate * dt)
+        elif speed < 0.0:
+            speed = min(0.0, speed + return_rate * dt)
 
     steer_dir = int(right) - int(left)  # -1 left, 0 release/both, +1 right
     if steer_dir < 0:
@@ -171,7 +182,7 @@ def _compose_crisp_hud(
 
     # Full-width bottom keybind hint bar
     help_txt = (
-        "Hold W/Up: Gas  |  Hold A/D or Left/Right: Steer  |  +/- or 1-9,0: Set Speed  |  "
+        "Hold W/Up: Gas  |  S/Down: Reverse  |  A/D or Left/Right: Steer  |  +/- or 1-9,0: Speed  |  "
         "Space: Brake  |  T: Theme  |  R: Reset  |  Q/Esc: Quit"
     )
     cv2.putText(
@@ -217,7 +228,8 @@ def run_manual_simulator(
 
             focused = _is_window_focused(WINDOW_NAME)
             forward = focused and (_win_key_down(_VK_W) or _win_key_down(_VK_UP))
-            brake = focused and (_win_key_down(_VK_S) or _win_key_down(_VK_DOWN) or _win_key_down(_VK_SPACE))
+            reverse = focused and (_win_key_down(_VK_S) or _win_key_down(_VK_DOWN))
+            brake = focused and _win_key_down(_VK_SPACE)
             left = focused and (_win_key_down(_VK_A) or _win_key_down(_VK_LEFT))
             right = focused and (_win_key_down(_VK_D) or _win_key_down(_VK_RIGHT))
 
@@ -225,6 +237,7 @@ def run_manual_simulator(
                 wheel,
                 speed,
                 forward=forward,
+                reverse=reverse,
                 brake=brake,
                 left=left,
                 right=right,

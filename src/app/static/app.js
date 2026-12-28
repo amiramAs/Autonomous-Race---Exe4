@@ -6,7 +6,7 @@
   const state = {
     options: { tracks: [], themes: [], videos: [], car_presets: [], calibration: {} },
     status: null,
-    manual: { forward: false, brake: false, left: false, right: false },
+    manual: { forward: false, reverse: false, brake: false, left: false, right: false },
     manualTimer: null,
     calDraft: { testByte: 128, center: 128, min: 64, max: 192, invert: false },
     overheadPreviewCollapsed: false,
@@ -115,6 +115,8 @@
     const tStop = Number(cal.throttle_stop ?? 128);
     const tMin = Number(cal.throttle_min_forward ?? 134);
     const tMax = Number(cal.throttle_max_forward ?? 160);
+    const tMinRev = Number(cal.throttle_min_reverse ?? 122);
+    const tMaxRev = Number(cal.throttle_max_reverse ?? 92);
     const tInvert = Boolean(cal.invert_throttle);
     const scalePct = Math.round(Number(cal.speed_scale ?? 1.0) * 100);
     const weakInTurns = Boolean(cal.weak_in_turns);
@@ -129,6 +131,8 @@
       tTestByte: tMin,
       tMin,
       tMax,
+      tMinRev,
+      tMaxRev,
       tInvert,
       scalePct,
       weakInTurns,
@@ -153,6 +157,8 @@
     $("calThrottleVal").textContent = `${d.tTestByte} (0x${tHex})`;
     $("calThrotMinVal").textContent = String(d.tMin);
     $("calThrotMaxVal").textContent = String(d.tMax);
+    $("calThrotMinRevVal").textContent = String(d.tMinRev);
+    $("calThrotMaxRevVal").textContent = String(d.tMaxRev);
     $("calInvertThrottle").checked = Boolean(d.tInvert);
     $("calSpeedScaleRange").value = String(d.scalePct);
     $("calSpeedScaleVal").textContent = `${d.scalePct}%`;
@@ -174,7 +180,7 @@
       wifiLine,
       `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
       `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
-      `Speed  : min=${d.tMin} | max=${d.tMax} | scale=${d.scalePct}%${d.weakInTurns ? " | TURN-BOOST" : ""}${d.tInvert ? " (INV)" : ""}`,
+      `Speed  : fwd=${d.tMin}..${d.tMax} | rev=${d.tMinRev}..${d.tMaxRev} | scale=${d.scalePct}%${d.weakInTurns ? " | TURN-BOOST" : ""}${d.tInvert ? " (INV)" : ""}`,
     ].join("<br>");
   }
 
@@ -374,10 +380,12 @@
     $("telWheelFill").style.left = `${fillLeft}%`;
     $("telWheelFill").style.width = `${fillWidth}%`;
 
+    const revTag = speed < -0.5 ? " REV" : "";
     $("telSpeedText").textContent = tel.speed_mps != null
-      ? `${speed.toFixed(1)}% (${tel.speed_mps.toFixed(2)} m/s)`
-      : `${speed.toFixed(1)}%`;
-    $("telSpeedFill").style.width = `${speed}%`;
+      ? `${speed.toFixed(1)}%${revTag} (${tel.speed_mps.toFixed(2)} m/s)`
+      : `${speed.toFixed(1)}%${revTag}`;
+    $("telSpeedFill").style.width = `${Math.min(100, Math.abs(speed))}%`;
+    $("telSpeedFill").classList.toggle("reverse", speed < -0.5);
 
     // Telemetry metrics
     const fStatus = $("telFrameStatus");
@@ -635,7 +643,7 @@
 
   function anyManualPressed() {
     const m = state.manual;
-    return m.forward || m.brake || m.left || m.right;
+    return m.forward || m.reverse || m.brake || m.left || m.right;
   }
 
   function syncDpadVisuals() {
@@ -679,7 +687,7 @@
 
   function releaseAllManualKeys() {
     const hadAny = anyManualPressed();
-    state.manual = { forward: false, brake: false, left: false, right: false };
+    state.manual = { forward: false, reverse: false, brake: false, left: false, right: false };
     syncDpadVisuals();
     ensureManualHeartbeat();
     if (hadAny) sendManualNow();
@@ -688,8 +696,8 @@
   const KEY_MAP = {
     KeyW: "forward",
     ArrowUp: "forward",
-    KeyS: "brake",
-    ArrowDown: "brake",
+    KeyS: "reverse",
+    ArrowDown: "reverse",
     Space: "brake",
     KeyA: "left",
     ArrowLeft: "left",
@@ -851,13 +859,13 @@
     });
 
     $("calThrottleRange").addEventListener("input", (e) => {
-      state.calDraft.tTestByte = Math.max(128, Math.min(200, Number(e.target.value)));
+      state.calDraft.tTestByte = Math.max(56, Math.min(200, Number(e.target.value)));
       renderCalibrationDraft();
     });
 
     document.querySelectorAll("#throttleNudgeRow [data-nudge]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.calDraft.tTestByte = Math.max(128, Math.min(200, state.calDraft.tTestByte + Number(btn.dataset.nudge)));
+        state.calDraft.tTestByte = Math.max(56, Math.min(200, state.calDraft.tTestByte + Number(btn.dataset.nudge)));
         renderCalibrationDraft();
       });
     });
@@ -870,6 +878,11 @@
       sendThrottlePulse(state.calDraft.tStop, 0.05);
     });
 
+    $("btnCalResetStop").addEventListener("click", () => {
+      state.calDraft.tTestByte = state.calDraft.tStop;
+      renderCalibrationDraft();
+    });
+
     $("btnSetThrotMin").addEventListener("click", () => {
       state.calDraft.tMin = state.calDraft.tTestByte;
       renderCalibrationDraft();
@@ -877,6 +890,16 @@
 
     $("btnSetThrotMax").addEventListener("click", () => {
       state.calDraft.tMax = state.calDraft.tTestByte;
+      renderCalibrationDraft();
+    });
+
+    $("btnSetThrotMinRev").addEventListener("click", () => {
+      state.calDraft.tMinRev = state.calDraft.tTestByte;
+      renderCalibrationDraft();
+    });
+
+    $("btnSetThrotMaxRev").addEventListener("click", () => {
+      state.calDraft.tMaxRev = state.calDraft.tTestByte;
       renderCalibrationDraft();
     });
 
@@ -906,6 +929,8 @@
           invert_steering: state.calDraft.invert,
           throttle_min_forward: state.calDraft.tMin,
           throttle_max_forward: state.calDraft.tMax,
+          throttle_min_reverse: state.calDraft.tMinRev,
+          throttle_max_reverse: state.calDraft.tMaxRev,
           invert_throttle: state.calDraft.tInvert,
           speed_scale: state.calDraft.scalePct / 100.0,
           weak_in_turns: state.calDraft.weakInTurns,

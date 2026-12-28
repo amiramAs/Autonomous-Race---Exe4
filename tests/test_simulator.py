@@ -258,6 +258,49 @@ def test_manual_controls_return_to_zero_and_center_on_release() -> None:
     )
     assert speed == pytest.approx(0.0)
 
+    # Reverse ramps smoothly to -target_speed, returns to 0 on release, and zeroes on brake
+    wheel, speed = 50.0, 0.0
+    for _ in range(12):
+        wheel, speed = update_manual_controls(
+            wheel, speed, forward=False, reverse=True, brake=False, left=True, right=False, dt=0.04, target_speed=50.0
+        )
+    assert speed == pytest.approx(-50.0)
+    assert wheel < 20.0
+
+    for _ in range(15):
+        wheel, speed = update_manual_controls(
+            wheel, speed, forward=False, reverse=False, brake=False, left=False, right=False, dt=0.04, target_speed=50.0
+        )
+    assert speed == pytest.approx(0.0)
+    assert wheel == pytest.approx(50.0)
+
+    _, braked = update_manual_controls(
+        50.0, -60.0, forward=False, reverse=True, brake=True, left=False, right=False, dt=0.04, target_speed=60.0
+    )
+    assert braked == pytest.approx(0.0)
+
+
+def test_car_physics_reverse_motion_and_steering() -> None:
+    cfg = CarPhysicsConfig(command_latency_steps=0, max_reverse_speed_mps=0.65)
+    phys = CarPhysics(cfg)
+    phys.reset(x=1.0, y=1.0, heading=0.0)
+
+    # Straight reverse moves car backward (-x) without turning
+    for _ in range(25):
+        state = phys.step(ControlCommand(wheel=50.0, speed=-100.0), dt=0.04)
+    assert state.speed_mps < -0.5
+    assert state.speed_mps >= -cfg.max_reverse_speed_mps - 1e-6
+    assert state.x < 0.7
+    assert state.heading == pytest.approx(0.0, abs=1e-4)
+
+    # Steering right (wheel=100) while reversing turns nose left (negative yaw_rate)
+    phys.reset(x=1.0, y=1.0, heading=0.0)
+    for _ in range(15):
+        state = phys.step(ControlCommand(wheel=100.0, speed=-80.0), dt=0.04)
+    assert state.speed_mps < 0.0
+    assert state.yaw_rate_rps < 0.0
+    assert state.heading < 0.0
+
 
 @pytest.mark.parametrize("track_path", ALL_TRACKS)
 def test_world_scenery_props_stay_clear_of_road_and_randomize(track_path: Path) -> None:

@@ -60,7 +60,7 @@ def _render_calibration_panel(
         f"Target: {p.car_ip}:{p.control_port}  |  RTSP: {p.rtsp_url}",
         f"LIVE BYTES  ->  Steer: {steer_byte:3d} (0x{steer_byte:02X})   Throttle: {throttle_byte:3d} (0x{throttle_byte:02X})",
         f"STEERING    ->  center={p.steering_center} (0x{p.steering_center:02X})  min={p.steering_min}  max={p.steering_max}  invert={p.invert_steering}",
-        f"THROTTLE    ->  stop={p.throttle_stop}  min_fwd={p.throttle_min_forward} (0x{p.throttle_min_forward:02X})  max_fwd={p.throttle_max_forward} (0x{p.throttle_max_forward:02X})  invert={p.invert_throttle}  scale={cal.speed_scale:.2f}",
+        f"THROTTLE    ->  stop={p.throttle_stop}  fwd=[{p.throttle_min_forward}..{p.throttle_max_forward}]  rev=[{p.throttle_min_reverse}..{p.throttle_max_reverse}]  inv={p.invert_throttle}  scale={cal.speed_scale:.2f}",
         f"STATUS: {status_msg}",
     ]
     colors = [(200, 205, 215), (0, 255, 255), (120, 235, 150), (120, 210, 255), (255, 220, 100)]
@@ -73,7 +73,7 @@ def _render_calibration_panel(
     bot_bg = np.full_like(bot_roi, (18, 20, 26))
     cv2.addWeighted(bot_bg, 0.85, bot_roi, 0.15, 0.0, dst=bot_roi)
     help1 = "A/D: Steer -/+4  |  1/2: Set Min/Max Steer  |  [/]: Trim Center  |  C: Center  |  I: Invert Steer  |  SPACE: STOP"
-    help2 = "W/S: Throttle +/-1  |  M: Set Min Fwd  |  X: Set Max Fwd  |  F: Invert Throttle  |  K: SAVE YAML  |  Q: Quit"
+    help2 = "W/S: Throt +/-1 | M/X: Min/Max Fwd | N/V: Min/Max Rev | F: Inv Throt | K: SAVE | Q: Quit"
     cv2.putText(canvas, help1, (14, h - 34), font, 0.46, (220, 220, 225), 1, cv2.LINE_AA)
     cv2.putText(canvas, help2, (14, h - 12), font, 0.46, (220, 220, 225), 1, cv2.LINE_AA)
     return canvas
@@ -189,6 +189,14 @@ def run_calibration(
                     cal = replace(cal, protocol=replace(cal.protocol, throttle_max_forward=throttle_byte))
                     actuator.config = cal.protocol
                     status_msg = f"Set throttle_max_forward = {throttle_byte} (0x{throttle_byte:02X})"
+                elif key in (ord("n"), ord("N")):
+                    cal = replace(cal, protocol=replace(cal.protocol, throttle_min_reverse=throttle_byte))
+                    actuator.config = cal.protocol
+                    status_msg = f"Set throttle_min_reverse = {throttle_byte} (0x{throttle_byte:02X})"
+                elif key in (ord("v"), ord("V")):
+                    cal = replace(cal, protocol=replace(cal.protocol, throttle_max_reverse=throttle_byte))
+                    actuator.config = cal.protocol
+                    status_msg = f"Set throttle_max_reverse = {throttle_byte} (0x{throttle_byte:02X})"
                 elif key in (ord("f"), ord("F")):
                     cal = replace(cal, protocol=replace(cal.protocol, invert_throttle=not cal.protocol.invert_throttle))
                     actuator.config = cal.protocol
