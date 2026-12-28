@@ -160,7 +160,7 @@ def test_sequential_gate_pass_false_start_and_reverse_rejection() -> None:
     )
 
     # Crossing Gate 1 on RED flags false_start=True and advances target_gate -> 2
-    for _ in range(30):
+    for _ in range(50):
         _, gt = sim.step(ControlCommand(wheel=50.0, speed=70.0))
         if gt.gates_passed >= 1:
             break
@@ -172,7 +172,7 @@ def test_sequential_gate_pass_false_start_and_reverse_rejection() -> None:
     # Reset with GREEN -> clean pass has false_start=False
     sim.set_traffic_light_mode("green")
     sim.reset()
-    for _ in range(30):
+    for _ in range(50):
         _, gt = sim.step(ControlCommand(wheel=50.0, speed=70.0))
         if gt.gates_passed >= 1:
             break

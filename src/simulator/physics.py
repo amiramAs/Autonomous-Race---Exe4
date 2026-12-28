@@ -17,8 +17,8 @@ class CarPhysicsConfig:
     car_width_m: float = 0.03       # 3.0 cm measured body width
     car_length_m: float = 0.065     # 6.5 cm measured body length
     wheelbase_m: float = 0.04       # 4.0 cm measured wheelbase
-    max_speed_mps: float = 0.85     # Healthy car speed (measured 0.66-0.79 m/s @ 60%, 0.35-0.50 m/s @ 15-30%)
-    max_reverse_speed_mps: float = 0.65  # Generic max reverse speed (slower than forward for stable maneuvering)
+    max_speed_mps: float = 0.50     # Realistic physical RC car top speed on tabletop (~0.45-0.55 m/s at 100%)
+    max_reverse_speed_mps: float = 0.38  # Generic max reverse speed (slower than forward for stable maneuvering)
     max_steer_deg: float = 21.5     # Healthy steering lock (measured R_p25=9.4-11.5cm, R_med=13.4cm -> ~10.1cm min)
     throttle_tau_s: float = 0.11    # Crisp healthy motor response
     steer_tau_s: float = 0.06       # Crisp healthy steering servo

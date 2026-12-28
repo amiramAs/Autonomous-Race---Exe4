@@ -38,11 +38,11 @@ class GateControllerConfig:
     wait_for_traffic_light: bool = True
     no_anchor_release_s: float = 2.0        # If no #60 anchor is ever seen, release after 2s (no-phone runs)
 
-    # Forward approach & steering
-    cruise_speed_pct: float = 46.0          # Smooth controlled speed in 2x2 m (~0.39 m/s)
-    align_speed_pct: float = 32.0           # Gentler speed on tight turns / final gate entry
-    commit_speed_pct: float = 38.0          # Straight pass-through speed under arch
-    reverse_speed_pct: float = 36.0         # Controlled reverse arc speed during SEARCH_REVERSE
+    # Forward approach & steering (scaled for realistic 0.50 m/s forward / 0.38 m/s reverse car physics)
+    cruise_speed_pct: float = 75.0          # Smooth controlled speed in 2x2 m (~0.38 m/s)
+    align_speed_pct: float = 54.0           # Gentler speed on tight turns / final gate entry (~0.27 m/s)
+    commit_speed_pct: float = 65.0          # Straight pass-through speed under arch (~0.32 m/s)
+    reverse_speed_pct: float = 60.0         # Controlled reverse arc speed during SEARCH_REVERSE (~0.23 m/s)
     steer_gain: float = 1.15                # Proportional pure-pursuit gain
     steer_smooth_alpha: float = 0.55        # Mild command smoothing to prevent servo jitter
     delay_compensation_s: float = 0.24      # Matches ~240 ms physical/simulated loop latency

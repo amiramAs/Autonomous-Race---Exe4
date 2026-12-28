@@ -197,7 +197,7 @@ def run_manual_simulator(
     fps: float = 25.0,
     blur: float = 0.0,
     target_speed: float = 60.0,
-    max_speed_mps: float = 0.85,
+    max_speed_mps: float = 0.50,
     max_steer_deg: float = 21.5,
     display_height: int = 450,
 ) -> None:
@@ -297,7 +297,7 @@ def main() -> None:
     parser.add_argument("--theme", choices=SUPPORTED_THEMES, default="dark_mat", help="Visual track surface theme.")
     parser.add_argument("--fps", type=float, default=25.0, help="Simulation frame rate.")
     parser.add_argument("--speed", type=float, default=60.0, help="Target manual drive speed %% (10..100).")
-    parser.add_argument("--max-speed", type=float, default=0.85, help="Car physical max speed in m/s (at 100%%).")
+    parser.add_argument("--max-speed", type=float, default=0.50, help="Car physical max speed in m/s (at 100%%).")
     parser.add_argument("--max-steer", type=float, default=21.5, help="Car max front wheel steering angle in degrees.")
     parser.add_argument("--blur", type=float, default=0.0, help="Motion blur scale (e.g. 2.5 for realistic turn blur).")
     parser.add_argument("--height", type=int, default=450, help="Native viewport height in pixels (crisp 1:1 DPI).")

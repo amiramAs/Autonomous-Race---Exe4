@@ -1,5 +1,5 @@
-# Delay-compensated Pure Pursuit (Smith Predictor) tuned exclusively for Benaya's car (13 cm tracks)
-# Verified on Benaya physics (0.85 m/s, 21.5 deg, 240 ms) + stress tests (0.68-0.95 m/s, 280 ms, blur/dropouts)
+# Delay-compensated Pure Pursuit (Smith Predictor) tuned for real tabletop RC car speed (13 cm tracks)
+# Verified on realistic car physics (0.50 m/s, 21.5 deg, 240 ms) + blur/dropout stress tests
 wheelbase_m: 0.04
 max_steer_deg: 21.5
 lookahead_min_m: 0.148
@@ -14,8 +14,8 @@ steering_gain: 1.16
 steer_expo: 0.44
 steer_ema_alpha: 0.45
 steer_rate_limit: 340.0
-min_speed_pct: 16.0
-max_speed_pct: 46.0
+min_speed_pct: 28.0
+max_speed_pct: 65.0
 speed_curvature_gain: 4.8
 speed_steer_gain: 2.3
 speed_heading_gain: 2.9
@@ -28,4 +28,4 @@ hairpin_coast_frames: 12
 invalid_speed_decay: 0.80
 delay_compensation_s: 0.24
 delay_comp_gain: 0.70
-predicted_max_speed_mps: 0.85
+predicted_max_speed_mps: 0.50

@@ -17,7 +17,7 @@ DEFAULT_CONTROLLER_CONFIG_PATH = Path("configs/controller.yaml")
 
 @dataclass(frozen=True)
 class PurePursuitConfig:
-    """Delay-compensated Pure Pursuit parameters tuned for Benaya's car on 13 cm lab tracks (0.85 m/s, 21.5 deg, 240 ms)."""
+    """Delay-compensated Pure Pursuit parameters tuned for real tabletop RC cars on 13 cm tracks (0.50 m/s, 21.5 deg, 240 ms)."""
 
     wheelbase_m: float = 0.04
     max_steer_deg: float = 21.5
@@ -33,8 +33,8 @@ class PurePursuitConfig:
     steer_expo: float = 0.44
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
-    min_speed_pct: float = 16.0
-    max_speed_pct: float = 46.0
+    min_speed_pct: float = 28.0
+    max_speed_pct: float = 65.0
     speed_curvature_gain: float = 4.8
     speed_steer_gain: float = 2.3
     speed_heading_gain: float = 2.9
@@ -48,7 +48,7 @@ class PurePursuitConfig:
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.24
     delay_comp_gain: float = 0.70
-    predicted_max_speed_mps: float = 0.85
+    predicted_max_speed_mps: float = 0.50
 
 
 def load_controller_config(path: str | Path = DEFAULT_CONTROLLER_CONFIG_PATH) -> PurePursuitConfig:

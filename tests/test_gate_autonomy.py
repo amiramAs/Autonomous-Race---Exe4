@@ -95,7 +95,7 @@ def test_passive_2d_slam_accuracy_and_gates_map_csv_export(tmp_path: Path) -> No
     rec_dir = tmp_path / "gate_run_01"
     with sim, RaceRecorder(rec_dir, fps=sim.fps) as rec:
         rec.set_gates_mapper(mapper)
-        for _ in range(50):
+        for _ in range(75):
             frame = sim.read()
             assert frame is not None
             gt_pre = sim.get_ground_truth()
