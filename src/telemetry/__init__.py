@@ -1,5 +1,6 @@
 """Component 3: Real-time Overlay, Race Recorder, and Passive Video Runner."""
 
+from src.telemetry.gate_overlay import GateOverlayRenderer
 from src.telemetry.overlay import OverlayRenderer
 from src.telemetry.passive import (
     PassiveRunner,
@@ -13,6 +14,7 @@ from src.telemetry.webcam_source import WebcamDeviceInfo, WebcamVideoSource, lis
 
 __all__ = [
     "CSV_HEADER",
+    "GateOverlayRenderer",
     "OverlayRenderer",
     "PassiveRunner",
     "PassiveSummary",

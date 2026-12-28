@@ -936,11 +936,29 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
         assert "dark_parquet" in opts["gate_floor_themes"]
         assert "white_surface" in opts["gate_floor_themes"]
 
-        # Switch to Gate Arena mode -> forces manual drive mode cleanly
+        # Smartphone /traffic-light page and scannable ArUco #60 PNG endpoint
+        tl_html = client.get("/traffic-light")
+        assert tl_html.status_code == 200
+        assert "/api/traffic-light/anchor.png" in tl_html.text
+
+        tl_png = client.get("/api/traffic-light/anchor.png")
+        assert tl_png.status_code == 200
+        arr = np.frombuffer(tl_png.content, dtype=np.uint8)
+        img_anchor = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        assert img_anchor is not None
+        det = cv2.aruco.ArucoDetector(
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100),
+            cv2.aruco.DetectorParameters(),
+        )
+        _, ids, _ = det.detectMarkers(img_anchor)
+        assert ids is not None and 60 in ids.flatten()
+
+        # Switch to Gate Arena mode in Autonomous drive mode
         st = client.post(
             "/api/settings",
             json={
                 "arena_mode": "gates",
+                "drive_mode": "autonomous",
                 "gate_floor_theme": "dark_parquet",
                 "gate_difficulty": "standard",
                 "gate_realism_profile": "realistic",
@@ -949,20 +967,21 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
             },
         ).json()
         assert st["config"]["arena_mode"] == "gates"
-        assert st["config"]["drive_mode"] == "manual"
+        assert st["config"]["drive_mode"] == "autonomous"
         assert st["config"]["gate_floor_theme"] == "dark_parquet"
 
-        # Start Gate Arena session and drive forward/reverse via /api/manual
+        # Start Gate Arena autonomous session and verify live mapping & telemetry
         start_res = client.post("/api/start")
         assert start_res.status_code == 200
         assert _wait_until(
-            lambda: (client.get("/api/status").json()["telemetry"]["frame_id"] or 0) >= 2,
+            lambda: (client.get("/api/status").json()["telemetry"]["frame_id"] or 0) >= 3,
             timeout=3.0,
         )
         st_live = client.get("/api/status").json()
         assert st_live["telemetry"]["target_gate"] == 1
         assert st_live["telemetry"]["gate_count"] == 10
         assert st_live["telemetry"]["traffic_light_state"] == "green"
+        assert st_live["telemetry"]["mapped_gates_count"] >= 1
 
         # Hot-switch floor & traffic light while running
         assert client.post("/api/settings", json={"gate_floor_theme": "white_surface", "gate_traffic_light_mode": "red"}).status_code == 200

@@ -39,6 +39,7 @@ class RaceRecorder:
         self._last_overhead_img: np.ndarray | None = None
         self._csv_file: IO[str] | None = None
         self._csv_writer: Any = None
+        self._gates_mapper: Any = None
         self._start_timestamp: float | None = None
         self.frames_recorded: int = 0
         self.overhead_frames_recorded: int = 0
@@ -59,6 +60,16 @@ class RaceRecorder:
     @property
     def csv_path(self) -> Path:
         return self.output_dir / "commands.csv"
+
+    @property
+    def gates_map_csv_path(self) -> Path:
+        return self.output_dir / "gates_map.csv"
+
+    def set_gates_mapper(self, mapper: Any) -> None:
+        """Attach a Phase 2 GateArenaMapper so gates_map.csv is saved alongside commands.csv."""
+        self._gates_mapper = mapper
+        if self._is_open and mapper is not None and hasattr(mapper, "write_csv"):
+            mapper.write_csv(self.gates_map_csv_path)
 
     def open(self) -> None:
         """Create output directory and open the CSV log (video writers open lazily on first frame if size unset)."""
@@ -157,9 +168,16 @@ class RaceRecorder:
             ]
         )
         self.frames_recorded += 1
+        if self._gates_mapper is not None and (self.frames_recorded % 25 == 0) and hasattr(self._gates_mapper, "write_csv"):
+            self._gates_mapper.write_csv(self.gates_map_csv_path)
 
     def close(self) -> None:
-        """Flush and close video writers and CSV file cleanly."""
+        """Flush and close video writers, commands.csv, and optional gates_map.csv cleanly."""
+        if self._gates_mapper is not None and hasattr(self._gates_mapper, "write_csv"):
+            try:
+                self._gates_mapper.write_csv(self.gates_map_csv_path)
+            except Exception:
+                pass
         if self._orig_writer is not None:
             self._orig_writer.release()
             self._orig_writer = None

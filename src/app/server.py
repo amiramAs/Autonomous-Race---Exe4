@@ -7,12 +7,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.app.engine import AppSessionManager
+from src.gates.spec import DEFAULT_GATE_SPEC_PATH, load_gate_spec
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -109,6 +112,30 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/traffic-light")
+    async def traffic_light_page() -> FileResponse:
+        """Full-screen smartphone Gate 1 traffic light page with ArUco #60 anchor at top."""
+        return FileResponse(STATIC_DIR / "traffic_light.html")
+
+    @app.get("/api/traffic-light/anchor.png")
+    async def traffic_light_anchor_png() -> Response:
+        """Generate crisp PNG of reserved ArUco #60 (DICT_4X4_100) with white quiet zone for /traffic-light."""
+        spec = load_gate_spec(DEFAULT_GATE_SPEC_PATH)
+        aruco_dict = spec.aruco.get_dictionary()
+        marker = cv2.aruco.generateImageMarker(
+            aruco_dict,
+            spec.aruco.traffic_light_anchor_id,
+            240,
+            borderBits=spec.aruco.border_bits,
+        )
+        quiet = 30
+        canvas = np.full((240 + 2 * quiet, 240 + 2 * quiet), 255, dtype=np.uint8)
+        canvas[quiet : quiet + 240, quiet : quiet + 240] = marker
+        ok, buf = cv2.imencode(".png", canvas)
+        if not ok:
+            raise HTTPException(status_code=500, detail="Failed to encode ArUco #60 PNG.")
+        return Response(content=buf.tobytes(), media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
 
     @app.get("/api/options")
     async def get_options() -> dict[str, Any]:

@@ -1,0 +1,513 @@
+"""Real-time ArUco gate perception, upright multi-marker solvePnP, and #60-anchored traffic light detector (M9.1, M9.3)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import cv2
+import numpy as np
+import yaml
+
+from src.core.models import Frame
+from src.gates.spec import DEFAULT_GATE_SPEC_PATH, GateArenaSpec, GateMarkerPlacement, GateSide, load_gate_spec
+from src.simulator.renderer import CameraConfig
+
+DetectedLightColor = Literal["red", "yellow", "green", "unknown"]
+
+DEFAULT_CAMERA_CAL_PATH = Path("configs/camera_calibration.yaml")
+
+# Rotation matrices from OpenCV marker-local (Xm=right, Ym=up, Zm=outward normal) to gate-local (gx=right, gy=fwd, gz=up)
+_R_MARKER_TO_GATE_FRONT = np.array(
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+    dtype=np.float64,
+)
+_R_MARKER_TO_GATE_BACK = np.array(
+    [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+    dtype=np.float64,
+)
+
+
+@dataclass(frozen=True)
+class CameraIntrinsics:
+    """Camera intrinsics K, distortion coefficients, and mount geometry for solvePnP."""
+
+    width: int = 640
+    height: int = 360
+    K: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
+    dist_coeffs: np.ndarray = field(default_factory=lambda: np.zeros((4, 1), dtype=np.float64))
+    cam_height_m: float = 0.03
+    pitch_deg: float = -0.8
+
+    @classmethod
+    def from_camera_config(cls, cfg: CameraConfig | None = None) -> CameraIntrinsics:
+        c = cfg or CameraConfig()
+        fx = (c.width * 0.5) / math.tan(math.radians(c.fov_h_deg) * 0.5)
+        K = np.array([[fx, 0.0, c.width * 0.5], [0.0, fx, c.height * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        return cls(
+            width=c.width,
+            height=c.height,
+            K=K,
+            dist_coeffs=np.zeros((4, 1), dtype=np.float64),
+            cam_height_m=c.cam_height_m,
+            pitch_deg=c.pitch_deg,
+        )
+
+    @classmethod
+    def load_or_default(cls, path: str | Path = DEFAULT_CAMERA_CAL_PATH) -> CameraIntrinsics:
+        """Load optional chessboard camera calibration YAML, or fall back to calibrated 88-deg HFOV defaults."""
+        p = Path(path)
+        if not p.exists():
+            return cls.from_camera_config()
+        with p.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+        width = int(data.get("width", 640))
+        height = int(data.get("height", 360))
+        K_raw = data.get("camera_matrix")
+        if K_raw is not None:
+            K = np.asarray(K_raw, dtype=np.float64).reshape(3, 3)
+        else:
+            fov = float(data.get("fov_h_deg", 88.0))
+            fx = (width * 0.5) / math.tan(math.radians(fov) * 0.5)
+            K = np.array([[fx, 0.0, width * 0.5], [0.0, fx, height * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_raw = data.get("dist_coeffs", [0.0, 0.0, 0.0, 0.0])
+        dist = np.asarray(dist_raw, dtype=np.float64).reshape(-1, 1)
+        return cls(
+            width=width,
+            height=height,
+            K=K,
+            dist_coeffs=dist,
+            cam_height_m=float(data.get("cam_height_m", 0.03)),
+            pitch_deg=float(data.get("pitch_deg", -0.8)),
+        )
+
+    def scaled_for(self, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+        """Scale intrinsics K cleanly when input frames differ from calibration resolution."""
+        if width == self.width and height == self.height:
+            return self.K, self.dist_coeffs
+        sx = float(width) / max(1.0, float(self.width))
+        sy = float(height) / max(1.0, float(self.height))
+        K_s = self.K.copy()
+        K_s[0, 0] *= sx
+        K_s[0, 2] *= sx
+        K_s[1, 1] *= sy
+        K_s[1, 2] *= sy
+        return K_s, self.dist_coeffs
+
+
+@dataclass(frozen=True)
+class GateObservation:
+    """Single-frame 3D pose estimate of one detected racing gate in car-body coordinates."""
+
+    gate_number: int
+    side: GateSide                         # "front" or "back"
+    marker_ids: tuple[int, ...]
+    forward_m: float                       # Distance ahead along car forward axis (+X_car)
+    right_m: float                         # Lateral offset to car's right (+Y_car)
+    distance_m: float                      # Planar Euclidean distance sqrt(fwd^2 + right^2)
+    bearing_rad: float                     # atan2(right_m, forward_m); >0 means gate is to the right
+    rel_gate_yaw_rad: float                # Gate forward (+gy) heading relative to car heading
+    center_px: tuple[float, float]         # Projected 2D gate opening center in image pixels
+    bbox_px: tuple[int, int, int, int]     # Tight image bbox (x1, y1, x2, y2) around detected markers
+    marker_corners_px: tuple[np.ndarray, ...]
+    confidence: float                      # 0..1 (higher with multiple markers & close range)
+
+
+@dataclass(frozen=True)
+class TrafficLightObservation:
+    """Detected smartphone traffic light anchored by ArUco #60."""
+
+    anchor_detected: bool
+    raw_color: DetectedLightColor = "unknown"
+    debounced_color: DetectedLightColor = "unknown"
+    green_confirmed: bool = False
+    anchor_corners_px: np.ndarray | None = None
+    lamp_centers_px: dict[str, tuple[int, int]] = field(default_factory=dict)
+    lamp_scores: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GatePerceptionState:
+    """Complete per-frame visual perception output for Phase 2 gate racing."""
+
+    is_valid: bool
+    frame_id: int
+    timestamp: float
+    observations: tuple[GateObservation, ...] = ()
+    target_observation: GateObservation | None = None
+    traffic_light: TrafficLightObservation = field(default_factory=lambda: TrafficLightObservation(False))
+    rejection_reason: str | None = None
+
+    def observation_for(self, gate_number: int) -> GateObservation | None:
+        for obs in self.observations:
+            if obs.gate_number == gate_number:
+                return obs
+        return None
+
+
+def _build_aruco_detector(spec: GateArenaSpec) -> cv2.aruco.ArucoDetector:
+    aruco_dict = spec.aruco.get_dictionary()
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    params.cornerRefinementWinSize = 3
+    params.adaptiveThreshWinSizeMin = 3
+    params.adaptiveThreshWinSizeMax = 23
+    params.adaptiveThreshWinSizeStep = 10
+    params.minMarkerPerimeterRate = 0.018
+    return cv2.aruco.ArucoDetector(aruco_dict, params)
+
+
+class GatePerception:
+    """Real-time DICT_4X4_100 gate detector + multi-marker solvePnP + #60 traffic light classifier."""
+
+    def __init__(
+        self,
+        spec: GateArenaSpec | None = None,
+        *,
+        intrinsics: CameraIntrinsics | None = None,
+        green_debounce_frames: int = 3,
+    ) -> None:
+        self.spec = spec or load_gate_spec(DEFAULT_GATE_SPEC_PATH)
+        self.intrinsics = intrinsics or CameraIntrinsics.load_or_default()
+        self.green_debounce_frames = max(1, int(green_debounce_frames))
+
+        self._detector = _build_aruco_detector(self.spec)
+        self._marker_table: dict[int, GateMarkerPlacement] = self.spec.marker_lookup_table()
+
+        # Precompute un-pitch matrix R_pitch^T mapping camera coords -> horizontal car body frame
+        p = math.radians(self.intrinsics.pitch_deg)
+        cp, sp = math.cos(p), math.sin(p)
+        self._r_pitch_t = np.array([[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]], dtype=np.float64)
+
+        self._green_streak: int = 0
+        self._last_light_color: DetectedLightColor = "unknown"
+
+    def reset(self) -> None:
+        self._green_streak = 0
+        self._last_light_color = "unknown"
+
+    @staticmethod
+    def _check_frame_quality(image: np.ndarray) -> str | None:
+        if image is None or image.size == 0 or image.ndim != 3:
+            return "empty_frame"
+        mean_luma = float(np.mean(image[::8, ::8]))
+        if mean_luma < 4.0:
+            return "black_frame"
+        return None
+
+    def _solve_single_marker_upright(
+        self,
+        placement: GateMarkerPlacement,
+        img_corners: np.ndarray,
+        K: np.ndarray,
+        dist_coeffs: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Solve single-marker pose using IPPE_SQUARE + upright-gate physical disambiguation."""
+        s_half = 0.5 * placement.size_m
+        obj_sq = np.array(
+            [[-s_half, s_half, 0.0], [s_half, s_half, 0.0], [s_half, -s_half, 0.0], [-s_half, -s_half, 0.0]],
+            dtype=np.float64,
+        )
+        img_pts = img_corners.reshape(4, 2).astype(np.float64)
+
+        r_m2g = _R_MARKER_TO_GATE_FRONT if placement.side == "front" else _R_MARKER_TO_GATE_BACK
+        center_m = np.array(placement.center_3d_m, dtype=np.float64)
+
+        candidates: list[tuple[float, np.ndarray, np.ndarray]] = []
+        try:
+            retval, rvecs, tvecs, reproj = cv2.solvePnPGeneric(
+                obj_sq, img_pts, K, dist_coeffs, flags=cv2.SOLVEPNP_IPPE_SQUARE
+            )
+            if retval > 0:
+                for rv, tv, err in zip(rvecs, tvecs, reproj):
+                    if not (np.all(np.isfinite(rv)) and np.all(np.isfinite(tv))):
+                        continue
+                    t_mc = tv.reshape(3)
+                    if t_mc[2] <= 0.03 or t_mc[2] > 6.0:
+                        continue
+                    r_mc, _ = cv2.Rodrigues(rv)
+                    r_gc = r_mc @ r_m2g.T
+                    t_gc = t_mc - (r_gc @ center_m)
+                    # Gate +gz axis (col 2 of r_gc) must point vertically UP in unpitched camera (yc0 ≈ -1)
+                    gz_cam0 = self._r_pitch_t @ r_gc[:, 2]
+                    up_score = -float(gz_cam0[1])  # +1.0 = perfectly upright
+                    reproj_err = float(err[0]) if np.ndim(err) > 0 else float(err)
+                    # Strongly prefer upright solution (eliminates planar flip ambiguity!)
+                    score = up_score * 10.0 - 0.15 * reproj_err
+                    candidates.append((score, r_gc, t_gc))
+        except cv2.error:
+            pass
+
+        if not candidates:
+            ok, rv, tv = cv2.solvePnP(obj_sq, img_pts, K, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE)
+            if not ok or not (np.all(np.isfinite(rv)) and np.all(np.isfinite(tv))):
+                return None
+            t_mc = tv.reshape(3)
+            if t_mc[2] <= 0.03 or t_mc[2] > 6.0:
+                return None
+            r_mc, _ = cv2.Rodrigues(rv)
+            r_gc = r_mc @ r_m2g.T
+            t_gc = t_mc - (r_gc @ center_m)
+            return r_gc, t_gc
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, best_r, best_t = candidates[0]
+        return best_r, best_t
+
+    def _estimate_gate_observation(
+        self,
+        gate_number: int,
+        side: GateSide,
+        detections: list[tuple[GateMarkerPlacement, np.ndarray]],
+        K: np.ndarray,
+        dist_coeffs: np.ndarray,
+    ) -> GateObservation | None:
+        """Fuse all detected markers on one side of a gate via upright-initialized multi-marker solvePnP."""
+        # Prefer largest / closest marker as initial pose seed
+        detections_sorted = sorted(
+            detections,
+            key=lambda d: float(cv2.contourArea(d[1].reshape(4, 2).astype(np.float32))),
+            reverse=True,
+        )
+
+        init_pose = None
+        for placement, corners in detections_sorted:
+            init_pose = self._solve_single_marker_upright(placement, corners, K, dist_coeffs)
+            if init_pose is not None:
+                break
+        if init_pose is None:
+            return None
+
+        r_gc, t_gc = init_pose
+
+        # Refine with multi-marker solvePnP across the wide 24.4 cm pillar baseline when 2+ markers are visible!
+        if len(detections_sorted) >= 2:
+            obj_all = np.vstack(
+                [np.asarray(p.corners_3d_local_m(), dtype=np.float64) for p, _ in detections_sorted]
+            )
+            img_all = np.vstack([c.reshape(4, 2).astype(np.float64) for _, c in detections_sorted])
+            rvec_init, _ = cv2.Rodrigues(r_gc)
+            tvec_init = t_gc.reshape(3, 1).copy()
+            try:
+                ok, rv_ref, tv_ref = cv2.solvePnP(
+                    obj_all,
+                    img_all,
+                    K,
+                    dist_coeffs,
+                    rvec=rvec_init,
+                    tvec=tvec_init,
+                    useExtrinsicGuess=True,
+                    flags=cv2.SOLVEPNP_ITERATIVE,
+                )
+                if ok and np.all(np.isfinite(rv_ref)) and np.all(np.isfinite(tv_ref)):
+                    r_ref, _ = cv2.Rodrigues(rv_ref)
+                    t_ref = tv_ref.reshape(3)
+                    gz_cam0 = self._r_pitch_t @ r_ref[:, 2]
+                    # Accept refined multi-marker pose if upright and physically in front of camera
+                    if (-float(gz_cam0[1]) > 0.70) and (0.04 < float(t_ref[2]) < 5.0):
+                        r_gc, t_gc = r_ref, t_ref
+            except cv2.error:
+                pass
+
+        # Convert gate-local origin (0,0,0) and +gy forward vector into horizontal car body frame
+        t_cam0 = self._r_pitch_t @ t_gc
+        forward_m = float(t_cam0[2])
+        right_m = float(t_cam0[0])
+        if forward_m <= 0.02 or forward_m > 5.0:
+            return None
+
+        dist_m = math.hypot(forward_m, right_m)
+        bearing_rad = math.atan2(right_m, forward_m)
+
+        # Gate forward travel vector (+gy = col 1 of r_gc) in car body horizontal plane
+        g_fwd_cam0 = self._r_pitch_t @ r_gc[:, 1]
+        rel_gate_yaw = math.atan2(float(g_fwd_cam0[0]), float(g_fwd_cam0[2]))
+
+        # Project gate opening center (0, 0, pillar_marker_center_z) into image pixels for HUD targeting
+        target_local = np.array([0.0, 0.0, self.spec.aruco.pillar_marker_center_z_mm / 1000.0], dtype=np.float64)
+        p_cam = r_gc @ target_local + t_gc
+        if p_cam[2] > 0.02:
+            uv = K @ (p_cam / p_cam[2])
+            center_px = (float(uv[0]), float(uv[1]))
+        else:
+            all_pts = np.vstack([c.reshape(4, 2) for _, c in detections_sorted])
+            center_px = (float(np.mean(all_pts[:, 0])), float(np.mean(all_pts[:, 1])))
+
+        all_corners = np.vstack([c.reshape(4, 2) for _, c in detections_sorted])
+        bbox_px = (
+            int(math.floor(float(np.min(all_corners[:, 0])))),
+            int(math.floor(float(np.min(all_corners[:, 1])))),
+            int(math.ceil(float(np.max(all_corners[:, 0])))),
+            int(math.ceil(float(np.max(all_corners[:, 1])))),
+        )
+
+        # Confidence increases with multi-marker baseline and decreases gracefully at long range
+        marker_bonus = 0.55 if len(detections_sorted) == 1 else 0.85 if len(detections_sorted) == 2 else 1.0
+        dist_factor = max(0.25, min(1.0, 1.15 - 0.35 * dist_m))
+        confidence = max(0.1, min(1.0, marker_bonus * dist_factor))
+
+        return GateObservation(
+            gate_number=gate_number,
+            side=side,
+            marker_ids=tuple(p.marker_id for p, _ in detections_sorted),
+            forward_m=forward_m,
+            right_m=right_m,
+            distance_m=dist_m,
+            bearing_rad=bearing_rad,
+            rel_gate_yaw_rad=rel_gate_yaw,
+            center_px=center_px,
+            bbox_px=bbox_px,
+            marker_corners_px=tuple(c.reshape(4, 2).astype(np.float32) for _, c in detections_sorted),
+            confidence=confidence,
+        )
+
+    def _detect_traffic_light(
+        self,
+        image: np.ndarray,
+        anchor_corners: np.ndarray | None,
+    ) -> TrafficLightObservation:
+        """Project the 3 traffic-light lenses directly below ArUco #60 and classify active lamp color."""
+        if anchor_corners is None:
+            self._green_streak = 0
+            return TrafficLightObservation(anchor_detected=False, debounced_color=self._last_light_color)
+
+        pts = anchor_corners.reshape(4, 2).astype(np.float32)
+        src_unit = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+        h_mat = cv2.getPerspectiveTransform(src_unit, pts)
+
+        # Marker side length in pixels determines sampling radius
+        side_px = float(np.linalg.norm(pts[1] - pts[0]) + np.linalg.norm(pts[2] - pts[1])) * 0.5
+        sample_r = max(3, int(round(side_px * 0.24)))
+
+        # Standardized vertical positions of Red / Yellow / Green centers below top ArUco #60
+        lamp_uv = np.array([[[0.5, 2.00]], [[0.5, 2.99]], [[0.5, 3.98]]], dtype=np.float32)
+        projected = cv2.perspectiveTransform(lamp_uv, h_mat).reshape(3, 2)
+
+        h_img, w_img = image.shape[:2]
+        lamp_names: tuple[DetectedLightColor, ...] = ("red", "yellow", "green")
+        lamp_centers: dict[str, tuple[int, int]] = {}
+        lamp_scores: dict[str, float] = {}
+
+        for name, (cx_f, cy_f) in zip(lamp_names, projected):
+            cx, cy = int(round(float(cx_f))), int(round(float(cy_f)))
+            lamp_centers[name] = (cx, cy)
+            x1, y1 = max(0, cx - sample_r), max(0, cy - sample_r)
+            x2, y2 = min(w_img, cx + sample_r + 1), min(h_img, cy + sample_r + 1)
+            if x2 <= x1 + 1 or y2 <= y1 + 1:
+                lamp_scores[name] = 0.0
+                continue
+            patch = image[y1:y2, x1:x2]
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            # Combine top-quartile brightness with hue-matched chromaticity so glowing specular cores score high!
+            h_ch = hsv[:, :, 0].astype(np.float32)
+            s_ch = hsv[:, :, 1].astype(np.float32) / 255.0
+            v_ch = hsv[:, :, 2].astype(np.float32) / 255.0
+
+            if name == "red":
+                hue_match = ((h_ch <= 14.0) | (h_ch >= 165.0)).astype(np.float32)
+            elif name == "yellow":
+                hue_match = ((h_ch >= 15.0) & (h_ch <= 40.0)).astype(np.float32)
+            else:  # green
+                hue_match = ((h_ch >= 42.0) & (h_ch <= 95.0)).astype(np.float32)
+
+            # Brightness peak (active glowing lamp has bright core V > 0.75 + colored halo)
+            bright_peak = float(np.percentile(v_ch, 90))
+            color_energy = float(np.mean(hue_match * s_ch * v_ch))
+            lamp_scores[name] = bright_peak * 0.55 + color_energy * 1.45
+
+        best_color = max(lamp_names, key=lambda n: lamp_scores[n])
+        sorted_scores = sorted(lamp_scores.values(), reverse=True)
+        best_score = sorted_scores[0]
+        second_score = sorted_scores[1] if len(sorted_scores) > 1 else 0.0
+
+        raw_color: DetectedLightColor
+        if best_score > 0.42 and (best_score - second_score) > 0.10:
+            raw_color = best_color
+        else:
+            raw_color = "unknown"
+
+        if raw_color == "green":
+            self._green_streak += 1
+        elif raw_color in ("red", "yellow"):
+            self._green_streak = 0
+
+        if raw_color != "unknown":
+            self._last_light_color = raw_color
+
+        green_confirmed = self._green_streak >= self.green_debounce_frames
+        debounced: DetectedLightColor = "green" if green_confirmed else (
+            raw_color if raw_color in ("red", "yellow") else self._last_light_color
+        )
+
+        return TrafficLightObservation(
+            anchor_detected=True,
+            raw_color=raw_color,
+            debounced_color=debounced,
+            green_confirmed=green_confirmed,
+            anchor_corners_px=pts,
+            lamp_centers_px=lamp_centers,
+            lamp_scores={k: round(v, 3) for k, v in lamp_scores.items()},
+        )
+
+    def process(self, frame: Frame, *, target_gate: int | None = 1) -> GatePerceptionState:
+        """Detect all visible ArUco gates + Gate 1 traffic light in a single BGR Frame."""
+        reason = self._check_frame_quality(frame.image)
+        if reason is not None:
+            return GatePerceptionState(
+                is_valid=False,
+                frame_id=frame.frame_id,
+                timestamp=frame.timestamp,
+                rejection_reason=reason,
+            )
+
+        K, dist_coeffs = self.intrinsics.scaled_for(frame.width, frame.height)
+        corners_list, ids, _ = self._detector.detectMarkers(frame.image)
+
+        grouped: dict[tuple[int, GateSide], list[tuple[GateMarkerPlacement, np.ndarray]]] = {}
+        tl_anchor_corners: np.ndarray | None = None
+        tl_anchor_id = self.spec.aruco.traffic_light_anchor_id
+
+        if ids is not None and len(ids) > 0:
+            for c_arr, id_arr in zip(corners_list, ids):
+                mid = int(id_arr[0])
+                if mid == tl_anchor_id:
+                    tl_anchor_corners = c_arr
+                    continue
+                placement = self._marker_table.get(mid)
+                if placement is None:
+                    continue
+                grouped.setdefault((placement.gate_number, placement.side), []).append((placement, c_arr))
+
+        observations: list[GateObservation] = []
+        for (g_num, side), dets in grouped.items():
+            obs = self._estimate_gate_observation(g_num, side, dets, K, dist_coeffs)
+            if obs is not None:
+                observations.append(obs)
+
+        # Sort observations deterministically: target gate first, then by distance
+        observations.sort(key=lambda o: (0 if o.gate_number == target_gate else 1, o.distance_m, o.gate_number))
+
+        target_obs: GateObservation | None = None
+        if target_gate is not None:
+            # Prefer front observation of target gate if both ever appeared
+            for o in observations:
+                if o.gate_number == target_gate and o.side == "front":
+                    target_obs = o
+                    break
+            if target_obs is None:
+                for o in observations:
+                    if o.gate_number == target_gate:
+                        target_obs = o
+                        break
+
+        tl_obs = self._detect_traffic_light(frame.image, tl_anchor_corners)
+        return GatePerceptionState(
+            is_valid=True,
+            frame_id=frame.frame_id,
+            timestamp=frame.timestamp,
+            observations=tuple(observations),
+            target_observation=target_obs,
+            traffic_light=tl_obs,
+        )

@@ -23,7 +23,14 @@ import cv2
 import numpy as np
 import yaml
 
-from src.autonomy import ContrastLanePerception, PurePursuitController
+from src.autonomy import (
+    ContrastLanePerception,
+    GateArenaMapper,
+    GateControllerConfig,
+    GateNavigationController,
+    GatePerception,
+    PurePursuitController,
+)
 from src.car.actuator import WifiCarActuator
 from src.car.calibration import CarCalibration, load_car_calibration, save_car_calibration
 from src.car.measure_delay import measure_startup_delay_s
@@ -54,6 +61,7 @@ from src.simulator import (
 )
 from src.simulator.manual import update_manual_controls
 from src.telemetry import (
+    GateOverlayRenderer,
     OverlayRenderer,
     RaceRecorder,
     VideoFileSource,
@@ -144,6 +152,8 @@ class TelemetrySnapshot:
     gate_collision_count: int = 0
     wall_collision: bool = False
     race_finished: bool = False
+    ctrl_mode: str | None = None
+    mapped_gates_count: int = 0
 
 
 def _encode_jpeg(image: np.ndarray, quality: int = 82) -> bytes:
@@ -953,11 +963,6 @@ class AppSessionManager:
                     raise ValueError(f"Unsupported arena_mode: {amode!r}. Expected one of {VALID_ARENA_MODES}")
                 if amode != cfg.arena_mode:
                     cfg.arena_mode = amode  # type: ignore[assignment]
-                    if amode == "gates":
-                        # Gate Arena M8 runs Manual Drive until M9 gate autonomy is added
-                        cfg.drive_mode = "manual"
-                        if cfg.source_mode == "recording":
-                            cfg.source_mode = "sim"
                     if running:
                         must_stop_running = True
 
@@ -1253,8 +1258,6 @@ class AppSessionManager:
             self._pending_gate_floor_change = False
             self._pending_gate_realism_change = False
             self._pending_gate_light_change = False
-            if self._config.arena_mode == "gates" and self._config.source_mode == "sim":
-                self._config.drive_mode = "manual"
             self._manual = ManualInputState()
             self._telemetry = TelemetrySnapshot()
             self._last_error = None
@@ -1371,9 +1374,15 @@ class AppSessionManager:
                 else:
                     self._loop_simulator()
             elif source_mode == "real":
-                self._loop_real_car()
+                if arena_mode == "gates":
+                    self._loop_gate_real_car()
+                else:
+                    self._loop_real_car()
             elif source_mode == "recording":
-                self._loop_recording()
+                if arena_mode == "gates":
+                    self._loop_gate_recording()
+                else:
+                    self._loop_recording()
             else:
                 raise ValueError(f"Unknown source_mode: {source_mode}")
         except Exception as exc:
@@ -1389,9 +1398,7 @@ class AppSessionManager:
                     self._state = "stopped"
 
     def _loop_gate_simulator(self) -> None:
-        """Closed-loop Phase 2 2x2 m Gate-Arena simulator loop (Manual Drive in M8; M9 adds autonomy)."""
-        overlay = OverlayRenderer()
-
+        """Closed-loop Phase 2 2x2 m Gate-Arena simulator loop (Autonomous + Manual + Live 2D SLAM + Arcade HUD)."""
         def _delay_steps(delay_ms: int, fps: float) -> int:
             return max(1, int(round((float(delay_ms) / 1000.0) * float(fps))))
 
@@ -1404,7 +1411,8 @@ class AppSessionManager:
             light_mode = self._config.gate_traffic_light_mode
             seed = self._config.gate_seed
 
-        phys_cfg = CarPhysicsConfig(command_latency_steps=_delay_steps(delay_ms, fps))
+        d_steps = _delay_steps(delay_ms, fps)
+        phys_cfg = CarPhysicsConfig(command_latency_steps=d_steps)
         sim = GateArenaSimulator(
             fps=fps,
             seed=seed,
@@ -1415,6 +1423,18 @@ class AppSessionManager:
             physics_config=phys_cfg,
         )
         sim.open()
+        perception = GatePerception(sim.spec)
+        mapper = GateArenaMapper(physics_config=sim.physics.config, delay_steps=d_steps)
+        controller = GateNavigationController(
+            GateControllerConfig(
+                gate_count=sim.spec.gate_count,
+                wait_for_traffic_light=True,
+                delay_compensation_s=d_steps * sim.dt,
+            ),
+            physics_config=sim.physics.config,
+        )
+        overlay = GateOverlayRenderer(gate_count=sim.spec.gate_count)
+
         with self._lock:
             self._active_track_name = f"Gate Arena #{sim.seed} ({sim.difficulty})"
 
@@ -1428,15 +1448,18 @@ class AppSessionManager:
                 t0 = time.perf_counter()
 
                 with self._lock:
+                    drive_mode = self._config.drive_mode
                     overlay_on = self._config.overlay_enabled
                     want_record = self._config.record_enabled
                     rec_name = self._config.record_name
+                    auto_speed_pct = self._config.auto_speed_pct
                     target_speed = self._config.manual_target_speed
                     do_reload = self._pending_gate_reload
                     do_floor = self._pending_gate_floor_change
                     do_realism = self._pending_gate_realism_change
                     do_light = self._pending_gate_light_change
                     do_reset = self._pending_reset
+                    do_dmode = self._pending_drive_mode_change
                     do_delay = self._pending_delay_change
                     new_floor = self._config.gate_floor_theme
                     new_diff = self._config.gate_difficulty
@@ -1449,6 +1472,7 @@ class AppSessionManager:
                     self._pending_gate_realism_change = False
                     self._pending_gate_light_change = False
                     self._pending_reset = False
+                    self._pending_drive_mode_change = False
                     self._pending_delay_change = False
 
                 if do_floor:
@@ -1458,51 +1482,91 @@ class AppSessionManager:
                 if do_light:
                     sim.set_traffic_light_mode(new_light)
                 if do_delay:
-                    sim.physics.set_command_latency_steps(_delay_steps(new_delay_ms, sim.fps))
+                    ns = _delay_steps(new_delay_ms, sim.fps)
+                    sim.physics.set_command_latency_steps(ns)
+                    mapper.set_delay_steps(ns)
+                    controller.set_delay_compensation_s(ns * sim.dt)
                 if do_reload:
                     sim.regenerate_layout(seed=new_seed, difficulty=new_diff)
+                    perception.reset()
+                    mapper.reset()
+                    controller.reset()
+                    overlay.reset()
                     manual_wheel, manual_speed = WHEEL_CENTER, 0.0
                     with self._lock:
                         self._active_track_name = f"Gate Arena #{sim.seed} ({sim.difficulty})"
                 elif do_reset:
                     sim.reset()
+                    perception.reset()
+                    mapper.reset()
+                    controller.reset()
+                    overlay.reset()
+                    manual_wheel, manual_speed = WHEEL_CENTER, 0.0
+                elif do_dmode:
                     manual_wheel, manual_speed = WHEEL_CENTER, 0.0
 
                 recorder = self._sync_recorder(recorder, want_record, sim.fps, "gates", rec_name)
+                if recorder is not None:
+                    recorder.set_gates_mapper(mapper)
 
                 frame = sim.read()
                 assert frame is not None
 
-                fwd, rev, brk, lft, rgt = self._read_manual_flags()
-                manual_wheel, manual_speed = update_manual_controls(
-                    manual_wheel,
-                    manual_speed,
-                    forward=fwd,
-                    reverse=rev,
-                    brake=brk,
-                    left=lft,
-                    right=rgt,
-                    dt=sim.dt,
-                    target_speed=target_speed,
-                )
-                cmd = ControlCommand(wheel=manual_wheel, speed=manual_speed)
+                gt_pre = sim.get_ground_truth()
+                active_target = controller._target_gate if drive_mode == "autonomous" else gt_pre.target_gate
+                p_state = perception.process(frame, target_gate=active_target)
+                map_snap = mapper.update(p_state)
+
+                decision = None
+                if drive_mode == "autonomous":
+                    decision = controller.compute(p_state, mapper, sim.dt)
+                    cmd = self._scale_auto_command(decision.command, auto_speed_pct)
+                    controller.notify_executed_command(cmd, sim.dt)
+                    ctrl_mode_lbl = decision.mode
+                else:
+                    fwd, rev, brk, lft, rgt = self._read_manual_flags()
+                    manual_wheel, manual_speed = update_manual_controls(
+                        manual_wheel,
+                        manual_speed,
+                        forward=fwd,
+                        reverse=rev,
+                        brake=brk,
+                        left=lft,
+                        right=rgt,
+                        dt=sim.dt,
+                        target_speed=target_speed,
+                    )
+                    cmd = ControlCommand(wheel=manual_wheel, speed=manual_speed)
+                    ctrl_mode_lbl = "MANUAL"
+
+                mapper.predict_odometry(cmd, sim.dt)
                 sim.send(cmd)
                 gt = sim.get_ground_truth()
+                if drive_mode == "manual" and gt.just_passed_gate is not None:
+                    mapper.mark_gate_passed(gt.just_passed_gate, frame.timestamp)
+                    map_snap = mapper.snapshot()
 
                 proc_s = max(time.perf_counter() - t0, 1e-6)
                 ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
 
                 ovl_img: np.ndarray | None = None
                 if overlay_on or recorder is not None:
-                    g_lbl = f"GATES:MANUAL:{sim.floor_theme}"
+                    g_lbl = f"GATES:{'AUTO' if drive_mode == 'autonomous' else 'MANUAL'}"
                     ovl_img = overlay.render(
                         frame,
-                        LaneState(is_valid=True, confidence=1.0),
+                        p_state,
                         cmd,
+                        map_snapshot=map_snap,
+                        decision=decision,
+                        target_gate=gt.target_gate,
+                        gates_passed=gt.gates_passed,
+                        ctrl_mode=ctrl_mode_lbl,
+                        traffic_light_color=gt.traffic_light_state,
                         measured_fps=ema_fps,
                         mode=g_lbl,
-                        lap=gt.gates_passed,
                         elapsed_time=gt.elapsed_time,
+                        just_passed_gate=gt.just_passed_gate,
+                        split_time_s=gt.split_times[-1] if gt.split_times else None,
                     )
 
                 if recorder is not None and ovl_img is not None:
@@ -1519,9 +1583,9 @@ class AppSessionManager:
                         frame_id=frame.frame_id,
                         wheel=round(cmd.wheel, 1),
                         speed=round(cmd.speed, 1),
-                        frame_valid=True,
-                        rejection_reason=None,
-                        confidence=1.0,
+                        frame_valid=p_state.is_valid,
+                        rejection_reason=p_state.rejection_reason,
+                        confidence=round(p_state.target_observation.confidence, 2) if p_state.target_observation else 0.0,
                         lap=gt.gates_passed,
                         elapsed_time=round(gt.elapsed_time, 2),
                         lateral_offset=None,
@@ -1536,6 +1600,8 @@ class AppSessionManager:
                         gate_collision_count=gt.gate_collision_count,
                         wall_collision=gt.wall_collision or gt.prop_collision,
                         race_finished=gt.race_finished,
+                        ctrl_mode=ctrl_mode_lbl,
+                        mapped_gates_count=len(map_snap.gates),
                     )
 
                 sleep_s = sim.dt - (time.perf_counter() - t0)
@@ -1547,6 +1613,250 @@ class AppSessionManager:
                 with self._lock:
                     self._active_recording_dir = None
             sim.close()
+
+    def _loop_gate_real_car(self) -> None:
+        """Real physical WiFi RC car loop in Phase 2 Gate Arena mode (ArUco + SLAM + gates_map.csv)."""
+        wifi_ssid, _matched, active_cal_path = self._apply_wifi_auto_detect(force=False)
+        with self._lock:
+            dry_run = self._config.car_dry_run
+        cal = self._load_calibration(active_cal_path)
+        car_label = car_preset_display_name(active_cal_path)
+        with self._lock:
+            self._active_track_name = f"Real Gates ({car_label})"
+
+        source = self._real_source_factory(cal)
+        actuator = self._real_actuator_factory(cal, dry_run)
+        perception = GatePerception()
+        mapper = GateArenaMapper(delay_steps=6)
+        controller = GateNavigationController(
+            GateControllerConfig(gate_count=perception.spec.gate_count, wait_for_traffic_light=True)
+        )
+        overlay = GateOverlayRenderer(gate_count=perception.spec.gate_count)
+        recorder: RaceRecorder | None = None
+
+        with self._lock:
+            self._active_actuator = actuator
+            self._active_calibration = cal
+            self._connected_wifi_ssid = wifi_ssid
+
+        try:
+            with source, actuator:
+                ema_fps = source.fps if source.fps > 0 else 25.0
+                last_t: float | None = None
+                start_t: float | None = None
+                while not self._stop_event.is_set():
+                    t0 = time.perf_counter()
+                    with self._lock:
+                        drive_mode = self._config.drive_mode
+                        overlay_on = self._config.overlay_enabled
+                        want_record = self._config.record_enabled
+                        rec_name = self._config.record_name
+                        auto_speed_pct = self._config.auto_speed_pct
+                        target_speed = self._config.manual_target_speed
+                        do_reset = self._pending_reset
+                        do_dmode = self._pending_drive_mode_change
+                        self._pending_reset = False
+                        self._pending_drive_mode_change = False
+
+                    if do_reset:
+                        perception.reset()
+                        mapper.reset()
+                        controller.reset()
+                        overlay.reset()
+                        start_t = None
+                    if do_dmode:
+                        actuator.stop()
+
+                    frame = source.read()
+                    if frame is None:
+                        if not self._stop_event.is_set():
+                            raise ConnectionError("Real car RTSP stream disconnected.")
+                        break
+
+                    now = time.perf_counter()
+                    loop_dt = max(0.01, min(0.20, (now - last_t) if last_t is not None else (1.0 / max(source.fps, 1.0))))
+                    last_t = now
+                    if start_t is None:
+                        start_t = frame.timestamp
+                    elapsed = max(0.0, frame.timestamp - start_t)
+
+                    recorder = self._sync_recorder(recorder, want_record, source.fps, "real_gates", rec_name)
+                    if recorder is not None:
+                        recorder.set_gates_mapper(mapper)
+
+                    p_state = perception.process(frame, target_gate=controller._target_gate)
+                    map_snap = mapper.update(p_state)
+
+                    decision = None
+                    if drive_mode == "autonomous":
+                        decision = controller.compute(p_state, mapper, loop_dt)
+                        raw_cmd = self._scale_auto_command(decision.command, auto_speed_pct)
+                        ctrl_mode_lbl = decision.mode
+                    else:
+                        fwd, rev, brk, lft, rgt = self._read_manual_flags()
+                        raw_cmd = self._direct_real_manual_command(
+                            forward=fwd, reverse=rev, brake=brk, left=lft, right=rgt, target_speed=target_speed
+                        )
+                        ctrl_mode_lbl = "MANUAL"
+
+                    with self._lock:
+                        active_cal = self._active_calibration or cal
+                    cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=(drive_mode == "autonomous"))
+                    actuator.send(cmd)
+                    controller.notify_executed_command(raw_cmd, loop_dt)
+                    mapper.predict_odometry(raw_cmd, loop_dt)
+
+                    proc_s = max(time.perf_counter() - t0, 1e-6)
+                    ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
+
+                    ovl_img: np.ndarray | None = None
+                    if overlay_on or recorder is not None:
+                        ovl_img = overlay.render(
+                            frame,
+                            p_state,
+                            cmd,
+                            map_snapshot=map_snap,
+                            decision=decision,
+                            target_gate=controller._target_gate,
+                            gates_passed=controller._gates_passed,
+                            ctrl_mode=ctrl_mode_lbl,
+                            measured_fps=ema_fps,
+                            mode=f"REAL GATES:{drive_mode.upper()}",
+                            elapsed_time=elapsed,
+                        )
+                    if recorder is not None and ovl_img is not None:
+                        recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
+
+                    view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
+                    self._publish_jpeg(_encode_jpeg(_resize_to_height(view_img, self.video_display_height)))
+
+                    with self._lock:
+                        self._telemetry = TelemetrySnapshot(
+                            fps=round(ema_fps, 1),
+                            frame_id=frame.frame_id,
+                            wheel=round(cmd.wheel, 1),
+                            speed=round(cmd.speed, 1),
+                            frame_valid=p_state.is_valid,
+                            rejection_reason=p_state.rejection_reason,
+                            confidence=round(p_state.target_observation.confidence, 2) if p_state.target_observation else 0.0,
+                            lap=controller._gates_passed,
+                            elapsed_time=round(elapsed, 2),
+                            target_gate=controller._target_gate,
+                            gates_passed=controller._gates_passed,
+                            gate_count=perception.spec.gate_count,
+                            traffic_light_state=p_state.traffic_light.debounced_color,
+                            race_finished=(controller._mode == "FINISH"),
+                            ctrl_mode=ctrl_mode_lbl,
+                            mapped_gates_count=len(map_snap.gates),
+                        )
+        finally:
+            if recorder is not None:
+                recorder.close()
+                with self._lock:
+                    self._active_recording_dir = None
+
+    def _loop_gate_recording(self) -> None:
+        """Open-loop Gate Perception + 2D SLAM + Arcade Overlay playback over recorded gate videos."""
+        with self._lock:
+            vpath_str = self._config.video_path
+        if not vpath_str:
+            raise FileNotFoundError("No video file selected. Choose a recording before starting.")
+        vpath = self._resolve_path(vpath_str)
+        if not vpath.exists():
+            raise FileNotFoundError(f"Video file not found: {vpath}")
+        with self._lock:
+            self._active_track_name = f"Gate Rec: {vpath.name}"
+
+        perception = GatePerception()
+        mapper = GateArenaMapper(delay_steps=6)
+        controller = GateNavigationController(
+            GateControllerConfig(gate_count=perception.spec.gate_count, wait_for_traffic_light=True)
+        )
+        overlay = GateOverlayRenderer(gate_count=perception.spec.gate_count)
+        recorder: RaceRecorder | None = None
+
+        try:
+            while not self._stop_event.is_set():
+                source = VideoFileSource(vpath)
+                perception.reset()
+                mapper.reset()
+                controller.reset()
+                overlay.reset()
+                with source:
+                    dt = 1.0 / max(source.fps, 1.0)
+                    ema_fps = source.fps
+                    while not self._stop_event.is_set():
+                        t0 = time.perf_counter()
+                        with self._lock:
+                            overlay_on = self._config.overlay_enabled
+                            want_record = self._config.record_enabled
+                            rec_name = self._config.record_name
+                            auto_speed_pct = self._config.auto_speed_pct
+                            do_reset = self._pending_reset
+                            self._pending_reset = False
+                        if do_reset:
+                            break
+                        recorder = self._sync_recorder(recorder, want_record, source.fps, "rec_gates", rec_name)
+                        if recorder is not None:
+                            recorder.set_gates_mapper(mapper)
+
+                        frame = source.read()
+                        if frame is None:
+                            break
+                        p_state = perception.process(frame, target_gate=controller._target_gate)
+                        map_snap = mapper.update(p_state)
+                        decision = controller.compute(p_state, mapper, dt)
+                        cmd = self._scale_auto_command(decision.command, auto_speed_pct)
+                        controller.notify_executed_command(cmd, dt)
+                        mapper.predict_odometry(cmd, dt)
+
+                        proc_s = max(time.perf_counter() - t0, 1e-6)
+                        ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
+                        ovl_img: np.ndarray | None = None
+                        if overlay_on or recorder is not None:
+                            ovl_img = overlay.render(
+                                frame,
+                                p_state,
+                                cmd,
+                                map_snapshot=map_snap,
+                                decision=decision,
+                                measured_fps=ema_fps,
+                                mode="GATES REC",
+                                elapsed_time=frame.timestamp,
+                            )
+                        if recorder is not None and ovl_img is not None:
+                            recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
+
+                        view_img = ovl_img if (overlay_on and ovl_img is not None) else frame.image
+                        self._publish_jpeg(_encode_jpeg(_resize_to_height(view_img, self.video_display_height)))
+                        with self._lock:
+                            self._telemetry = TelemetrySnapshot(
+                                fps=round(ema_fps, 1),
+                                frame_id=frame.frame_id,
+                                wheel=round(cmd.wheel, 1),
+                                speed=round(cmd.speed, 1),
+                                frame_valid=p_state.is_valid,
+                                lap=decision.gates_passed,
+                                elapsed_time=round(frame.timestamp, 2),
+                                target_gate=decision.target_gate,
+                                gates_passed=decision.gates_passed,
+                                gate_count=perception.spec.gate_count,
+                                traffic_light_state=p_state.traffic_light.debounced_color,
+                                ctrl_mode=decision.mode,
+                                mapped_gates_count=len(map_snap.gates),
+                            )
+                        sleep_s = dt - (time.perf_counter() - t0)
+                        if sleep_s > 0.001:
+                            self._stop_event.wait(timeout=sleep_s)
+                with self._lock:
+                    should_loop = self._config.loop_video
+                if not should_loop:
+                    break
+        finally:
+            if recorder is not None:
+                recorder.close()
+                with self._lock:
+                    self._active_recording_dir = None
 
     def _loop_simulator(self) -> None:
         perception = self._perception_factory()

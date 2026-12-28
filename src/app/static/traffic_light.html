@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Gate 1 Traffic Light — ArUco #60</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #0a0c10;
+      color: #f1f5f9;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+    /* Match exact M8/M9 phone aspect proportions (82 x 168 mm):
+       ArUco #60 centered at top (25% height), 3 circular lenses vertically spaced below it */
+    .phone-stage {
+      flex: 1;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+    }
+    .housing {
+      height: min(86vh, 178vw);
+      width: calc(min(86vh, 178vw) * 0.50);
+      background: #101318;
+      border: 3px solid #2c3340;
+      border-radius: 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2.8% 6%;
+      gap: 3.5%;
+    }
+    .anchor-card {
+      width: 48.75%;
+      aspect-ratio: 1 / 1;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .anchor-card img {
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      display: block;
+    }
+    .lamps-box {
+      flex: 1;
+      width: 82%;
+      background: #090b0e;
+      border: 2px solid #262c36;
+      border-radius: 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-around;
+      padding: 6% 0;
+    }
+    .lamp {
+      width: 58%;
+      aspect-ratio: 1 / 1;
+      border-radius: 50%;
+      transition: background 0.12s, box-shadow 0.12s;
+      border: 2px solid rgba(255,255,255,0.08);
+    }
+    .lamp-red    { background: #3a1214; }
+    .lamp-yellow { background: #3b3010; }
+    .lamp-green  { background: #103818; }
+
+    .lamp-red.lit {
+      background: radial-gradient(circle, #ffc6c6 0%, #ff2626 52%, #d90416 100%);
+      box-shadow: 0 0 32px 10px rgba(255, 36, 36, 0.85);
+    }
+    .lamp-yellow.lit {
+      background: radial-gradient(circle, #fff8cc 0%, #ffd60a 52%, #e09f00 100%);
+      box-shadow: 0 0 32px 10px rgba(255, 214, 10, 0.85);
+    }
+    .lamp-green.lit {
+      background: radial-gradient(circle, #d6ffdc 0%, #22e644 52%, #00b82e 100%);
+      box-shadow: 0 0 32px 10px rgba(34, 230, 68, 0.85);
+    }
+
+    .controls {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 8px 10px 12px;
+      background: rgba(16, 20, 28, 0.92);
+      border-top: 1px solid #222936;
+      flex-wrap: wrap;
+    }
+    .ctrl-btn {
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 0.85rem;
+      font-weight: 700;
+      padding: 8px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .ctrl-btn.active { border-color: #38bdf8; background: #0369a1; }
+    .ctrl-btn.red.active    { border-color: #f87171; background: #b91c1c; }
+    .ctrl-btn.yellow.active { border-color: #facc15; background: #a16207; }
+    .ctrl-btn.green.active  { border-color: #4ade80; background: #15803d; }
+    .status-note {
+      font-size: 0.78rem;
+      color: #94a3b8;
+      margin-left: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="phone-stage">
+    <div class="housing" id="housing">
+      <div class="anchor-card">
+        <img src="/api/traffic-light/anchor.png" alt="ArUco #60 Traffic Light Anchor" />
+      </div>
+      <div class="lamps-box">
+        <div class="lamp lamp-red lit" id="lampRed"></div>
+        <div class="lamp lamp-yellow" id="lampYellow"></div>
+        <div class="lamp lamp-green" id="lampGreen"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button class="ctrl-btn" id="btnAuto" type="button">AUTO START</button>
+    <button class="ctrl-btn red active" id="btnRed" type="button">RED</button>
+    <button class="ctrl-btn yellow" id="btnYellow" type="button">YELLOW</button>
+    <button class="ctrl-btn green" id="btnGreen" type="button">GREEN</button>
+    <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
+    <span class="status-note" id="statusNote">RED (Manual)</span>
+  </div>
+
+  <script>
+    (() => {
+      const lamps = {
+        red: document.getElementById("lampRed"),
+        yellow: document.getElementById("lampYellow"),
+        green: document.getElementById("lampGreen"),
+      };
+      const btns = {
+        auto: document.getElementById("btnAuto"),
+        red: document.getElementById("btnRed"),
+        yellow: document.getElementById("btnYellow"),
+        green: document.getElementById("btnGreen"),
+      };
+      const note = document.getElementById("statusNote");
+      let timers = [];
+
+      function clearTimers() {
+        for (const t of timers) clearTimeout(t);
+        timers = [];
+      }
+
+      function setLamp(color, label) {
+        for (const [k, el] of Object.entries(lamps)) {
+          el.classList.toggle("lit", k === color);
+        }
+        note.textContent = label || color.toUpperCase();
+      }
+
+      function setActiveBtn(key) {
+        for (const [k, el] of Object.entries(btns)) {
+          el.classList.toggle("active", k === key);
+        }
+      }
+
+      function startAutoSequence() {
+        clearTimers();
+        setActiveBtn("auto");
+        const redMs = Math.round(2500 + Math.random() * 2500);
+        setLamp("red", `AUTO: RED (${(redMs / 1000).toFixed(1)}s)`);
+        timers.push(setTimeout(() => {
+          setLamp("yellow", "AUTO: YELLOW (1.0s)");
+        }, redMs));
+        timers.push(setTimeout(() => {
+          setLamp("green", "AUTO: GREEN - GO!");
+        }, redMs + 1000));
+      }
+
+      btns.auto.addEventListener("click", startAutoSequence);
+      btns.red.addEventListener("click", () => { clearTimers(); setActiveBtn("red"); setLamp("red", "RED (Manual)"); });
+      btns.yellow.addEventListener("click", () => { clearTimers(); setActiveBtn("yellow"); setLamp("yellow", "YELLOW (Manual)"); });
+      btns.green.addEventListener("click", () => { clearTimers(); setActiveBtn("green"); setLamp("green", "GREEN (Manual)"); });
+      document.getElementById("btnFullscreen").addEventListener("click", () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

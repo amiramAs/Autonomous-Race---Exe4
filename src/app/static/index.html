@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Autonomous Race — Control Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=51" />
+  <link rel="stylesheet" href="/static/styles.css?v=52" />
 </head>
 <body>
   <header class="topbar">
@@ -115,6 +115,10 @@
           <div class="metric hidden" id="metricGateHits">
             <span class="metric-label">Pillar Hits</span>
             <span class="metric-val" id="telGateHits">0</span>
+          </div>
+          <div class="metric hidden" id="metricMappedGates">
+            <span class="metric-label">Mapped Gates</span>
+            <span class="metric-val" id="telMappedGates">0 / 10</span>
           </div>
           <div class="metric dup-in-overlay">
             <span class="metric-label">Elapsed</span>
@@ -311,6 +315,10 @@
           </div>
           <input type="range" id="gateDelayRange" class="range-full" min="100" max="1000" step="20" value="240" />
         </div>
+
+        <a class="btn btn-secondary mt-md" href="/traffic-light" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;">
+          Open Phone Traffic Light (/traffic-light)
+        </a>
       </div>
 
       <!-- Real Car Settings -->
@@ -564,7 +572,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=51"></script>
+  <script src="/static/app.js?v=52"></script>
 </body>
 </html>
 

@@ -269,27 +269,22 @@
       btn.classList.toggle("active", btn.dataset.arena === (cfg.arena_mode || "track"));
     });
 
-    // Source Mode buttons (hide Part 1 Recording playback tab when in Gate Arena mode)
+    // Source Mode buttons (Simulator, Real Car, Recording all available in both Track & Gate Arena modes)
     document.querySelectorAll("#sourceModeGroup .seg-btn").forEach((btn) => {
-      const isRecBtn = btn.dataset.source === "recording";
-      btn.classList.toggle("hidden", isGateArena && isRecBtn);
+      btn.classList.remove("hidden");
       btn.classList.toggle("active", btn.dataset.source === cfg.source_mode);
     });
 
-    // Drive Mode buttons (hide Autonomous completely in Gate Arena mode until M9)
-    const isRecording = !isGateArena && cfg.source_mode === "recording";
+    // Drive Mode buttons (Autonomous & Manual enabled in both Track and Gate Arena modes; manual disabled in recording)
+    const isRecording = cfg.source_mode === "recording";
     document.querySelectorAll("#driveModeGroup .seg-btn").forEach((btn) => {
       const isManualBtn = btn.dataset.drive === "manual";
       const isAutoBtn = btn.dataset.drive === "autonomous";
-      btn.classList.toggle("hidden", isGateArena && isAutoBtn);
+      btn.classList.remove("hidden");
       btn.disabled = isRecording && isManualBtn;
       btn.classList.toggle(
         "active",
-        isGateArena
-          ? isManualBtn
-          : isRecording
-            ? isAutoBtn
-            : btn.dataset.drive === cfg.drive_mode
+        isRecording ? isAutoBtn : btn.dataset.drive === cfg.drive_mode
       );
     });
     $("recordingDriveNote").classList.toggle("hidden", !isRecording);
@@ -298,10 +293,10 @@
     $("panelSim").classList.toggle("hidden", isGateArena || cfg.source_mode !== "sim");
     $("panelGates").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "sim");
     $("panelReal").classList.toggle("hidden", cfg.source_mode !== "real");
-    $("panelRecording").classList.toggle("hidden", isGateArena || cfg.source_mode !== "recording");
+    $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
 
     // Manual pad & Autonomous speed box visibility
-    const showManual = isGateArena || (cfg.drive_mode === "manual" && !isRecording);
+    const showManual = cfg.drive_mode === "manual" && !isRecording;
     $("manualCard").classList.toggle("hidden", !showManual);
     $("autoSpeedBox").classList.toggle("hidden", showManual);
 
@@ -444,10 +439,11 @@
     $("telFps").textContent = (tel.fps ?? 0).toFixed(1);
 
     // Gate Arena telemetry metrics
-    const showGateMetrics = isGateArena && cfg.source_mode === "sim";
+    const showGateMetrics = isGateArena;
     $("metricTargetGate").classList.toggle("hidden", !showGateMetrics);
     $("metricTrafficLight").classList.toggle("hidden", !showGateMetrics);
-    $("metricGateHits").classList.toggle("hidden", !showGateMetrics);
+    $("metricGateHits").classList.toggle("hidden", !showGateMetrics || cfg.source_mode !== "sim");
+    $("metricMappedGates").classList.toggle("hidden", !showGateMetrics);
     if (showGateMetrics) {
       const totalG = tel.gate_count ?? 10;
       $("telTargetGate").textContent = tel.race_finished
@@ -457,6 +453,7 @@
       $("telTrafficLight").textContent = tel.false_start ? `${tlState} (FALSE)` : tlState;
       $("telTrafficLight").className = "metric-val " + (tlState === "GREEN" && !tel.false_start ? "ok" : "bad");
       $("telGateHits").textContent = String(tel.gate_collision_count ?? 0);
+      $("telMappedGates").textContent = `${tel.mapped_gates_count ?? 0} / ${totalG}`;
       $("offTrackBanner").textContent = tel.false_start ? "FALSE START" : "WALL / PROP HIT";
     } else {
       $("offTrackBanner").textContent = "OFF TRACK";
