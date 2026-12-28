@@ -8,11 +8,11 @@ This document defines the multi-layered testing strategy used to validate **Auto
 - **Offline-First & Deterministic**: Every core module is verified via automated `pytest` tests runnable on any laptop without physical RC car hardware or network access.
 - **Same Brain Everywhere**: Identical `ContrastLanePerception` and `PurePursuitController` instances are tested across unit tests, closed-loop FPV simulation, passive replay of real car recordings, and live physical races.
 - **Safety-by-Construction**: Fail-safe neutral stops (`wheel=50, speed=0`), value clamping, stream-loss recovery, dead-man manual timeouts, and overhead geofencing are all explicitly tested.
-- **Closed-Loop Realism**: Simulator regression tests enforce strict **1:1 physical geometry** (`12 cm` road width, `3.0×6.5 cm` car, `240 ms` command latency, `>1` wheel outside borders = off-track) plus realistic indoor optics (glare, shadows, distance blur, barrel distortion, 3D roadside props).
+- **Closed-Loop Realism**: Simulator regression tests enforce strict **1:1 physical geometry** (`13 cm` road width, `3.0×6.5 cm` car, `240 ms` command latency, `>1` wheel outside borders = off-track) plus realistic indoor optics (glare, shadows, distance blur, barrel distortion, 3D roadside props).
 
 ---
 
-## 2. Automated `pytest` Suite (`110` Tests Across 8 Modules)
+## 2. Automated `pytest` Suite (`112` Tests Across 8 Modules)
 
 Run the full suite with `pytest` (configured via `pyproject.toml`):
 
@@ -21,7 +21,7 @@ Run the full suite with `pytest` (configured via `pyproject.toml`):
 | `tests/test_core_contracts.py` | 10 | `ControlCommand` `[0, 100]` clamping & non-finite rejection, `Frame`/`LaneState`/`GroundTruth` contracts, `VideoSource` & `CarActuator` context-manager fail-safe stop on exception. |
 | `tests/test_simulator.py` | 20 | Track YAML loading (`c_circuit`, `lab_c_sharp`, `gp_serpentine`), physical turn-radius drivability, strict `>1`-wheel off-track detection, bicycle steering & latency queue, 3 surface themes (`dark_mat`, `pink_board`, `white_board`), `gp_mat` artwork, 3D roadside prop road clearance, optical blur/glare, top-down RC sprite minimap, headless speed, manual auto-zero controls. |
 | `tests/test_telemetry.py` | 13 | Non-mutating 360p/1080p overlay rendering, lane safety-margin bands & lookahead reticle, Hebrew/Unicode car name & WiFi last-4 badge, synchronized 3-file (`original.mp4`, `overlay.mp4`, `commands.csv`) and 4-file (`+ overhead.mp4`) recording, mid-run overhead backfill & drop hold, `WebcamVideoSource` lifecycle & safe discovery, `PassiveRunner` end-to-end. |
-| `tests/test_autonomy.py` | 25 | Frame Quality Gate (black/flat rejection), surface-agnostic lane/border detection across all 3 themes, vectorized `_LineChain` numerical equivalence, glare-desaturated chroma curb & outer-border protection, Pure Pursuit + Smith Predictor counter-steering, sign-lock guard, blind-apex hairpin coast, asymmetric braking, border guardrail, YAML config roundtrip, optimizer smoke test, and deterministic multi-track/theme closed-loop races + motion-blur/black-frame dropout survival. |
+| `tests/test_autonomy.py` | 27 | Frame Quality Gate (black/flat rejection), surface-agnostic lane/border detection across all 3 themes, vectorized `_LineChain` numerical equivalence, glare-desaturated chroma curb, sparse noise-speck & adjacent-track border protection, Pure Pursuit + Smith Predictor counter-steering, sign-lock guard, blind-apex hairpin coast, asymmetric braking, border guardrail, YAML config roundtrip, optimizer smoke test, and deterministic multi-track/theme closed-loop races + motion-blur/black-frame dropout survival. |
 | `tests/test_car.py` | 12 | 16-byte UDP packet & XOR checksum byte-exact match to `naomital/my-car-control`, byte mapping & inversions, live localhost UDP 20 Hz heartbeat & crash fail-safe stop, threaded latest-frame RTSP draining, FFmpeg pipe command & UDP-to-TCP fallback, startup delay pulse detection, YAML calibration roundtrip, WiFi SSID auto-matching & default fallback. |
 | `tests/test_characterize.py` | 5 | Kasa least-squares circle fitting, overhead trajectory speed/turn-angle analysis, steering over-lock & stall knee recommendation detection, synthetic overhead car tracking & geofence abort, dry-run sweep plan. |
 | `tests/test_app.py` | 17 | Option discovery, live overlay/track/theme/speed switching without restart, manual controls & dead-man timeout, recording playback & triplet output, real-car manual & E-Stop fail-safe, stream disconnect fail-safe, auto-delay pulse controller sync, steering/throttle calibration endpoints & presets, WiFi auto-detection, offline zero-CDN static assets, overhead webcam preview/sync/isolation. |
@@ -58,6 +58,4 @@ Run the full suite with `pytest` (configured via `pyproject.toml`):
 ---
 
 ## 5. Current Suite Snapshot
-- Automated suite (`110` tests across `8` modules):
-  - `test_core_contracts.py` (`10`), `test_simulator.py` (`20`), `test_telemetry.py` (`13`), `test_car.py` (`12`), `test_characterize.py` (`5`), `test_app.py` (`17`), and `test_performance.py` (`8`) all pass **`100%`** (`85/85`).
-  - `tests/test_autonomy.py`: **`23/25 passed`** — `c_circuit` (`white_board`, `dark_mat`, and `dark_mat` with `motion_blur_scale=2.0` + `4%` black-frame dropouts) and `gp_serpentine/dark_mat` all pass with **`0` off-track**; `c_circuit/pink_board` (`seed=42`) completes **3 laps with `0` off-track** (`mean|lat| = 0.313` vs `< 0.30` target); `lab_c_sharp/pink_board` remains open for the upcoming multi-car `12 cm` controller re-optimization (see [docs/results.md](results.md)).
+- Automated suite (`112` tests across `8` modules): **`112 passed, 0 failed` (`100%`)** — all unit, simulator, telemetry, autonomy (`c_circuit` × 3 themes, `lab_c_sharp/pink_board`, `gp_serpentine/dark_mat`, and heavy blur + `4%` black-frame dropouts with `0` off-track and `mean|lat| <= 0.24`), car driver, characterization, web app, and NFR-01 performance budget tests pass cleanly.

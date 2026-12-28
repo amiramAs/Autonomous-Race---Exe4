@@ -30,7 +30,7 @@ ALL_TRACKS = [TRACK_C, TRACK_LAB_C, TRACK_GP_SERPENTINE]
 @pytest.mark.parametrize("track_path", ALL_TRACKS)
 def test_track_loads_and_starts_on_centerline(track_path: Path) -> None:
     track = Track.from_yaml(track_path)
-    assert track.road_width_m == pytest.approx(0.12, abs=1e-4)
+    assert track.road_width_m == pytest.approx(0.13, abs=1e-4)
     assert track.total_length_m > 2.0
     x, y, heading = track.start_pose()
     proj = track.project(x, y, heading)

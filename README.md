@@ -52,7 +52,7 @@ The contrast-based perception pipeline detects dashed centerlines and solid lane
 | **Perception + Control CPU Time** | `25.4 ms` median (`48.1 ms` max) | **`6.3–9.0 ms`** median (`16.7 ms` max) | **Vectorized CV + worker offload** |
 | **In-Motion End-to-End Delay** | `~400–450 ms` | **`~220–240 ms`** (`6` frames @ `25 FPS`) | **Stable tight-hairpin control** |
 | **1:1 FPV Simulator Throughput** | `~38 FPS` | **`~105 FPS`** closed-loop | **`~2.8×` faster** with 3D props & optics |
-| **Automated Verification Suite** | — | **`110` `pytest` tests** (`8` modules) | **Unit, sim, glare/blur & fail-safe gates** |
+| **Automated Verification Suite** | — | **`112` `pytest` tests** (`8` modules) | **`100%` passing** (unit, sim, glare/blur, perf & fail-safe gates) |
 
 <details>
 <summary><strong>Sim-to-Real Challenges & Engineering Wins (Click to expand)</strong></summary>
@@ -105,7 +105,7 @@ flowchart LR
 | Package | Responsibility |
 | --- | --- |
 | `src/core/` | Shared data models (`Frame`, `LaneState`, `ControlCommand`, `GroundTruth`) and interfaces (`VideoSource`, `CarActuator`). |
-| `src/simulator/` | Swappable 1:1 physical-scale (`12 cm`) tracks, RC car physics (`0.85 m/s`, `21.5°`, configurable delay), realistic FPV renderer with 3D roadside props & optics, Ground Truth API (`>1` wheel off-track), fast headless mode. |
+| `src/simulator/` | Swappable 1:1 physical-scale (`13 cm`) tracks, RC car physics (`0.85 m/s`, `21.5°`, configurable delay), realistic FPV renderer with 3D roadside props & optics, Ground Truth API (`>1` wheel off-track), fast headless mode. |
 | `src/autonomy/` | Autonomous driving brain split into `perception` (frame gate + glare-resilient contrast lane CV) and `control` (delay-compensated Pure Pursuit + Smith Predictor). |
 | `src/telemetry/` | Real-time racing-HUD overlay (yellow centerline, cyan borders, safety margins, wheel/speed %, car/WiFi badge), USB overhead webcam source, and synchronized video + CSV recording. |
 | `src/car/` | Physical WiFi RC car adapter: low-latency FFmpeg RTSP reader, ~20Hz UDP heartbeat, WiFi SSID preset auto-matching, calibration, delay measurement, characterization sweep, and fail-safe stop. |
@@ -130,7 +130,7 @@ flowchart LR
 │   └── features/                      # Compact single-file feature notes (M1–M4)
 ├── recordings/                        # Recorded race sessions & characterization outputs (gitignored)
 ├── src/                               # Source packages (core, simulator, autonomy, telemetry, car, app)
-├── tests/                             # Automated pytest test suite (110 tests across 8 modules)
+├── tests/                             # Automated pytest test suite (112 tests across 8 modules)
 ├── pyproject.toml                     # Pytest configuration
 ├── requirements.txt                   # Python dependencies
 ├── TASKS.md                           # Step-by-step milestone & task tracker

@@ -29,8 +29,8 @@ class PerceptionConfig:
     bg_blur_kernel_x: int = 33
     min_frame_brightness: float = 12.0
     min_frame_std: float = 3.0
-    polarity_dark_thresh: float = 82.0
-    polarity_light_thresh: float = 96.0
+    polarity_dark_thresh: float = 66.0
+    polarity_light_thresh: float = 78.0
     bright_line_min_contrast: float = 17.0
     dark_line_min_contrast: float = 14.0
     max_white_saturation: float = 105.0  # Rejects yellow strips, red curbs & green grass on dark_mat
@@ -206,7 +206,7 @@ class ContrastLanePerception(Perception):
         core = gray_roi[int(rh * 0.45) : int(rh * 0.95), int(rw * 0.22) : int(rw * 0.78)]
         med = float(np.median(core))
         if self._polarity is None:
-            self._polarity = "bright_on_dark" if med < 88.0 else "dark_on_light"
+            self._polarity = "bright_on_dark" if med < 72.0 else "dark_on_light"
         elif self._polarity == "bright_on_dark" and med > self.config.polarity_light_thresh:
             self._polarity = "dark_on_light"
         elif self._polarity == "dark_on_light" and med < self.config.polarity_dark_thresh:
@@ -353,10 +353,15 @@ class ContrastLanePerception(Perception):
                 ch.is_dashed = False
                 ch.is_solid = True
             else:
+                # Never classify sparse 2-point background noise specks (fill < 0.35) as a dashed centerline
+                min_dash_fill = 0.35 if len(ch.points) <= 2 else 0.25
                 ch.is_dashed = (
-                    (gaps >= 1 and ch.fill_ratio <= 0.84)
-                    or (gaps >= 2 and ch.fill_ratio <= 0.89)
-                    or (ch.fill_ratio < 0.68 and len(ch.points) >= 3)
+                    ch.fill_ratio >= min_dash_fill
+                    and (
+                        (gaps >= 1 and ch.fill_ratio <= 0.84)
+                        or (gaps >= 2 and ch.fill_ratio <= 0.89)
+                        or (ch.fill_ratio < 0.68 and len(ch.points) >= 3)
+                    )
                 )
                 ch.is_solid = (
                     not ch.is_dashed
@@ -382,16 +387,29 @@ class ContrastLanePerception(Perception):
         hw_ref = self._expected_half_width(0.72, proc_w)
 
         # Evaluate each chain as candidate dashed centerline.
+        # Filter out sparse 2-point background noise specks (e.g. 3D props / distant track texture)
+        # that have almost no continuous contrast pixels between their endpoints.
+        valid_chains = [
+            c
+            for c in chains
+            if not (c.fill_ratio < 0.22 or (len(c.points) <= 2 and c.fill_ratio < 0.38))
+        ]
+        if not valid_chains:
+            valid_chains = chains
+
         # Prefer chains reaching the lower half of the ROI so tiny top-edge background fragments
-        # cannot steal centerline role from a real lower-half dashed line.
-        min_y_bot = roi_h * 0.48 if any(c.y_bottom >= roi_h * 0.48 for c in chains) else roi_h * 0.35
+        # cannot steal centerline role from a real lower-half dashed line or foreground border.
+        has_foreground = any(c.y_bottom >= roi_h * 0.72 and len(c.points) >= 4 for c in valid_chains)
+        min_y_bot = roi_h * 0.48 if any(c.y_bottom >= roi_h * 0.48 for c in valid_chains) else roi_h * 0.35
         best_c: _LineChain | None = None
         best_c_score = -1e9
 
-        for ch in chains:
+        for ch in valid_chains:
             cx_bot = ch.x_at_y(roi_h * 0.88)
             cx_ref = ch.x_at_y(y_ref)
             if ch.y_bottom < min_y_bot:
+                continue
+            if has_foreground and len(ch.points) <= 3 and ch.y_bottom < roi_h * 0.62:
                 continue
             # Ignore tiny 2-3 point fragments clipped against the far left/right frame edge
             x_bot_own = ch.x_at_y(ch.y_bottom)
@@ -477,6 +495,14 @@ class ContrastLanePerception(Perception):
                     span = xb - xa
                     if 1.55 * hw_ref <= span <= 2.75 * hw_ref:
                         mid = 0.5 * (xa + xb)
+                        # Both borders must actually straddle (or sit near) prior_cx;
+                        # never pair the current outer border with an adjacent track's border!
+                        if (
+                            abs(mid - prior_cx) > 0.95 * hw_ref
+                            or xa > prior_cx + 0.40 * hw_ref
+                            or xb < prior_cx - 0.40 * hw_ref
+                        ):
+                            continue
                         pscore = 2.0 - abs(mid - prior_cx) / (proc_w * 0.5)
                         if a.is_solid:
                             pscore += 1.0
@@ -498,7 +524,7 @@ class ContrastLanePerception(Perception):
         right_b: _LineChain | None = None
         right_best = float("inf")
 
-        for other in chains:
+        for other in valid_chains:
             if other is best_c:
                 continue
             if best_c.is_solid and not best_c.is_dashed:
@@ -563,10 +589,18 @@ class ContrastLanePerception(Perception):
                     and (neighbor.num_gaps == 0 or nb_is_outer_sweep)
                 ):
                     return left_b, best_c, right_b
-                # Preserve true left/right ordering: never drop right_b and flip a left border into RB
+                # Preserve true left/right ordering ONLY if the pair actually straddles/frames prior_cx;
+                # otherwise the neighbor belongs to an adjacent track loop and best_c is a lone border.
                 if right_b is not None:
-                    return best_c, None, right_b
-                return left_b, None, best_c
+                    pair_mid = 0.5 * (c_ref + right_b.x_at_y(y_ref))
+                    if abs(pair_mid - prior_cx) <= 0.95 * hw_ref:
+                        return best_c, None, right_b
+                    right_b = None
+                elif left_b is not None:
+                    pair_mid = 0.5 * (left_b.x_at_y(y_ref) + c_ref)
+                    if abs(pair_mid - prior_cx) <= 0.95 * hw_ref:
+                        return left_b, None, best_c
+                    left_b = None
             if left_b is None and right_b is None and (best_c.num_gaps == 0 or best_c.is_curb_like):
                 # Use diagonal sweep slope: an outer left border sweeps bottom-left -> top-right (dx > 0);
                 # an outer right border sweeps bottom-right -> top-left (dx < 0).

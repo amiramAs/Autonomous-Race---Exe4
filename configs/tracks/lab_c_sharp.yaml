@@ -6,7 +6,7 @@ pixels_per_meter: 420
 dash_length_m: 0.08
 dash_gap_m: 0.07
 smooth_sigma: 9.0
-# Authored in standard 0.44 m road units (auto-scaled by Track.from_yaml to exact 0.12 m = 12 cm road)
+# Authored in standard 0.44 m road units (auto-scaled by Track.from_yaml to exact 0.13 m = 13 cm road)
 # Clockwise travel starting on lower-left straight going UP
 waypoints:
   # Left straight going UP

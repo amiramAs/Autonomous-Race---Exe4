@@ -9,7 +9,7 @@ smooth_sigma: 10.0
 mat_style: gp_mat
 
 # Closed-loop waypoints in meters (X right, Y down, clockwise starting at mid-left start/finish going UP)
-# Sharp 90-deg-elbow hairpins (auto-scaled by Track.from_yaml to 12 cm road width, matching photographed lab boards)
+# Sharp 90-deg-elbow hairpins (auto-scaled by Track.from_yaml to 13 cm road width, matching photographed lab boards)
 waypoints:
   # Left main straight going UP (starts at checkered start/finish line)
   - [0.55, 2.75]

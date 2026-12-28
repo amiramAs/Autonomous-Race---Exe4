@@ -13,7 +13,7 @@ import yaml
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame, LaneState
 
 _DEFAULT_CONTROLLER_YAML = Path("configs/controller.yaml")
-_DEFAULT_SAFETY_MARGIN_RATIO = 0.40
+_DEFAULT_SAFETY_MARGIN_RATIO = 0.38
 
 
 def _load_default_safety_margin_ratio() -> float:

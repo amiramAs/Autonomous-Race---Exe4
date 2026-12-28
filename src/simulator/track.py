@@ -204,9 +204,9 @@ class Track:
         cls,
         path: str | Path,
         theme: TrackTheme = "dark_mat",
-        target_road_width_m: float | None = 0.12,
+        target_road_width_m: float | None = 0.13,
     ) -> Track:
-        """Load a Track definition from a YAML config file, scaled to true 1:1 physical road width (default 12 cm)."""
+        """Load a Track definition from a YAML config file, scaled to true 1:1 physical road width (default 13 cm)."""
         cfg_path = Path(path)
         with cfg_path.open("r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh)

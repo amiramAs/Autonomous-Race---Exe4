@@ -456,3 +456,57 @@ def test_glare_desaturated_curb_classified_via_chroma_and_never_steals_centerlin
     assert lb is curb_chain
     assert center is center_chain
     assert rb is None
+
+
+def test_sparse_upper_noise_speck_never_steals_centerline_from_foreground_border() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    perc._prev_bottom_cx = 93.0
+    # Real 9-point foreground right border sweeping bottom-right -> top-left
+    right_border = _LineChain(
+        points=[(218.0 - i * 18.0, 70.0 - i * 4.2, 100.0) for i in range(9)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=1.0,
+        num_gaps=0,
+    )
+    # Degenerate 2-point background noise speck in upper right (fill=0.07)
+    noise_speck = _LineChain(
+        points=[(298.5, 36.0, 30.0), (305.5, 23.0, 30.0)],
+        is_solid=False,
+        is_dashed=False,
+        fill_ratio=0.07,
+        num_gaps=0,
+    )
+    lb, center, rb = perc._assign_lane_roles([right_border, noise_speck], roi_h=74, proc_w=320)
+    assert center is None
+    assert lb is None
+    assert rb is right_border
+
+
+def test_adjacent_track_solid_border_does_not_flip_outer_border_role() -> None:
+    from src.autonomy.perception import _LineChain
+
+    perc = ContrastLanePerception()
+    perc._prev_bottom_cx = 108.0
+    # Real sweeping right border (x_ref ~ 158, right of prior_cx=108)
+    real_rb = _LineChain(
+        points=[(222.0 - i * 17.0, 70.0 - i * 4.2, 100.0) for i in range(10)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=1.0,
+        num_gaps=0,
+    )
+    # Adjacent track's solid border entering on the far right edge
+    adjacent_far_right = _LineChain(
+        points=[(313.0 - i * 25.0, 45.0 - i * 4.5, 90.0) for i in range(3)],
+        is_solid=True,
+        is_dashed=False,
+        fill_ratio=0.90,
+        num_gaps=0,
+    )
+    lb, center, rb = perc._assign_lane_roles([real_rb, adjacent_far_right], roi_h=74, proc_w=320)
+    assert center is None
+    assert lb is None
+    assert rb is real_rb

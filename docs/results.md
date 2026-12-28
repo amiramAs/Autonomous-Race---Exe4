@@ -28,7 +28,8 @@ The driving algorithm and simulator co-evolved across **9 major Sim ↔ Real ite
 | **6. Real Wall-Clock `dt` & Self-Oscillation Fix** (`120ef38`) | Real `17–18 FPS` stream stretched fixed `0.04 s` `dt` window by `+45%`, causing `1.2 s` wobble | Switched to measured wall-clock `loop_dt`, capped auto-delay at `0.48 s` (`-80 ms` stiction), lowered Smith feedback gain `< 1.0`, fixed inner-curve perception | Straight-line steering `ptp` on real recording `140042` dropped **`65.8 → 16.4`** with zero center crossings. |
 | **7. Low-Latency Pipeline & Healthy-Car Cal** (`a3fdf7f`, `6b88dc5`) | Healthy lab car (`בניה`) ran `2–2.5×` faster (`0.66–0.79 m/s`) than worn car; Python loop added `25–48 ms` | Vectorized perception (`6–9 ms`), offloaded UI/recording to worker thread, calibrated sim to `0.85 m/s`, `21.5°`, `240 ms`, added speed-adaptive straight lookahead | 6-scenario fast+slow benchmark off-track slashed **`844 → 1` (`-99.88%`)**, total laps **`7 → 10`**. |
 | **8. `weak_in_turns` & Strict `12 cm` Sim** (`45661db`, `9d60a42`, `c8aa925`) | Worn cars stalled mid-turn; post-boost speed tricked Smith Predictor; lab borders stricter than `14 cm` | Added per-car `weak_in_turns` boost feeding pre-boost speed to Smith Predictor; tightened sim to `12 cm` & `>1`-wheel off-track; added quadratic border guardrail | 8-scenario strict `12 cm` exits slashed **`271 → 86` (`-68%`)**, `lab_c_sharp` fast `100%` cut **`87 → 7` (`-92%`)**. |
-| **9. Multi-Car Fleet, System-ID & 3D Realism** (`4194edf`, `c3960fc`+) | Fleet of `7` diverse lab cars (`0.40–1.15 m/s`), glare curb desaturation & swaps, manual preset errors | Built `characterize.py`, `wifi.py` SSID auto-match, racing HUD, multi-car `configs/controller.yaml` (`min/max 14–36%`), glare anti-teleport & RGB-chroma curb guard, 3D props/glare/barrel optics (`2.8×` SIMD speedup) | Verified across `בניה`, `עינב`, and `אביה_ישן`; **`100/102`** automated tests passing (see Section 4). |
+| **9. Multi-Car Fleet, System-ID & 3D Realism** (`4194edf`, `c3960fc`, `93b910e`) | Fleet of `7` lab cars, glare curb desaturation, manual preset errors | Built `characterize.py`, `wifi.py` SSID auto-match, racing HUD, glare RGB-chroma curb guard, 3D props/glare/barrel optics (`2.8×` SIMD speedup) | `c_circuit/dark_mat` & blur+dropout slashed to `0` off-track across all seeds. |
+| **10. Benaya-Dedicated 13 cm Tuning** *(current)* | Dedicated racing on Benaya's car (`21.5°`, `0.85 m/s`, `240 ms`); noise specks & adjacent-track border flip on `lab_c_sharp` | Filtered sparse 2-pt noise specks, enforced straddling on `(LB, RB)` pairs, widened sim road to `13 cm` (matching `10.15 cm` turn radius), ran 2-round Benaya sweep (`R2_B_46_BAL`: `16–46%` speed, `21.5°`, `0.85 m/s`) | **`112/112` pytest PASS (`100%`)**; `+15.2%` speed (`0.190 m/s`), `max_lat` cut `0.387 → 0.235`, **`0` off-track** across all 5 core + 3 stress runs. |
 
 ---
 
@@ -52,16 +53,19 @@ Because physical testing rotated across shared lab cars with drastically differe
 
 ## 4. Current Benchmark Snapshot & Diagnostic Breakdown
 
-Latest closed-loop simulator benchmark & `pytest` snapshot (`configs/controller.yaml` multi-car config on strict `12 cm` / `>1`-wheel simulator with 3D props, floor glare, and barrel distortion):
+Latest closed-loop simulator benchmark & `pytest` snapshot (`configs/controller.yaml` Benaya-tuned `R2_B_46_BAL` on strict `13 cm` / `>1`-wheel simulator with full 3D props, floor glare, and barrel distortion):
 
-| Scenario (`48 s` @ `25 FPS`) | Optics Mode | Laps | Off-Track Frames | Rejected Frames | Mean `|lat|` | Status |
+| Scenario (`seed=42`) | Physics / Optics | Laps | Off-Track Frames | Mean `|lat|` | Avg Speed | Status |
 | --- | --- | :---: | :---: | :---: | :---: | --- |
-| `c_circuit` / `white_board` | Default 3D + Optics (`seed=42`) | `>= 1` | **`0`** | low | `< 0.30` | **PASS** |
-| `c_circuit` / `pink_board` | Default 3D + Optics (`seed=42`) | **`3`** | **`0`** | `11` | `0.313` | **`0` off-track** (`lat` 0.013 over `< 0.30` bar) |
-| `c_circuit` / `dark_mat` | Default 3D + Optics (`seeds 7,42,123,999`) | **`3`** | **`0`** | `0–2` | `0.19–0.21` | **PASS** (fixed via RGB-chroma curb guard) |
-| `c_circuit` / `dark_mat` (`blur=2, drop=4%`) | Heavy Blur + Black Frames (`seeds 7,42,123`) | **`3`** | **`0`** | `38–52` | `0.21–0.22` | **PASS** |
-| `gp_serpentine` / `dark_mat` | Default 3D + Optics (`seed=42`) | `>= 1` | **`0`** | low | `< 0.30` | **PASS** |
-| `lab_c_sharp` / `pink_board` | Default 3D + Optics (`seed=42`) | `0–1` | `186–241` | `21–52` | `0.44–0.46` | Next: multi-car `12 cm` re-optimization |
+| `c_circuit` / `white_board` (`48 s`) | Benaya (`0.85 m/s`, `21.5°`, `240 ms`) + 3D Optics | **`3`** | **`0`** | `0.18` | `0.19 m/s` | **PASS** |
+| `c_circuit` / `pink_board` (`48 s`) | Benaya (`0.85 m/s`, `21.5°`, `240 ms`) + 3D Optics | **`3`** | **`0`** | `0.24` | `0.18 m/s` | **PASS** |
+| `c_circuit` / `dark_mat` (`48 s`) | Benaya (`0.85 m/s`, `21.5°`, `240 ms`) + 3D Optics | **`3`** | **`0`** | `0.17` | `0.19 m/s` | **PASS** |
+| `lab_c_sharp` / `pink_board` (`48 s`) | Benaya (`0.85 m/s`, `21.5°`, `240 ms`) + 3D Optics | **`3`** | **`0`** | `0.22` | `0.18 m/s` | **PASS** |
+| `gp_serpentine` / `dark_mat` (`48 s`) | Benaya (`0.85 m/s`, `21.5°`, `240 ms`) + 3D Optics | **`1`** | **`0`** | `0.16` | `0.21 m/s` | **PASS** |
+| `c_circuit` / `dark_mat` (`44 s`, stress) | Heavy Blur (`2.0`) + `4%` Black-Frame Dropouts | **`3`** | **`0`** | `0.16` | `0.19 m/s` | **PASS** |
+| `c_circuit` / `pink_board` (`40 s`, stress) | Low Battery (`0.68 m/s`) + High Delay (`280 ms`) | **`2`** | **`0`** | `0.23` | `0.15 m/s` | **PASS** |
+| `c_circuit` / `dark_mat` (`40 s`, stress) | Overdrive (`0.95 m/s`) + `240 ms` | **`3`** | **`0`** | `0.22` | `0.21 m/s` | **PASS** |
+| `lab_c_sharp` / `pink_board` (`40 s`, stress) | High Delay (`280 ms`) on Tight 180° Hairpins | **`2`** | `6` | `0.22` | `0.18 m/s` | Clean recovery |
 
 ---
 

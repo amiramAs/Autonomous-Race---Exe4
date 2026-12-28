@@ -17,38 +17,38 @@ DEFAULT_CONTROLLER_CONFIG_PATH = Path("configs/controller.yaml")
 
 @dataclass(frozen=True)
 class PurePursuitConfig:
-    """Delay-compensated Pure Pursuit parameters tuned for 12 cm lab tracks (~240 ms, up to 0.85 m/s)."""
+    """Delay-compensated Pure Pursuit parameters tuned for Benaya's car on 13 cm lab tracks (0.85 m/s, 21.5 deg, 240 ms)."""
 
     wheelbase_m: float = 0.04
-    max_steer_deg: float = 19.6
+    max_steer_deg: float = 21.5
     lookahead_min_m: float = 0.148       # True camera ground-plane Z at lookahead_row_ratio=0.34 (for Smith transform)
     lookahead_max_m: float = 0.308       # Speed-adaptive PP straight-line lookahead ceiling (damps high-speed zigzag)
     lookahead_lateral_scale_m: float = 0.142
-    lateral_centering_gain: float = 0.044
-    heading_gain: float = 0.020
-    border_guard_start: float = 0.40     # |lateral_offset| where inward border repulsion starts
-    border_guard_max_m: float = 0.024    # Max inward border push (2.4 cm, scaled to 6 cm half-road to avoid bounce)
+    lateral_centering_gain: float = 0.052
+    heading_gain: float = 0.018
+    border_guard_start: float = 0.38     # |lateral_offset| where inward border repulsion starts
+    border_guard_max_m: float = 0.026    # Max inward border push (2.6 cm, scaled to 6.5 cm half-road to avoid bounce)
     error_kd: float = 0.0
-    steering_gain: float = 1.24
+    steering_gain: float = 1.16
     steer_expo: float = 0.44
     steer_ema_alpha: float = 0.45
     steer_rate_limit: float = 340.0
-    min_speed_pct: float = 14.0
-    max_speed_pct: float = 36.0
-    speed_curvature_gain: float = 4.4
-    speed_steer_gain: float = 2.1
-    speed_heading_gain: float = 2.7
-    speed_lookahead_gain: float = 3.2
+    min_speed_pct: float = 16.0
+    max_speed_pct: float = 46.0
+    speed_curvature_gain: float = 4.8
+    speed_steer_gain: float = 2.3
+    speed_heading_gain: float = 2.9
+    speed_lookahead_gain: float = 3.8
     speed_ema_alpha: float = 0.30
-    brake_ema_alpha: float = 0.90
-    corner_turnin_gain: float = 0.84
+    brake_ema_alpha: float = 0.92
+    corner_turnin_gain: float = 0.76
     max_invalid_coast_frames: int = 5
     hairpin_coast_frames: int = 12
     invalid_speed_decay: float = 0.80
     # Forward pose prediction (Smith Predictor) over measured WiFi/RTSP loop delay
     delay_compensation_s: float = 0.24
-    delay_comp_gain: float = 0.65
-    predicted_max_speed_mps: float = 0.80
+    delay_comp_gain: float = 0.70
+    predicted_max_speed_mps: float = 0.85
 
 
 def load_controller_config(path: str | Path = DEFAULT_CONTROLLER_CONFIG_PATH) -> PurePursuitConfig:
