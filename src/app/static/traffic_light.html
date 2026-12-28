@@ -57,8 +57,8 @@
 
     .housing {
       position: relative;
-      height: min(76dvh, 184vw);
-      width: calc(min(76dvh, 184vw) * 0.5);
+      height: min(82dvh, 186vw);
+      width: calc(min(82dvh, 186vw) * 0.5);
       background: #101318;
       border: 3px solid #2c3340;
       border-radius: 20px;
@@ -147,29 +147,7 @@
       border-color: rgba(190, 255, 200, 0.5);
     }
 
-    .clean-hint {
-      position: fixed;
-      bottom: max(14px, env(safe-area-inset-bottom));
-      left: 50%;
-      transform: translateX(-50%);
-      padding: 6px 14px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.86);
-      border: 1px solid #334155;
-      color: #cbd5e1;
-      font-size: 0.78rem;
-      pointer-events: none;
-      opacity: 0;
-      transition: opacity 0.35s ease;
-      z-index: 20;
-      white-space: nowrap;
-    }
-
-    .clean-hint.visible {
-      opacity: 1;
-    }
-
-    /* Mobile-friendly bottom control dock */
+    /* Mobile-friendly bottom control dock (START + FULLSCREEN only) */
     .controls {
       width: 100%;
       max-width: 520px;
@@ -189,20 +167,20 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
+      gap: 10px;
       width: 100%;
     }
 
     .ctrl-btn {
       flex: 1;
-      min-height: 44px;
+      min-height: 48px;
       border: 1px solid var(--btn-border);
       background: var(--btn-bg);
       color: var(--text);
-      font-size: 0.88rem;
+      font-size: 0.94rem;
       font-weight: 700;
       letter-spacing: 0.02em;
-      padding: 8px 10px;
+      padding: 10px 12px;
       border-radius: 10px;
       cursor: pointer;
       transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
@@ -213,21 +191,11 @@
     }
 
     .ctrl-btn.primary {
-      flex: 1.7;
+      flex: 1.5;
       background: #0284c7;
       border-color: #38bdf8;
-      font-size: 0.96rem;
+      font-size: 1rem;
     }
-
-    .ctrl-btn.primary.active {
-      background: #0369a1;
-      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
-    }
-
-    .ctrl-btn.red.active    { border-color: #f87171; background: #b91c1c; }
-    .ctrl-btn.yellow.active { border-color: #fbbf24; background: #b45309; }
-    .ctrl-btn.green.active  { border-color: #4ade80; background: #15803d; }
-    .ctrl-btn.active-util   { border-color: #38bdf8; background: #1e3a5f; }
 
     .status-bar {
       display: flex;
@@ -262,25 +230,15 @@
     </div>
   </div>
 
-  <div class="clean-hint" id="cleanHint">Tap anywhere to show controls</div>
-
   <div class="controls" id="controlsDock">
     <div class="status-bar">
-      <span class="status-note" id="statusNote">RED (Ready — tap START)</span>
-      <span class="status-meta" id="statusMeta">Random Red: 2.0–8.0s</span>
+      <span class="status-note" id="statusNote">RED (Ready)</span>
+      <span class="status-meta" id="statusMeta">Random Red: 2.0–8.0s | Orange: 1.0s</span>
     </div>
 
     <div class="controls-row">
-      <button class="ctrl-btn primary" id="btnAuto" type="button">START (2–8s)</button>
-      <button class="ctrl-btn" id="btnHideUi" type="button">HIDE UI</button>
+      <button class="ctrl-btn primary" id="btnAuto" type="button">START</button>
       <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
-    </div>
-
-    <div class="controls-row">
-      <button class="ctrl-btn red active" id="btnRed" type="button">RED</button>
-      <button class="ctrl-btn yellow" id="btnYellow" type="button">ORANGE</button>
-      <button class="ctrl-btn green" id="btnGreen" type="button">GREEN</button>
-      <button class="ctrl-btn active-util" id="btnSound" type="button">SOUND ON</button>
     </div>
   </div>
 
@@ -313,7 +271,7 @@
         anchorImg.src = OFFLINE_ARUCO_60_SVG;
       }
 
-      // Parse optional query overrides: ?redMin=2&redMax=8&orange=1&autostart=1
+      // Optional query overrides: ?redMin=2&redMax=8&orange=1&autostart=1
       const params = new URLSearchParams(window.location.search);
       const parseSec = (key, fallback, minVal, maxVal) => {
         const raw = Number(params.get(key));
@@ -326,35 +284,23 @@
       const redMinMs = Math.round(redMinSec * 1000);
       const redMaxMs = Math.round(redMaxSec * 1000);
       const orangeMs = Math.round(orangeSec * 1000);
+      const HIDE_UI_DURATION_MS = 10000;
 
       const lamps = {
         red: document.getElementById("lampRed"),
         yellow: document.getElementById("lampYellow"),
         green: document.getElementById("lampGreen"),
       };
-      const btns = {
-        auto: document.getElementById("btnAuto"),
-        red: document.getElementById("btnRed"),
-        yellow: document.getElementById("btnYellow"),
-        green: document.getElementById("btnGreen"),
-      };
-      const btnHideUi = document.getElementById("btnHideUi");
+      const btnAuto = document.getElementById("btnAuto");
       const btnFullscreen = document.getElementById("btnFullscreen");
-      const btnSound = document.getElementById("btnSound");
       const housing = document.getElementById("housing");
       const phoneStage = document.getElementById("phoneStage");
-      const cleanHint = document.getElementById("cleanHint");
       const note = document.getElementById("statusNote");
       const meta = document.getElementById("statusMeta");
 
       meta.textContent = `Random Red: ${redMinSec.toFixed(1)}–${redMaxSec.toFixed(1)}s | Orange: ${orangeSec.toFixed(1)}s`;
-      btns.auto.textContent = `START (${redMinSec}–${redMaxSec}s)`;
 
       let timers = [];
-      let tickInterval = null;
-      let cleanHintTimer = null;
-      let soundEnabled = true;
-      let audioCtx = null;
       let wakeLock = null;
 
       async function requestWakeLock() {
@@ -374,36 +320,9 @@
         }
       });
 
-      function playTone(freqHz, durationMs) {
-        if (!soundEnabled) return;
-        try {
-          const Ctx = window.AudioContext || window.webkitAudioContext;
-          if (!Ctx) return;
-          if (!audioCtx) audioCtx = new Ctx();
-          if (audioCtx.state === "suspended") audioCtx.resume();
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = "sine";
-          osc.frequency.value = freqHz;
-          gain.gain.setValueAtTime(0.001, audioCtx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.18, audioCtx.currentTime + 0.015);
-          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationMs / 1000);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start();
-          osc.stop(audioCtx.currentTime + durationMs / 1000 + 0.02);
-        } catch {
-          // Ignore audio errors on locked mobile sessions
-        }
-      }
-
       function clearTimers() {
         for (const t of timers) clearTimeout(t);
         timers = [];
-        if (tickInterval !== null) {
-          clearInterval(tickInterval);
-          tickInterval = null;
-        }
       }
 
       function setLamp(color, label) {
@@ -413,88 +332,32 @@
         note.textContent = label || color.toUpperCase();
       }
 
-      function setActiveBtn(key) {
-        for (const [k, el] of Object.entries(btns)) {
-          el.classList.toggle("active", k === key);
-        }
+      function setCleanMode(enabled) {
+        document.body.classList.toggle("clean-mode", enabled);
       }
 
       function startAutoSequence() {
         requestWakeLock();
         clearTimers();
-        setActiveBtn("auto");
+        setCleanMode(true);
 
         const redMs = Math.round(redMinMs + Math.random() * (redMaxMs - redMinMs));
-        const startedAt = performance.now();
-        const orangeAt = startedAt + redMs;
-        const greenAt = orangeAt + orangeMs;
-
-        setLamp("red", `AUTO: RED (${(redMs / 1000).toFixed(1)}s)`);
-        playTone(440, 110);
-
-        tickInterval = setInterval(() => {
-          const now = performance.now();
-          if (now < orangeAt) {
-            const rem = Math.max(0, (orangeAt - now) / 1000);
-            note.textContent = `AUTO: RED (${rem.toFixed(1)}s left of ${(redMs / 1000).toFixed(1)}s)`;
-          } else if (now < greenAt) {
-            const rem = Math.max(0, (greenAt - now) / 1000);
-            note.textContent = `AUTO: ORANGE (${rem.toFixed(1)}s)`;
-          } else {
-            clearInterval(tickInterval);
-            tickInterval = null;
-          }
-        }, 100);
+        setLamp("red", `RED (${(redMs / 1000).toFixed(1)}s)`);
 
         timers.push(setTimeout(() => {
-          setLamp("yellow", `AUTO: ORANGE (${orangeSec.toFixed(1)}s)`);
-          playTone(620, 120);
+          setLamp("yellow", `ORANGE (${orangeSec.toFixed(1)}s)`);
         }, redMs));
 
         timers.push(setTimeout(() => {
-          if (tickInterval !== null) {
-            clearInterval(tickInterval);
-            tickInterval = null;
-          }
-          setLamp("green", "AUTO: GREEN — GO!");
-          playTone(980, 260);
+          setLamp("green", "GREEN — GO!");
         }, redMs + orangeMs));
+
+        timers.push(setTimeout(() => {
+          setCleanMode(false);
+        }, HIDE_UI_DURATION_MS));
       }
 
-      function setManual(color, label) {
-        requestWakeLock();
-        clearTimers();
-        setActiveBtn(color);
-        setLamp(color, label);
-      }
-
-      function setCleanMode(enabled) {
-        document.body.classList.toggle("clean-mode", enabled);
-        if (cleanHintTimer !== null) clearTimeout(cleanHintTimer);
-        if (enabled) {
-          cleanHint.classList.add("visible");
-          cleanHintTimer = setTimeout(() => cleanHint.classList.remove("visible"), 1800);
-        } else {
-          cleanHint.classList.remove("visible");
-        }
-      }
-
-      btns.auto.addEventListener("click", startAutoSequence);
-      btns.red.addEventListener("click", () => setManual("red", "RED (Manual)"));
-      btns.yellow.addEventListener("click", () => setManual("yellow", "ORANGE (Manual)"));
-      btns.green.addEventListener("click", () => setManual("green", "GREEN (Manual)"));
-
-      btnHideUi.addEventListener("click", () => {
-        requestWakeLock();
-        setCleanMode(true);
-      });
-
-      btnSound.addEventListener("click", () => {
-        soundEnabled = !soundEnabled;
-        btnSound.textContent = soundEnabled ? "SOUND ON" : "SOUND OFF";
-        btnSound.classList.toggle("active-util", soundEnabled);
-        if (soundEnabled) playTone(660, 70);
-      });
+      btnAuto.addEventListener("click", startAutoSequence);
 
       btnFullscreen.addEventListener("click", () => {
         requestWakeLock();
@@ -505,7 +368,7 @@
         }
       });
 
-      // Tap anywhere in clean mode to restore controls; tap housing in normal mode to trigger START
+      // Tap anywhere while controls are hidden to restore them; tap housing when visible to START
       phoneStage.addEventListener("click", (ev) => {
         if (document.body.classList.contains("clean-mode")) {
           setCleanMode(false);
@@ -516,19 +379,10 @@
         }
       });
 
-      // Keyboard shortcuts for desktop testing
       window.addEventListener("keydown", (ev) => {
         if (ev.code === "Space" || ev.code === "Enter") {
           ev.preventDefault();
           startAutoSequence();
-        } else if (ev.key === "1" || ev.key.toLowerCase() === "r") {
-          setManual("red", "RED (Manual)");
-        } else if (ev.key === "2" || ev.key.toLowerCase() === "y" || ev.key.toLowerCase() === "o") {
-          setManual("yellow", "ORANGE (Manual)");
-        } else if (ev.key === "3" || ev.key.toLowerCase() === "g") {
-          setManual("green", "GREEN (Manual)");
-        } else if (ev.key.toLowerCase() === "h") {
-          setCleanMode(!document.body.classList.contains("clean-mode"));
         }
       });
 

@@ -998,7 +998,7 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
 
 @pytest.mark.phase2
 def test_traffic_light_page_timing_and_cv_alignment() -> None:
-    """Verify /traffic-light uses 2-8s random red, offline ArUco #60 fallback, and CV-aligned geometry."""
+    """Verify /traffic-light uses 2-8s random red, auto hide-UI (10s), START+FULLSCREEN only, and CV geometry."""
     from src.autonomy.gate_perception import GatePerception
     from src.core.models import Frame
 
@@ -1012,8 +1012,15 @@ def test_traffic_light_page_timing_and_cv_alignment() -> None:
         assert "OFFLINE_ARUCO_60_SVG" in html
         assert 'parseSec("redMin", 2.0' in html
         assert 'parseSec("redMax", 8.0' in html
-        assert "ORANGE" in html
-        assert "GREEN" in html
+        assert "HIDE_UI_DURATION_MS = 10000" in html
+        assert 'id="btnAuto"' in html
+        assert 'id="btnFullscreen"' in html
+        # No sound or manual color switching buttons
+        assert "AudioContext" not in html
+        assert 'id="btnSound"' not in html
+        assert 'id="btnRed"' not in html
+        assert 'id="btnYellow"' not in html
+        assert 'id="btnGreen"' not in html
 
         # Verify server-generated ArUco #60 anchor placed at the exact HTML CSS percentages
         # aligns cleanly with GatePerception._detect_traffic_light() for Red, Orange, and Green.
