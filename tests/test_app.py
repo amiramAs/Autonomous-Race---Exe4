@@ -996,3 +996,57 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
         assert back["running"] is False
 
 
+@pytest.mark.phase2
+def test_traffic_light_page_timing_and_cv_alignment() -> None:
+    """Verify /traffic-light uses 2-8s random red, offline ArUco #60 fallback, and CV-aligned geometry."""
+    from src.autonomy.gate_perception import GatePerception
+    from src.core.models import Frame
+
+    mgr = AppSessionManager()
+    app = create_app(mgr)
+    with TestClient(app) as client:
+        res = client.get("/traffic-light")
+        assert res.status_code == 200
+        html = res.text
+        assert "/api/traffic-light/anchor.png" in html
+        assert "OFFLINE_ARUCO_60_SVG" in html
+        assert 'parseSec("redMin", 2.0' in html
+        assert 'parseSec("redMax", 8.0' in html
+        assert "ORANGE" in html
+        assert "GREEN" in html
+
+        # Verify server-generated ArUco #60 anchor placed at the exact HTML CSS percentages
+        # aligns cleanly with GatePerception._detect_traffic_light() for Red, Orange, and Green.
+        anchor_png = client.get("/api/traffic-light/anchor.png").content
+        marker = cv2.imdecode(np.frombuffer(anchor_png, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert marker is not None
+
+        hw, hh = 140, 280
+        perc = GatePerception()
+        lamp_specs = {
+            "red": (0.44375, (36, 36, 255), (16, 13, 44)),
+            "yellow": (0.634375, (0, 186, 255), (8, 33, 45)),
+            "green": (0.828125, (68, 230, 34), (20, 43, 12)),
+        }
+        for active in ("red", "yellow", "green"):
+            perc.reset()
+            canvas = np.full((360, 640, 3), 210, dtype=np.uint8)
+            ox, oy = (640 - hw) // 2, (360 - hh) // 2
+            canvas[oy : oy + hh, ox : ox + hw] = (24, 19, 16)
+            ax = ox + int(round(hw * 0.25625))
+            ay = oy + int(round(hh * 0.028125))
+            aw = int(round(hw * 0.4875))
+            ah = int(round(hh * 0.24375))
+            canvas[ay : ay + ah, ax : ax + aw] = cv2.resize(marker, (aw, ah), interpolation=cv2.INTER_AREA)
+            radius = int(round(hw * 0.175))
+            for name, (top_frac, lit_bgr, dim_bgr) in lamp_specs.items():
+                cx = ox + hw // 2
+                cy = oy + int(round(hh * top_frac))
+                cv2.circle(canvas, (cx, cy), radius, lit_bgr if name == active else dim_bgr, -1, cv2.LINE_AA)
+
+            obs = perc.process(Frame(image=canvas, timestamp=0.1, frame_id=1), target_gate=1).traffic_light
+            assert obs.anchor_detected is True
+            assert obs.raw_color == active
+
+
+

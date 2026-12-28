@@ -2,154 +2,331 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#05070a" />
   <title>Gate 1 Traffic Light — ArUco #60</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    :root {
+      --bg: #05070a;
+      --dock-bg: rgba(14, 18, 26, 0.94);
+      --dock-border: #222938;
+      --btn-bg: #1e293b;
+      --btn-border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
     html, body {
       width: 100%;
       height: 100%;
-      background: #0a0c10;
-      color: #f1f5f9;
+      height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
       font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: space-between;
       overflow: hidden;
+      touch-action: manipulation;
     }
-    /* Match exact M8/M9 phone aspect proportions (82 x 168 mm):
-       ArUco #60 centered at top (25% height), 3 circular lenses vertically spaced below it */
+
+    /* Full-height stage keeping exact 1:2 (160x320) proportions matching M8/M9 GatePerception
+       so ArUco #60 at top projects lamp centers onto UV (0.5, 2.00 / 2.99 / 3.98). */
     .phone-stage {
       flex: 1;
+      min-height: 0;
       width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 8px;
+      padding: max(6px, env(safe-area-inset-top)) 8px 6px;
+      position: relative;
     }
+
     .housing {
-      height: min(86vh, 178vw);
-      width: calc(min(86vh, 178vw) * 0.50);
+      position: relative;
+      height: min(76dvh, 184vw);
+      width: calc(min(76dvh, 184vw) * 0.5);
       background: #101318;
       border: 3px solid #2c3340;
-      border-radius: 18px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 2.8% 6%;
-      gap: 3.5%;
+      border-radius: 20px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+      cursor: pointer;
     }
+
+    body.clean-mode .housing {
+      height: min(95dvh, 192vw);
+      width: calc(min(95dvh, 192vw) * 0.5);
+    }
+
+    /* Exact 160x320 layout percentages:
+       ArUco #60 sticker = 78x78 at (41, 9) with 10% quiet zone on each side
+       -> inner black border = 62.4x62.4 at (48.8, 16.8). */
     .anchor-card {
+      position: absolute;
+      left: 25.625%;
+      top: 2.8125%;
       width: 48.75%;
-      aspect-ratio: 1 / 1;
+      height: 24.375%;
       background: #ffffff;
+      border-radius: 2px;
+      overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 0;
-      border-radius: 2px;
-      flex-shrink: 0;
     }
+
     .anchor-card img {
       width: 100%;
       height: 100%;
       image-rendering: pixelated;
+      image-rendering: crisp-edges;
       display: block;
     }
+
+    /* Lamp housing box: x=22..138 (72.5%), y=101..306 (64.0625%). */
     .lamps-box {
-      flex: 1;
-      width: 82%;
+      position: absolute;
+      left: 13.75%;
+      top: 31.5625%;
+      width: 72.5%;
+      height: 64.0625%;
       background: #090b0e;
       border: 2px solid #262c36;
       border-radius: 14px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: space-around;
-      padding: 6% 0;
+      z-index: 1;
     }
+
+    /* Lamp centers directly aligned to GatePerception lamp_uv (v = 2.00, 2.99, 3.98):
+       Red: 142/320 = 44.375%, Orange/Yellow: 203/320 = 63.4375%, Green: 265/320 = 82.8125%. */
     .lamp {
-      width: 58%;
-      aspect-ratio: 1 / 1;
+      position: absolute;
+      left: 50%;
+      width: 35%;
+      height: 17.5%;
+      transform: translate(-50%, -50%);
       border-radius: 50%;
-      transition: background 0.12s, box-shadow 0.12s;
-      border: 2px solid rgba(255,255,255,0.08);
+      z-index: 2;
+      transition: background 0.1s ease, box-shadow 0.1s ease;
+      border: 2px solid rgba(255, 255, 255, 0.07);
     }
-    .lamp-red    { background: #3a1214; }
-    .lamp-yellow { background: #3b3010; }
-    .lamp-green  { background: #103818; }
 
+    .lamp-red    { top: 44.375%; background: #2c0d10; }
+    .lamp-yellow { top: 63.4375%; background: #2d2108; }
+    .lamp-green  { top: 82.8125%; background: #0c2b14; }
+
+    /* High-contrast glowing lamps tuned to OpenCV HSV bands:
+       Red: H<=14|>=165, Orange/Amber (yellow slot): H~22 in [15..40], Green: H~65 in [42..95]. */
     .lamp-red.lit {
-      background: radial-gradient(circle, #ffc6c6 0%, #ff2626 52%, #d90416 100%);
-      box-shadow: 0 0 32px 10px rgba(255, 36, 36, 0.85);
-    }
-    .lamp-yellow.lit {
-      background: radial-gradient(circle, #fff8cc 0%, #ffd60a 52%, #e09f00 100%);
-      box-shadow: 0 0 32px 10px rgba(255, 214, 10, 0.85);
-    }
-    .lamp-green.lit {
-      background: radial-gradient(circle, #d6ffdc 0%, #22e644 52%, #00b82e 100%);
-      box-shadow: 0 0 32px 10px rgba(34, 230, 68, 0.85);
+      background: radial-gradient(circle, #ffc2c2 0%, #ff2424 48%, #d90416 100%);
+      box-shadow: 0 0 34px 12px rgba(255, 36, 36, 0.85);
+      border-color: rgba(255, 190, 190, 0.5);
     }
 
+    .lamp-yellow.lit {
+      background: radial-gradient(circle, #fff2b8 0%, #ffba00 48%, #e68a00 100%);
+      box-shadow: 0 0 34px 12px rgba(255, 186, 0, 0.85);
+      border-color: rgba(255, 232, 160, 0.5);
+    }
+
+    .lamp-green.lit {
+      background: radial-gradient(circle, #ceffd6 0%, #22e644 48%, #00b82e 100%);
+      box-shadow: 0 0 34px 12px rgba(34, 230, 68, 0.85);
+      border-color: rgba(190, 255, 200, 0.5);
+    }
+
+    .clean-hint {
+      position: fixed;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      font-size: 0.78rem;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.35s ease;
+      z-index: 20;
+      white-space: nowrap;
+    }
+
+    .clean-hint.visible {
+      opacity: 1;
+    }
+
+    /* Mobile-friendly bottom control dock */
     .controls {
       width: 100%;
+      max-width: 520px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px max(12px, env(safe-area-inset-bottom));
+      background: var(--dock-bg);
+      border-top: 1px solid var(--dock-border);
+    }
+
+    body.clean-mode .controls {
+      display: none;
+    }
+
+    .controls-row {
       display: flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
-      padding: 8px 10px 12px;
-      background: rgba(16, 20, 28, 0.92);
-      border-top: 1px solid #222936;
-      flex-wrap: wrap;
+      width: 100%;
     }
+
     .ctrl-btn {
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #f8fafc;
-      font-size: 0.85rem;
+      flex: 1;
+      min-height: 44px;
+      border: 1px solid var(--btn-border);
+      background: var(--btn-bg);
+      color: var(--text);
+      font-size: 0.88rem;
       font-weight: 700;
-      padding: 8px 13px;
-      border-radius: 8px;
+      letter-spacing: 0.02em;
+      padding: 8px 10px;
+      border-radius: 10px;
       cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
     }
-    .ctrl-btn.active { border-color: #38bdf8; background: #0369a1; }
+
+    .ctrl-btn:active {
+      transform: scale(0.97);
+    }
+
+    .ctrl-btn.primary {
+      flex: 1.7;
+      background: #0284c7;
+      border-color: #38bdf8;
+      font-size: 0.96rem;
+    }
+
+    .ctrl-btn.primary.active {
+      background: #0369a1;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+    }
+
     .ctrl-btn.red.active    { border-color: #f87171; background: #b91c1c; }
-    .ctrl-btn.yellow.active { border-color: #facc15; background: #a16207; }
+    .ctrl-btn.yellow.active { border-color: #fbbf24; background: #b45309; }
     .ctrl-btn.green.active  { border-color: #4ade80; background: #15803d; }
+    .ctrl-btn.active-util   { border-color: #38bdf8; background: #1e3a5f; }
+
+    .status-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.8rem;
+      color: var(--muted);
+      padding: 0 2px;
+    }
+
     .status-note {
-      font-size: 0.78rem;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+
+    .status-meta {
+      font-variant-numeric: tabular-nums;
       color: #94a3b8;
-      margin-left: 6px;
     }
   </style>
 </head>
 <body>
-  <div class="phone-stage">
-    <div class="housing" id="housing">
+  <div class="phone-stage" id="phoneStage">
+    <div class="housing" id="housing" title="Tap to start random 2–8s countdown">
       <div class="anchor-card">
-        <img src="/api/traffic-light/anchor.png" alt="ArUco #60 Traffic Light Anchor" />
+        <img id="anchorImg" src="/api/traffic-light/anchor.png" alt="ArUco #60 Traffic Light Anchor" />
       </div>
-      <div class="lamps-box">
-        <div class="lamp lamp-red lit" id="lampRed"></div>
-        <div class="lamp lamp-yellow" id="lampYellow"></div>
-        <div class="lamp lamp-green" id="lampGreen"></div>
-      </div>
+      <div class="lamps-box"></div>
+      <div class="lamp lamp-red lit" id="lampRed" aria-label="Red light"></div>
+      <div class="lamp lamp-yellow" id="lampYellow" aria-label="Orange light"></div>
+      <div class="lamp lamp-green" id="lampGreen" aria-label="Green light"></div>
     </div>
   </div>
 
-  <div class="controls">
-    <button class="ctrl-btn" id="btnAuto" type="button">AUTO START</button>
-    <button class="ctrl-btn red active" id="btnRed" type="button">RED</button>
-    <button class="ctrl-btn yellow" id="btnYellow" type="button">YELLOW</button>
-    <button class="ctrl-btn green" id="btnGreen" type="button">GREEN</button>
-    <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
-    <span class="status-note" id="statusNote">RED (Manual)</span>
+  <div class="clean-hint" id="cleanHint">Tap anywhere to show controls</div>
+
+  <div class="controls" id="controlsDock">
+    <div class="status-bar">
+      <span class="status-note" id="statusNote">RED (Ready — tap START)</span>
+      <span class="status-meta" id="statusMeta">Random Red: 2.0–8.0s</span>
+    </div>
+
+    <div class="controls-row">
+      <button class="ctrl-btn primary" id="btnAuto" type="button">START (2–8s)</button>
+      <button class="ctrl-btn" id="btnHideUi" type="button">HIDE UI</button>
+      <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
+    </div>
+
+    <div class="controls-row">
+      <button class="ctrl-btn red active" id="btnRed" type="button">RED</button>
+      <button class="ctrl-btn yellow" id="btnYellow" type="button">ORANGE</button>
+      <button class="ctrl-btn green" id="btnGreen" type="button">GREEN</button>
+      <button class="ctrl-btn active-util" id="btnSound" type="button">SOUND ON</button>
+    </div>
   </div>
 
   <script>
     (() => {
+      // Exact DICT_4X4_100 ID #60 marker (6x6 bits + 10% white quiet zone) for standalone/offline use
+      // when opened directly on a phone without the FastAPI server.
+      const OFFLINE_ARUCO_60_SVG =
+        "data:image/svg+xml;utf8," +
+        encodeURIComponent(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" shape-rendering="crispEdges">' +
+            '<rect width="300" height="300" fill="#ffffff"/>' +
+            '<rect x="30" y="30" width="240" height="240" fill="#000000"/>' +
+            '<rect x="110" y="70" width="80" height="40" fill="#ffffff"/>' +
+            '<rect x="110" y="110" width="120" height="40" fill="#ffffff"/>' +
+            '<rect x="70" y="150" width="80" height="40" fill="#ffffff"/>' +
+            '<rect x="190" y="150" width="40" height="40" fill="#ffffff"/>' +
+            '<rect x="70" y="190" width="160" height="40" fill="#ffffff"/>' +
+          "</svg>"
+        );
+
+      const anchorImg = document.getElementById("anchorImg");
+      anchorImg.addEventListener("error", () => {
+        if (anchorImg.dataset.fallbackApplied) return;
+        anchorImg.dataset.fallbackApplied = "1";
+        anchorImg.src = OFFLINE_ARUCO_60_SVG;
+      });
+      if (window.location.protocol === "file:") {
+        anchorImg.dataset.fallbackApplied = "1";
+        anchorImg.src = OFFLINE_ARUCO_60_SVG;
+      }
+
+      // Parse optional query overrides: ?redMin=2&redMax=8&orange=1&autostart=1
+      const params = new URLSearchParams(window.location.search);
+      const parseSec = (key, fallback, minVal, maxVal) => {
+        const raw = Number(params.get(key));
+        if (!Number.isFinite(raw) || raw <= 0) return fallback;
+        return Math.max(minVal, Math.min(maxVal, raw));
+      };
+      const redMinSec = parseSec("redMin", 2.0, 0.5, 30.0);
+      const redMaxSec = Math.max(redMinSec, parseSec("redMax", 8.0, 0.5, 60.0));
+      const orangeSec = parseSec("orange", 1.0, 0.2, 10.0);
+      const redMinMs = Math.round(redMinSec * 1000);
+      const redMaxMs = Math.round(redMaxSec * 1000);
+      const orangeMs = Math.round(orangeSec * 1000);
+
       const lamps = {
         red: document.getElementById("lampRed"),
         yellow: document.getElementById("lampYellow"),
@@ -161,12 +338,72 @@
         yellow: document.getElementById("btnYellow"),
         green: document.getElementById("btnGreen"),
       };
+      const btnHideUi = document.getElementById("btnHideUi");
+      const btnFullscreen = document.getElementById("btnFullscreen");
+      const btnSound = document.getElementById("btnSound");
+      const housing = document.getElementById("housing");
+      const phoneStage = document.getElementById("phoneStage");
+      const cleanHint = document.getElementById("cleanHint");
       const note = document.getElementById("statusNote");
+      const meta = document.getElementById("statusMeta");
+
+      meta.textContent = `Random Red: ${redMinSec.toFixed(1)}–${redMaxSec.toFixed(1)}s | Orange: ${orangeSec.toFixed(1)}s`;
+      btns.auto.textContent = `START (${redMinSec}–${redMaxSec}s)`;
+
       let timers = [];
+      let tickInterval = null;
+      let cleanHintTimer = null;
+      let soundEnabled = true;
+      let audioCtx = null;
+      let wakeLock = null;
+
+      async function requestWakeLock() {
+        try {
+          if ("wakeLock" in navigator && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeLock.addEventListener("release", () => { wakeLock = null; });
+          }
+        } catch {
+          // Wake Lock may be unsupported or blocked by battery saver
+        }
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          requestWakeLock();
+        }
+      });
+
+      function playTone(freqHz, durationMs) {
+        if (!soundEnabled) return;
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          if (!audioCtx) audioCtx = new Ctx();
+          if (audioCtx.state === "suspended") audioCtx.resume();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = freqHz;
+          gain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.18, audioCtx.currentTime + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationMs / 1000);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start();
+          osc.stop(audioCtx.currentTime + durationMs / 1000 + 0.02);
+        } catch {
+          // Ignore audio errors on locked mobile sessions
+        }
+      }
 
       function clearTimers() {
         for (const t of timers) clearTimeout(t);
         timers = [];
+        if (tickInterval !== null) {
+          clearInterval(tickInterval);
+          tickInterval = null;
+        }
       }
 
       function setLamp(color, label) {
@@ -183,29 +420,121 @@
       }
 
       function startAutoSequence() {
+        requestWakeLock();
         clearTimers();
         setActiveBtn("auto");
-        const redMs = Math.round(2500 + Math.random() * 2500);
+
+        const redMs = Math.round(redMinMs + Math.random() * (redMaxMs - redMinMs));
+        const startedAt = performance.now();
+        const orangeAt = startedAt + redMs;
+        const greenAt = orangeAt + orangeMs;
+
         setLamp("red", `AUTO: RED (${(redMs / 1000).toFixed(1)}s)`);
+        playTone(440, 110);
+
+        tickInterval = setInterval(() => {
+          const now = performance.now();
+          if (now < orangeAt) {
+            const rem = Math.max(0, (orangeAt - now) / 1000);
+            note.textContent = `AUTO: RED (${rem.toFixed(1)}s left of ${(redMs / 1000).toFixed(1)}s)`;
+          } else if (now < greenAt) {
+            const rem = Math.max(0, (greenAt - now) / 1000);
+            note.textContent = `AUTO: ORANGE (${rem.toFixed(1)}s)`;
+          } else {
+            clearInterval(tickInterval);
+            tickInterval = null;
+          }
+        }, 100);
+
         timers.push(setTimeout(() => {
-          setLamp("yellow", "AUTO: YELLOW (1.0s)");
+          setLamp("yellow", `AUTO: ORANGE (${orangeSec.toFixed(1)}s)`);
+          playTone(620, 120);
         }, redMs));
+
         timers.push(setTimeout(() => {
-          setLamp("green", "AUTO: GREEN - GO!");
-        }, redMs + 1000));
+          if (tickInterval !== null) {
+            clearInterval(tickInterval);
+            tickInterval = null;
+          }
+          setLamp("green", "AUTO: GREEN — GO!");
+          playTone(980, 260);
+        }, redMs + orangeMs));
+      }
+
+      function setManual(color, label) {
+        requestWakeLock();
+        clearTimers();
+        setActiveBtn(color);
+        setLamp(color, label);
+      }
+
+      function setCleanMode(enabled) {
+        document.body.classList.toggle("clean-mode", enabled);
+        if (cleanHintTimer !== null) clearTimeout(cleanHintTimer);
+        if (enabled) {
+          cleanHint.classList.add("visible");
+          cleanHintTimer = setTimeout(() => cleanHint.classList.remove("visible"), 1800);
+        } else {
+          cleanHint.classList.remove("visible");
+        }
       }
 
       btns.auto.addEventListener("click", startAutoSequence);
-      btns.red.addEventListener("click", () => { clearTimers(); setActiveBtn("red"); setLamp("red", "RED (Manual)"); });
-      btns.yellow.addEventListener("click", () => { clearTimers(); setActiveBtn("yellow"); setLamp("yellow", "YELLOW (Manual)"); });
-      btns.green.addEventListener("click", () => { clearTimers(); setActiveBtn("green"); setLamp("green", "GREEN (Manual)"); });
-      document.getElementById("btnFullscreen").addEventListener("click", () => {
+      btns.red.addEventListener("click", () => setManual("red", "RED (Manual)"));
+      btns.yellow.addEventListener("click", () => setManual("yellow", "ORANGE (Manual)"));
+      btns.green.addEventListener("click", () => setManual("green", "GREEN (Manual)"));
+
+      btnHideUi.addEventListener("click", () => {
+        requestWakeLock();
+        setCleanMode(true);
+      });
+
+      btnSound.addEventListener("click", () => {
+        soundEnabled = !soundEnabled;
+        btnSound.textContent = soundEnabled ? "SOUND ON" : "SOUND OFF";
+        btnSound.classList.toggle("active-util", soundEnabled);
+        if (soundEnabled) playTone(660, 70);
+      });
+
+      btnFullscreen.addEventListener("click", () => {
+        requestWakeLock();
         if (!document.fullscreenElement) {
           document.documentElement.requestFullscreen?.().catch(() => {});
         } else {
           document.exitFullscreen?.().catch(() => {});
         }
       });
+
+      // Tap anywhere in clean mode to restore controls; tap housing in normal mode to trigger START
+      phoneStage.addEventListener("click", (ev) => {
+        if (document.body.classList.contains("clean-mode")) {
+          setCleanMode(false);
+          return;
+        }
+        if (housing.contains(ev.target)) {
+          startAutoSequence();
+        }
+      });
+
+      // Keyboard shortcuts for desktop testing
+      window.addEventListener("keydown", (ev) => {
+        if (ev.code === "Space" || ev.code === "Enter") {
+          ev.preventDefault();
+          startAutoSequence();
+        } else if (ev.key === "1" || ev.key.toLowerCase() === "r") {
+          setManual("red", "RED (Manual)");
+        } else if (ev.key === "2" || ev.key.toLowerCase() === "y" || ev.key.toLowerCase() === "o") {
+          setManual("yellow", "ORANGE (Manual)");
+        } else if (ev.key === "3" || ev.key.toLowerCase() === "g") {
+          setManual("green", "GREEN (Manual)");
+        } else if (ev.key.toLowerCase() === "h") {
+          setCleanMode(!document.body.classList.contains("clean-mode"));
+        }
+      });
+
+      if (params.get("autostart") === "1") {
+        startAutoSequence();
+      }
     })();
   </script>
 </body>
