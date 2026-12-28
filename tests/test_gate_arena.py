@@ -280,3 +280,34 @@ def test_all_floor_themes_realism_profiles_minimap_and_rival_car() -> None:
 
     mini = sim.render_top_down(size=360)
     assert mini.shape == (360, 360, 3)
+
+
+def test_camera_jitter_is_zero_when_stationary_and_scales_with_speed() -> None:
+    from dataclasses import replace
+
+    from src.simulator.gate_renderer import GateRealismConfig
+
+    sim = GateArenaSimulator(seed=42, realism_profile="realistic", traffic_light_mode="green")
+    # Isolate chassis jitter (disable pixel noise / exposure flicker)
+    jitter_only = replace(
+        GateRealismConfig.from_profile("realistic"),
+        gaussian_noise_std=0.0,
+        brightness_jitter=0.0,
+    )
+    sim.renderer.set_realism(jitter_only)
+
+    # Stationary (speed == 0): consecutive frames must be bit-identical (zero camera shake)
+    f1 = sim.read()
+    f2 = sim.read()
+    assert f1 is not None and f2 is not None
+    assert np.array_equal(f1.image, f2.image)
+
+    # Moving at speed: chassis jitter activates subtly
+    img_m1 = sim.renderer.render(
+        sim.layout, car_x=sim.physics.state.x, car_y=sim.physics.state.y, heading=sim.physics.state.heading, speed_mps=0.6
+    )
+    img_m2 = sim.renderer.render(
+        sim.layout, car_x=sim.physics.state.x, car_y=sim.physics.state.y, heading=sim.physics.state.heading, speed_mps=0.6
+    )
+    assert not np.array_equal(img_m1, img_m2)
+

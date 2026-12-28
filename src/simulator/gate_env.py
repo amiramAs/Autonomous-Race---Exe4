@@ -315,6 +315,7 @@ class GateArenaSimulator(VideoSource, CarActuator):
             car_x=s.x,
             car_y=s.y,
             heading=s.heading,
+            speed_mps=s.speed_mps,
             yaw_rate_rps=s.yaw_rate_rps,
             traffic_light_state=self.traffic_light_state,
             other_cars=self._other_cars,

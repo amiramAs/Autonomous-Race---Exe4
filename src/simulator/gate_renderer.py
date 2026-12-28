@@ -51,10 +51,10 @@ class GateRealismConfig:
     depth_blur_max_sigma: float = 1.25   # Progressive extra blur for far gates (~2.0 m)
     motion_blur_scale: float = 1.35
 
-    # 3-axis chassis vibration jitter
-    roll_jitter_deg: float = 0.35
-    pitch_jitter_deg: float = 0.30
-    height_jitter_m: float = 0.0015
+    # 3-axis chassis vibration jitter (applied ONLY while moving, scaled by |speed|)
+    roll_jitter_deg: float = 0.08
+    pitch_jitter_deg: float = 0.06
+    height_jitter_m: float = 0.0004
 
     # Lighting, cast shadows, and sticker glare
     cast_shadow_alpha: float = 0.28
@@ -104,9 +104,9 @@ class GateRealismConfig:
                 depth_blur_start_m=0.40,
                 depth_blur_max_sigma=1.85,
                 motion_blur_scale=2.0,
-                roll_jitter_deg=0.65,
-                pitch_jitter_deg=0.55,
-                height_jitter_m=0.0025,
+                roll_jitter_deg=0.18,
+                pitch_jitter_deg=0.14,
+                height_jitter_m=0.0009,
                 cast_shadow_alpha=0.35,
                 sticker_glare_strength=0.30,
                 floor_glare_strength=0.28,
@@ -1196,6 +1196,7 @@ class GateArenaRenderer:
         car_x: float,
         car_y: float,
         heading: float,
+        speed_mps: float = 0.0,
         yaw_rate_rps: float = 0.0,
         traffic_light_state: TrafficLightState = "green",
         other_cars: Sequence[RivalCarVisual] = (),
@@ -1204,16 +1205,21 @@ class GateArenaRenderer:
         w, h = self.camera.width, self.camera.height
         canvas = np.empty((h, w, 3), dtype=np.uint8)
 
-        # 3-axis chassis vibration jitter
+        # Speed-gated 3-axis chassis vibration jitter (strictly zero when stationary)
         roll_deg = self.camera.roll_deg
         pitch_deg = self.camera.pitch_deg
         cam_h = self.camera.cam_height_m
-        if self.realism.roll_jitter_deg > 0.0:
-            roll_deg += float(self._rng.uniform(-self.realism.roll_jitter_deg, self.realism.roll_jitter_deg))
-        if self.realism.pitch_jitter_deg > 0.0:
-            pitch_deg += float(self._rng.uniform(-self.realism.pitch_jitter_deg, self.realism.pitch_jitter_deg))
-        if self.realism.height_jitter_m > 0.0:
-            cam_h = max(0.015, cam_h + float(self._rng.uniform(-self.realism.height_jitter_m, self.realism.height_jitter_m)))
+        motion_factor = 0.0 if abs(speed_mps) < 0.02 else min(1.0, abs(speed_mps) / 0.65)
+        if motion_factor > 0.0:
+            if self.realism.roll_jitter_deg > 0.0:
+                amp = self.realism.roll_jitter_deg * motion_factor
+                roll_deg += float(self._rng.uniform(-amp, amp))
+            if self.realism.pitch_jitter_deg > 0.0:
+                amp = self.realism.pitch_jitter_deg * motion_factor
+                pitch_deg += float(self._rng.uniform(-amp, amp))
+            if self.realism.height_jitter_m > 0.0:
+                amp = self.realism.height_jitter_m * motion_factor
+                cam_h = max(0.015, cam_h + float(self._rng.uniform(-amp, amp)))
 
         r_wc, cam_pos = self._camera_matrices(
             car_x=car_x,
