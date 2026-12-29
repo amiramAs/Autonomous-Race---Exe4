@@ -1027,30 +1027,33 @@ def test_traffic_light_page_timing_and_cv_alignment() -> None:
         assert 'id="btnYellow"' not in html
         assert 'id="btnGreen"' not in html
 
-        # Verify server-generated ArUco #60 anchor placed at the exact HTML CSS percentages
+        # Verify server-generated anti-bloom ArUco #60 anchor placed at the exact HTML CSS percentages
         # aligns cleanly with GatePerception._detect_traffic_light() for Red, Orange, and Green.
         anchor_png = client.get("/api/traffic-light/anchor.png").content
         marker = cv2.imdecode(np.frombuffer(anchor_png, dtype=np.uint8), cv2.IMREAD_COLOR)
         assert marker is not None
+        # Default anti-bloom white level is light gray (#c0c0c0 = 192), not blinding 255
+        assert 180 <= int(np.max(marker)) <= 205
+        assert int(np.min(marker)) == 0
 
         hw, hh = 140, 280
         perc = GatePerception()
         lamp_specs = {
-            "red": (0.44375, (36, 36, 255), (16, 13, 44)),
-            "yellow": (0.634375, (0, 186, 255), (8, 33, 45)),
-            "green": (0.828125, (68, 230, 34), (20, 43, 12)),
+            "red": (0.53125, (36, 36, 255), (16, 13, 44)),
+            "yellow": (0.696875, (0, 186, 255), (8, 33, 45)),
+            "green": (0.8625, (68, 230, 34), (20, 43, 12)),
         }
         for active in ("red", "yellow", "green"):
             perc.reset()
             canvas = np.full((360, 640, 3), 210, dtype=np.uint8)
             ox, oy = (640 - hw) // 2, (360 - hh) // 2
             canvas[oy : oy + hh, ox : ox + hw] = (24, 19, 16)
-            ax = ox + int(round(hw * 0.25625))
-            ay = oy + int(round(hh * 0.028125))
-            aw = int(round(hw * 0.4875))
-            ah = int(round(hh * 0.24375))
+            ax = ox + int(round(hw * 0.125))
+            ay = oy + int(round(hh * 0.025))
+            aw = int(round(hw * 0.75))
+            ah = int(round(hh * 0.375))
             canvas[ay : ay + ah, ax : ax + aw] = cv2.resize(marker, (aw, ah), interpolation=cv2.INTER_AREA)
-            radius = int(round(hw * 0.175))
+            radius = int(round(hw * 0.14375))
             for name, (top_frac, lit_bgr, dim_bgr) in lamp_specs.items():
                 cx = ox + hw // 2
                 cy = oy + int(round(hh * top_frac))

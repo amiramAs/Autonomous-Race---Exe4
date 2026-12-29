@@ -191,7 +191,7 @@ def run_sim_car_client(
             dt = max(0.01, min(0.15, (frame.timestamp - last_ts) if last_ts is not None else (1.0 / max(frame.fps, 1.0))))
             last_ts = frame.timestamp
 
-            p_state = perception.process(frame, target_gate=controller._target_gate)
+            p_state = perception.process(frame, target_gate=controller._target_gate, detect_rival=race_mode)
             map_snap = mapper.update(p_state)
             decision = controller.compute(p_state, mapper, dt)
             cmd = decision.command
@@ -279,6 +279,7 @@ def run_real_car_client(
         GateControllerConfig(
             gate_count=perception.spec.gate_count,
             wait_for_traffic_light=True,
+            no_anchor_release_s=None if race_mode else 2.0,
             race_mode=race_mode,
             car_id=car_id,
             race_cruise_speed_pct=float(cruise_speed_pct),
@@ -314,13 +315,15 @@ def run_real_car_client(
                     t0_run = frame.timestamp
                 elapsed = max(0.0, frame.timestamp - t0_run)
 
-                p_state = perception.process(frame, target_gate=controller._target_gate)
+                p_state = perception.process(frame, target_gate=controller._target_gate, detect_rival=race_mode)
                 map_snap = mapper.update(p_state)
+                controller.set_effective_speed_scale(cal.speed_scale)
                 decision = controller.compute(p_state, mapper, dt)
+                unboosted_cmd = cal.scale_command(decision.command, apply_turn_boost=False)
                 scaled_cmd = cal.scale_command(decision.command, apply_turn_boost=True)
                 actuator.send(scaled_cmd)
-                controller.notify_executed_command(decision.command, dt)
-                mapper.predict_odometry(decision.command, dt)
+                controller.notify_executed_command(unboosted_cmd, dt)
+                mapper.predict_odometry(unboosted_cmd, dt)
 
                 proc_s = max(time.perf_counter() - t0, 1e-6)
                 ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)

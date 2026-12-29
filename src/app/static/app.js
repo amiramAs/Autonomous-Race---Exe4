@@ -296,7 +296,8 @@
     $("realGateRaceBox").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "real");
     $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
 
-    // Sync Real-Car 2-Car Competition Mode controls
+    // Sync Real-Car Gate Traffic Light & 2-Car Competition Mode controls
+    $("toggleGateWaitTrafficLight").checked = cfg.gate_wait_for_traffic_light !== false;
     $("toggleGateRaceMode").checked = Boolean(cfg.gate_race_mode);
     document.querySelectorAll("#gateCarIdGroup .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", Number(btn.dataset.carId) === Number(cfg.gate_car_id || 1));
@@ -852,6 +853,10 @@
 
     $("gateDelayRange").addEventListener("change", (e) => {
       applySettings({ sim_delay_ms: Number(e.target.value) });
+    });
+
+    $("toggleGateWaitTrafficLight").addEventListener("change", (e) => {
+      applySettings({ gate_wait_for_traffic_light: e.target.checked });
     });
 
     $("toggleGateRaceMode").addEventListener("change", (e) => {

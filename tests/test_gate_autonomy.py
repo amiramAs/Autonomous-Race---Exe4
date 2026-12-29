@@ -331,3 +331,151 @@ def test_gate_overlay_stage1_hud_and_realistic_minimap_sprites() -> None:
     minimap_roi = out_sim[360 - 160 : 360 - 10, 640 - 160 : 640 - 10]
     assert float(np.std(minimap_roi)) > 18.0
 
+
+def test_traffic_light_gamma_fallback_and_strict_wait_guard() -> None:
+    """Priority 1: bloomed/overexposed #60 is recovered by gamma fallback, and strict wait prevents red false start."""
+    from src.autonomy.gate_perception import GatePerceptionState
+    from src.core.models import Frame
+
+    perc = GatePerception()
+    # Render a bright/bloomed smartphone screen with #60 where black bits are washed out to gray ~135
+    aruco_dict = perc.spec.aruco.get_dictionary()
+    raw_m = cv2.aruco.generateImageMarker(aruco_dict, 60, 42, borderBits=1)
+    # Simulate strong camera bloom/overexposure: black bits lifted to 145, white bits clipped at 255
+    bloomed = np.where(raw_m > 127, 255, 145).astype(np.uint8)
+    bloomed_bgr = cv2.cvtColor(bloomed, cv2.COLOR_GRAY2BGR)
+    bloomed_bgr = cv2.GaussianBlur(bloomed_bgr, (3, 3), 0.8)
+
+    canvas = np.full((360, 640, 3), (35, 38, 42), dtype=np.uint8)
+    # Bright white quiet zone + bloomed #60 (small perimeter to also exercise minMarkerPerimeterRate=0.012)
+    cv2.rectangle(canvas, (285, 60), (355, 130), (255, 255, 255), -1)
+    canvas[74:116, 299:341] = bloomed_bgr
+
+    st = perc.process(Frame(image=canvas, frame_id=1, timestamp=0.1), target_gate=1, detect_rival=False)
+    assert st.traffic_light.anchor_detected is True
+
+    # Strict wait (no_anchor_release_s=None): car must stay in WAIT_GREEN past 5s without seeing #60
+    ctrl = GateNavigationController(
+        GateControllerConfig(wait_for_traffic_light=True, no_anchor_release_s=None)
+    )
+    mapper = GateArenaMapper(delay_steps=0)
+    empty_st = GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.0)
+    for i in range(150):  # 6.0 seconds at 25 Hz
+        dec = ctrl.compute(
+            GatePerceptionState(is_valid=True, frame_id=i, timestamp=i * 0.04),
+            mapper,
+            0.04,
+        )
+        assert dec.mode == "WAIT_GREEN"
+        assert dec.command.speed == 0.0
+    assert empty_st.is_valid is True
+
+
+def test_visual_rival_rejects_warm_wood_parquet_floor() -> None:
+    """Priority 2: warm wood/parquet floor under a dark shadow must NOT trigger a visual rival detection."""
+    from src.core.models import Frame
+
+    perc = GatePerception(visual_rival_confirm_frames=1)
+    # Construct warm parquet floor (BGR=(48, 86, 138) -> HSV H~17, S~166, V~138) with dark shadow box on floor
+    canvas = np.full((360, 640, 3), (48, 86, 138), dtype=np.uint8)
+    # Upper wall above horizon
+    canvas[:165, :] = (200, 204, 208)
+    # Dark matte-black object sitting on the parquet floor (would previously trigger pod + floor=body!)
+    cv2.rectangle(canvas, (295, 190), (345, 222), (24, 24, 24), -1)
+
+    for i in range(5):
+        st = perc.process(Frame(image=canvas, frame_id=i + 1, timestamp=0.04 * (i + 1)), target_gate=1, detect_rival=True)
+        assert st.rival.detected is False
+
+
+def test_single_marker_yaw_and_untrusted_map_do_not_flip_steering() -> None:
+    """Priority 3: single-marker flipped yaw and untrusted mapped gate never steer away from the gate."""
+    from src.autonomy.gate_mapper import MappedGate
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    ctrl = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False))
+    mapper = GateArenaMapper(delay_steps=0)
+
+    # Gate 1 is on the LEFT (right_m = -0.18 m), but single-marker yaw flipped wildly to -62 deg!
+    obs_left = GateObservation(
+        gate_number=1,
+        side="front",
+        marker_ids=(0,),  # single marker!
+        forward_m=0.60,
+        right_m=-0.18,
+        distance_m=math.hypot(0.60, -0.18),
+        bearing_rad=math.atan2(-0.18, 0.60),
+        rel_gate_yaw_rad=math.radians(-62.0),
+        center_px=(240.0, 180.0),
+        bbox_px=(220, 150, 260, 210),
+        marker_corners_px=(),
+        confidence=0.45,
+    )
+    aim_fwd, aim_right = ctrl._compute_aim_in_car_frame(obs_left)
+    assert aim_fwd == pytest.approx(obs_left.forward_m)
+    assert aim_right == pytest.approx(obs_left.right_m)
+    assert aim_right < 0.0  # Must aim LEFT toward the gate!
+
+    # Feed 1 direct frame so controller records _last_front_bearing_rad < 0, then lose camera sight
+    # while map has an untrusted single-marker gate (trusted_anchor_obs=0) with flipped yaw=+65 deg!
+    p1 = GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_left,), target_observation=obs_left)
+    ctrl.compute(p1, mapper, 0.04)
+    mapper._gates[1] = MappedGate(
+        gate_id=1,
+        first_seen_time=0.0,
+        last_updated_time=0.04,
+        x_m=0.55,
+        y_m=-0.18,
+        yaw_rad=math.radians(-70.0),  # Flipped yaw would place front_approach_point on the RIGHT (+y)!
+        observations=1,
+        weight_sum=0.4,
+        trusted_anchor_obs=0,
+    )
+    p_lost = GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(), target_observation=None)
+    dec = ctrl.compute(p_lost, mapper, 0.04)
+    assert dec.command.wheel < 50.0  # Must steer LEFT toward the gate, NEVER break right!
+
+
+def test_low_speed_commit_pass_and_stuck_detector_guards() -> None:
+    """Priority 4: low speed does not falsely confirm gate pass while gate is ahead or falsely trigger stuck recovery."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    ctrl = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, race_mode=False))
+    ctrl.set_effective_speed_scale(0.25)
+    mapper = GateArenaMapper(delay_steps=0)
+
+    # 1. Slow approach at 25% speed: small steady progress (2 cm over 1.2s) must NOT trigger STUCK_RECOVERY
+    for i in range(30):
+        fwd = 0.60 - 0.002 * i  # Slowly closing at ~5 cm/s
+        obs = GateObservation(
+            gate_number=1, side="front", marker_ids=(0, 2),
+            forward_m=fwd, right_m=0.0, distance_m=fwd, bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+            center_px=(320.0, 180.0), bbox_px=(260, 150, 380, 210), marker_corners_px=(), confidence=0.8,
+        )
+        ps = GatePerceptionState(
+            is_valid=True, frame_id=i + 1, timestamp=0.04 * (i + 1),
+            observations=(obs,), target_observation=obs, motion_score=0.5,
+        )
+        dec = ctrl.compute(ps, mapper, 0.04)
+        assert dec.mode == "APPROACH_GATE"
+        exec_cmd = ControlCommand(wheel=dec.command.wheel, speed=dec.command.speed * 0.25)
+        ctrl.notify_executed_command(exec_cmd, 0.04)
+
+    # 2. Enter COMMIT_PASS at fwd=0.19m while gate remains clearly in front (0.18m > 0.14m):
+    # Even past nominal 0.44s commit_duration_s, controller must NOT advance passed gate while still in front!
+    obs_close = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.18, right_m=0.0, distance_m=0.18, bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0), bbox_px=(220, 130, 420, 230), marker_corners_px=(), confidence=0.85,
+    )
+    for i in range(60):  # 2.4 seconds at 25% speed with Gate 1 still at 0.18m ahead!
+        ps = GatePerceptionState(
+            is_valid=True, frame_id=100 + i, timestamp=4.0 + 0.04 * i,
+            observations=(obs_close,), target_observation=obs_close, motion_score=2.0,
+        )
+        dec = ctrl.compute(ps, mapper, 0.04)
+        assert dec.gates_passed == 0
+        assert dec.target_gate == 1
+        ctrl.notify_executed_command(ControlCommand(wheel=dec.command.wheel, speed=dec.command.speed * 0.25), 0.04)
+
+

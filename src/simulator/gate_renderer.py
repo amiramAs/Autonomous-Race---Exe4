@@ -493,16 +493,16 @@ def _render_traffic_light_face_bgr(
     # Subtle speaker earpiece slit at very top edge
     cv2.line(img, (w // 2 - 14, 5), (w // 2 + 14, 5), (28, 30, 34), 2)
 
-    # Top white strip hosting ArUco #60 anchor (matches TrafficLightPose.anchor_corners_local_m() placement)
-    sticker_sz = 78
+    # Top anti-bloom ArUco #60 card (120x120 at (20, 8), 75% width, matching /traffic-light HTML exactly)
+    sticker_sz = 120
     sx1 = (w - sticker_sz) // 2
-    sy1 = 9
+    sy1 = 8
     resized_anchor = cv2.resize(anchor_sticker, (sticker_sz, sticker_sz), interpolation=cv2.INTER_AREA)
     img[sy1 : sy1 + sticker_sz, sx1 : sx1 + sticker_sz] = resized_anchor
 
-    # Traffic light display housing below the ArUco card
-    tl_top = sy1 + sticker_sz + 14
-    tl_bot = h - 14
+    # Traffic light display housing below the ArUco card (y=136..310, matching /traffic-light HTML)
+    tl_top = 136
+    tl_bot = 310
     cv2.rectangle(img, (20, tl_top), (w - 20, tl_bot), (11, 12, 16), thickness=-1)
     cv2.rectangle(img, (20, tl_top), (w - 20, tl_bot), (52, 58, 68), thickness=2)
 
@@ -513,13 +513,8 @@ def _render_traffic_light_face_bgr(
     cv2.addWeighted(sheen_layer, 0.28, img, 0.72, 0.0, dst=img)
 
     cx = w // 2
-    span = tl_bot - tl_top
-    ys = (
-        tl_top + int(span * 0.20),
-        tl_top + int(span * 0.50),
-        tl_top + int(span * 0.80),
-    )
-    radius = max(18, int(span * 0.135))
+    ys = (170, 223, 276)
+    radius = 23
 
     lamps = (
         ("red", ys[0], (30, 32, 255), (20, 22, 60)),
@@ -596,9 +591,15 @@ class GateArenaRenderer:
                     aruco_dict, m.marker_id, marker_px=96, quiet_px=q_px, border_bits=spec.aruco.border_bits
                 )
         for rid in spec.reserved_ids().values():
-            self._marker_textures[rid] = _render_aruco_sticker_bgr(
-                aruco_dict, rid, marker_px=96, quiet_px=12, border_bits=spec.aruco.border_bits
-            )
+            if rid == spec.aruco.traffic_light_anchor_id:
+                # 1.2-bit quiet zone (24px around 120px 6x6 marker -> 1/7 quiet, 5/7 inner marker, matching /traffic-light)
+                self._marker_textures[rid] = _render_aruco_sticker_bgr(
+                    aruco_dict, rid, marker_px=120, quiet_px=24, border_bits=spec.aruco.border_bits
+                )
+            else:
+                self._marker_textures[rid] = _render_aruco_sticker_bgr(
+                    aruco_dict, rid, marker_px=96, quiet_px=12, border_bits=spec.aruco.border_bits
+                )
 
         self._number_textures: dict[int, np.ndarray] = {
             g.gate_number: _render_number_badge_bgr(g.gate_number) for g in spec.build_gates()

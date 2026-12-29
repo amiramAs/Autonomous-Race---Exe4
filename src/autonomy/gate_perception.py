@@ -163,7 +163,7 @@ class GatePerceptionState:
         return None
 
 
-def _build_aruco_detector(spec: GateArenaSpec) -> cv2.aruco.ArucoDetector:
+def _build_aruco_detector(spec: GateArenaSpec, *, min_perimeter_rate: float = 0.018) -> cv2.aruco.ArucoDetector:
     aruco_dict = spec.aruco.get_dictionary()
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -171,7 +171,7 @@ def _build_aruco_detector(spec: GateArenaSpec) -> cv2.aruco.ArucoDetector:
     params.adaptiveThreshWinSizeMin = 3
     params.adaptiveThreshWinSizeMax = 23
     params.adaptiveThreshWinSizeStep = 10
-    params.minMarkerPerimeterRate = 0.018
+    params.minMarkerPerimeterRate = float(min_perimeter_rate)
     return cv2.aruco.ArucoDetector(aruco_dict, params)
 
 
@@ -184,12 +184,21 @@ class GatePerception:
         *,
         intrinsics: CameraIntrinsics | None = None,
         green_debounce_frames: int = 3,
+        visual_rival_confirm_frames: int = 3,
+        tl_fallback_gamma: float = 2.8,
     ) -> None:
         self.spec = spec or load_gate_spec(DEFAULT_GATE_SPEC_PATH)
         self.intrinsics = intrinsics or CameraIntrinsics.load_or_default()
         self.green_debounce_frames = max(1, int(green_debounce_frames))
+        self.visual_rival_confirm_frames = max(1, int(visual_rival_confirm_frames))
 
-        self._detector = _build_aruco_detector(self.spec)
+        self._detector = _build_aruco_detector(self.spec, min_perimeter_rate=0.018)
+        self._tl_fallback_detector = _build_aruco_detector(self.spec, min_perimeter_rate=0.012)
+        gamma = max(1.0, float(tl_fallback_gamma))
+        self._tl_gamma_lut = np.array(
+            [min(255, int(round(((i / 255.0) ** gamma) * 255.0))) for i in range(256)],
+            dtype=np.uint8,
+        )
         self._marker_table: dict[int, GateMarkerPlacement] = self.spec.marker_lookup_table()
 
         # Precompute un-pitch matrix R_pitch^T mapping camera coords -> horizontal car body frame
@@ -200,11 +209,15 @@ class GatePerception:
         self._green_streak: int = 0
         self._last_light_color: DetectedLightColor = "unknown"
         self._prev_gray_small: np.ndarray | None = None
+        self._visual_rival_streak: int = 0
+        self._last_visual_rival_center_px: tuple[float, float] | None = None
 
     def reset(self) -> None:
         self._green_streak = 0
         self._last_light_color = "unknown"
         self._prev_gray_small = None
+        self._visual_rival_streak = 0
+        self._last_visual_rival_center_px = None
 
     def _compute_motion_score(self, image: np.ndarray) -> float:
         """Fast downsampled frame-to-frame motion magnitude (low value under throttle -> stuck!)."""
@@ -222,18 +235,19 @@ class GatePerception:
         self,
         image: np.ndarray,
         rival_aruco: tuple[int, np.ndarray] | None,
-        gate_bboxes: list[tuple[int, int, int, int]],
+        marker_mask_rects: list[tuple[int, int, int, int, bool]],
+        tl_anchor_corners: np.ndarray | None,
         K: np.ndarray,
         dist_coeffs: np.ndarray,
     ) -> RivalObservation:
-        """Hybrid rival detector: ArUco #70/#71 if present, else markerless dark-pod + colored-SUV detection."""
+        """Hybrid rival detector: ArUco #70/#71 priority, else floor-filtered contour-based pod+body with debounce."""
         h, w = image.shape[:2]
         fx = float(K[0, 0])
         fy = float(K[1, 1])
         cx_i = float(K[0, 2])
         cy_i = float(K[1, 2])
 
-        # 1. Bonus exact ArUco #70/#71 detection (if stickers are mounted on rival car)
+        # 1. Bonus exact ArUco #70/#71 detection (immediate 1-frame confirmation, zero floor false positives)
         if rival_aruco is not None:
             mid, c_arr = rival_aruco
             pts = c_arr.reshape(4, 2).astype(np.float64)
@@ -253,6 +267,8 @@ class GatePerception:
             x1, y1 = int(np.min(pts[:, 0])) - 10, int(np.min(pts[:, 1])) - 8
             x2, y2 = int(np.max(pts[:, 0])) + 10, int(np.max(pts[:, 1])) + 24
             bbox = (max(0, x1), max(0, y1), min(w - 1, x2), min(h - 1, y2))
+            self._visual_rival_streak = self.visual_rival_confirm_frames
+            self._last_visual_rival_center_px = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
             return RivalObservation(
                 detected=True,
                 source="aruco",
@@ -264,66 +280,165 @@ class GatePerception:
                 confidence=0.95,
             )
 
-        # 2. Markerless visual detection: compact matte-black roof camera pod sitting above colorful SUV body on floor
+        # 2. Markerless visual detection: matte-black roof camera pod sitting above a compact colorful SUV body
         y_top = int(h * 0.44)
         y_bot = int(h * 0.90)
         x_left = int(w * 0.16)
         x_right = int(w * 0.84)
         roi = image[y_top:y_bot, x_left:x_right]
         if roi.size == 0:
+            self._visual_rival_streak = 0
+            self._last_visual_rival_center_px = None
             return RivalObservation()
 
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        # Matte-black FPV roof camera pod signature (low brightness, low saturation)
-        pod_mask = ((hsv[:, :, 2] < 68) & (hsv[:, :, 1] < 105)).astype(np.uint8) * 255
-        # Colorful mini-SUV chassis signature (high saturation, moderate-to-high brightness)
-        body_mask = ((hsv[:, :, 1] > 95) & (hsv[:, :, 2] > 75)).astype(np.uint8) * 255
+        # Dynamically sample floor color from bottom-left & bottom-right frame margins
+        # (avoiding bottom-center where a bumper-to-bumper rival car sits!) so parquet/wood floors are never "car body"
+        fl_y1, fl_y2 = int(h * 0.84), int(h * 0.97)
+        fl_samples = np.concatenate(
+            [
+                image[fl_y1:fl_y2, : max(1, int(w * 0.22))].reshape(-1, 3),
+                image[fl_y1:fl_y2, min(w - 1, int(w * 0.78)) :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        fl_lab = cv2.cvtColor(fl_samples.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        floor_med_lab = np.median(fl_lab, axis=0)
+        floor_dists = np.linalg.norm(fl_lab - floor_med_lab[None, :], axis=1)
+        floor_mad = float(np.median(floor_dists))
+        floor_lab_thresh = max(26.0, 2.6 * floor_mad)
 
-        # Mask out detected gate marker regions so gate markers never trigger false rival hits
-        for gx1, gy1, gx2, gy2 in gate_bboxes:
-            rx1 = max(0, gx1 - x_left - 4)
-            ry1 = max(0, gy1 - y_top - 4)
-            rx2 = min(roi.shape[1], gx2 - x_left + 4)
-            ry2 = min(roi.shape[0], gy2 - y_top + 4)
+        roi_lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_diff = np.linalg.norm(roi_lab - floor_med_lab[None, None, :], axis=2)
+        not_floor_mask = lab_diff >= floor_lab_thresh
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        h_ch = hsv[:, :, 0]
+        s_ch = hsv[:, :, 1]
+        v_ch = hsv[:, :, 2]
+
+        # Matte-black FPV roof camera pod signature (low brightness, low saturation)
+        pod_mask = ((v_ch < 68) & (s_ch < 105)).astype(np.uint8) * 255
+        # Distinct saturated chassis colors: warm wood/tan hues (H in [8, 28]) require very high saturation (vivid yellow/orange),
+        # while blue/red/green/magenta require clear saturation; all floor-matching pixels are strictly excluded.
+        is_warm_wood_hue = (h_ch >= 8) & (h_ch <= 28)
+        vivid_color = (
+            (is_warm_wood_hue & (s_ch > 155) & (v_ch > 105))
+            | ((~is_warm_wood_hue) & (s_ch > 110) & (v_ch > 78))
+        )
+        body_mask = (vivid_color & not_floor_mask).astype(np.uint8) * 255
+
+        # Mask out detected gate pillars (down to the floor!) and lintel markers from pod_mask
+        # so gate posts never generate false pod candidates, while preserving wide rival fenders in front of a gate
+        roi_h, roi_w = roi.shape[:2]
+        for gx1, gy1, gx2, gy2, extend_to_floor in marker_mask_rects:
+            rx1 = max(0, gx1 - x_left - 8)
+            ry1 = max(0, gy1 - y_top - 6)
+            rx2 = min(roi_w, gx2 - x_left + 8)
+            ry2 = roi_h if extend_to_floor else min(roi_h, gy2 - y_top + 6)
             if rx2 > rx1 and ry2 > ry1:
                 pod_mask[ry1:ry2, rx1:rx2] = 0
 
-        pod_mask = cv2.morphologyEx(pod_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        # Mask out the entire smartphone traffic-light housing down to the floor whenever #60 is detected
+        if tl_anchor_corners is not None:
+            pts_tl = tl_anchor_corners.reshape(4, 2).astype(np.float32)
+            src_unit = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+            h_tl = cv2.getPerspectiveTransform(src_unit, pts_tl)
+            phone_uv = np.array([[[-0.40, -0.35]], [[1.40, -0.35]], [[1.40, 3.65]], [[-0.40, 3.65]]], dtype=np.float32)
+            phone_px = cv2.perspectiveTransform(phone_uv, h_tl).reshape(4, 2)
+            px1 = max(0, int(math.floor(float(np.min(phone_px[:, 0])))) - x_left - 6)
+            py1 = max(0, int(math.floor(float(np.min(phone_px[:, 1])))) - y_top - 6)
+            px2 = min(roi_w, int(math.ceil(float(np.max(phone_px[:, 0])))) - x_left + 6)
+            if px2 > px1 and py1 < roi_h:
+                pod_mask[py1:roi_h, px1:px2] = 0
+                body_mask[py1:roi_h, px1:px2] = 0
+
+        kernel3 = np.ones((3, 3), np.uint8)
+        pod_mask = cv2.morphologyEx(pod_mask, cv2.MORPH_OPEN, kernel3)
+        body_mask = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, kernel3)
+        body_mask = cv2.morphologyEx(body_mask, cv2.MORPH_CLOSE, kernel3)
         contours, _ = cv2.findContours(pod_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         best_obs: RivalObservation | None = None
         best_score = 0.0
         for cnt in contours:
             bx, by, bw, bh = cv2.boundingRect(cnt)
-            if bw < 10 or bh < 8 or bw > int(w * 0.36) or bh > int(h * 0.28):
+            if bw < 10 or bh < 8 or bw > int(w * 0.42) or bh > int(h * 0.34):
                 continue
             aspect = bw / float(max(1, bh))
             if aspect < 0.45 or aspect > 3.2:
                 continue
-            # Check for colorful car body immediately below the black camera pod!
-            sub_y1 = min(roi.shape[0] - 1, by + bh)
-            sub_y2 = min(roi.shape[0], by + bh + max(8, int(bh * 1.15)))
-            sub_x1 = max(0, bx - int(bw * 0.25))
-            sub_x2 = min(roi.shape[1], bx + bw + int(bw * 0.25))
-            if sub_y2 <= sub_y1 + 2 or sub_x2 <= sub_x1 + 2:
-                continue
-            body_frac = float(np.mean(body_mask[sub_y1:sub_y2, sub_x1:sub_x2] > 0))
-            if body_frac < 0.16:
+
+            # Search for a compact car-body contour directly beneath the camera pod
+            sub_y1 = max(0, by + int(bh * 0.65))
+            sub_y2 = min(roi_h, by + bh + max(14, int(bh * 1.85)))
+            sub_x1 = max(0, bx - int(bw * 0.65))
+            sub_x2 = min(roi_w, bx + bw + int(bw * 0.65))
+            if sub_y2 <= sub_y1 + 4 or sub_x2 <= sub_x1 + 6:
                 continue
 
-            # Full-frame bounding box of pod + SUV body
-            fx1 = x_left + sub_x1
+            sub_body = body_mask[sub_y1:sub_y2, sub_x1:sub_x2]
+            body_cnts, _ = cv2.findContours(sub_body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not body_cnts:
+                continue
+
+            pod_cx = bx + 0.5 * bw
+            pod_bot = by + bh
+            # Aggregate valid compact body contours directly beneath the pod (handles both solid side/rear
+            # chassis and head-on views where a dark front grille splits the colored fenders into left+right flanks)
+            valid_area = 0.0
+            ux1, uy1, ux2, uy2 = roi_w, roi_h, 0, 0
+            valid_cnt = 0
+            for bcnt in body_cnts:
+                b_area = float(cv2.contourArea(bcnt))
+                if b_area < 55.0:
+                    continue
+                cbx, cby, cbw, cbh = cv2.boundingRect(bcnt)
+                if cbw < 6 or cbh < 6 or cbh > int(h * 0.42):
+                    continue
+                fill_ratio = b_area / float(max(1, cbw * cbh))
+                if fill_ratio < 0.18:
+                    continue
+                # Must sit directly below the roof pod (within reasonable vertical gap)
+                body_top_roi = sub_y1 + cby
+                if body_top_roi > pod_bot + max(8, int(bh * 0.55)):
+                    continue
+                body_x1_roi = sub_x1 + cbx
+                body_x2_roi = body_x1_roi + cbw
+                body_y2_roi = body_top_roi + cbh
+                valid_area += b_area
+                ux1 = min(ux1, body_x1_roi)
+                uy1 = min(uy1, body_top_roi)
+                ux2 = max(ux2, body_x2_roi)
+                uy2 = max(uy2, body_y2_roi)
+                valid_cnt += 1
+
+            if valid_cnt == 0:
+                continue
+            ubw = ux2 - ux1
+            ubh = uy2 - uy1
+            if ubw < max(10, int(bw * 0.70)) or ubw > int(w * 0.68) or ubh < 6 or ubh > int(h * 0.45):
+                continue
+            if valid_area < max(70.0, 0.18 * bw * bh):
+                continue
+            union_fill = valid_area / float(max(1, ubw * ubh))
+            if union_fill < 0.12:
+                continue
+            if not (ux1 - 6 <= pod_cx <= ux2 + 6):
+                continue
+
+            # Full-frame bounding box of pod + actual detected SUV body contour (accurate fy2!)
+            fx1 = x_left + min(bx, ux1)
             fy1 = y_top + by
-            fx2 = x_left + sub_x2
-            fy2 = y_top + sub_y2
-            # Must sit near floor plane (bottom below horizon!)
+            fx2 = x_left + max(bx + bw, ux2)
+            fy2 = y_top + uy2
+            # Must sit below the horizon on the floor plane
             if fy2 <= int(cy_i + 12):
                 continue
 
             dist_est = max(0.08, min(1.8, (self.intrinsics.cam_height_m * fy) / float(max(10.0, fy2 - cy_i))))
             cx_r = 0.5 * (fx1 + fx2)
             bearing = math.atan2(cx_r - cx_i, max(1.0, fx))
-            score = body_frac * (bw * bh) / max(0.15, dist_est)
+            score = (valid_area * union_fill) / max(0.15, dist_est)
             if score > best_score:
                 best_score = score
                 best_obs = RivalObservation(
@@ -334,10 +449,30 @@ class GatePerception:
                     bearing_rad=bearing,
                     right_m=dist_est * math.sin(bearing),
                     bbox_px=(fx1, fy1, fx2, fy2),
-                    confidence=min(0.85, 0.40 + body_frac),
+                    confidence=min(0.85, 0.42 + 0.55 * union_fill),
                 )
 
-        return best_obs if best_obs is not None else RivalObservation()
+        if best_obs is None or best_obs.bbox_px is None:
+            self._visual_rival_streak = 0
+            self._last_visual_rival_center_px = None
+            return RivalObservation()
+
+        cx_new = 0.5 * (best_obs.bbox_px[0] + best_obs.bbox_px[2])
+        cy_new = 0.5 * (best_obs.bbox_px[1] + best_obs.bbox_px[3])
+        if self._last_visual_rival_center_px is not None:
+            prev_cx, prev_cy = self._last_visual_rival_center_px
+            jump_px = math.hypot(cx_new - prev_cx, cy_new - prev_cy)
+            if jump_px <= max(50.0, 0.16 * w):
+                self._visual_rival_streak += 1
+            else:
+                self._visual_rival_streak = 1
+        else:
+            self._visual_rival_streak = 1
+        self._last_visual_rival_center_px = (cx_new, cy_new)
+
+        if self._visual_rival_streak < self.visual_rival_confirm_frames:
+            return RivalObservation()
+        return best_obs
 
     @staticmethod
     def _check_frame_quality(image: np.ndarray) -> str | None:
@@ -384,9 +519,12 @@ class GatePerception:
                     # Gate +gz axis (col 2 of r_gc) must point vertically UP in unpitched camera (yc0 ≈ -1)
                     gz_cam0 = self._r_pitch_t @ r_gc[:, 2]
                     up_score = -float(gz_cam0[1])  # +1.0 = perfectly upright
+                    # Floor-plane consistency: gate origin (z_world=0) sits cam_height_m below camera (yc0 ≈ +cam_height_m)
+                    t_gc_cam0 = self._r_pitch_t @ t_gc
+                    floor_err = abs(float(t_gc_cam0[1]) - self.intrinsics.cam_height_m)
                     reproj_err = float(err[0]) if np.ndim(err) > 0 else float(err)
-                    # Strongly prefer upright solution (eliminates planar flip ambiguity!)
-                    score = up_score * 10.0 - 0.15 * reproj_err
+                    # Strongly prefer upright, floor-grounded solution (eliminates planar flip ambiguity!)
+                    score = up_score * 10.0 - 2.5 * min(0.25, floor_err) - 0.15 * reproj_err
                     candidates.append((score, r_gc, t_gc))
         except cv2.error:
             pass
@@ -464,17 +602,29 @@ class GatePerception:
 
         # Convert gate-local origin (0,0,0) and +gy forward vector into horizontal car body frame
         t_cam0 = self._r_pitch_t @ t_gc
-        forward_m = float(t_cam0[2])
-        right_m = float(t_cam0[0])
+        g_fwd_cam0 = self._r_pitch_t @ r_gc[:, 1]
+        rel_gate_yaw = math.atan2(float(g_fwd_cam0[0]), float(g_fwd_cam0[2]))
+
+        # Stabilize single-marker pillar-to-center lever arm when planar yaw flips steeply (>58 deg)
+        if len(detections_sorted) == 1 and abs(rel_gate_yaw) > math.radians(58.0):
+            sole_placement, _ = detections_sorted[0]
+            center_m = np.array(sole_placement.center_3d_m, dtype=np.float64)
+            t_mc_cam0 = self._r_pitch_t @ (t_gc + r_gc @ center_m)
+            clamped_yaw = max(-math.radians(55.0), min(math.radians(55.0), rel_gate_yaw))
+            # Gate local +gx (right) in car horizontal frame is (fwd=-sin(yaw), right=cos(yaw))
+            gx_offset = float(center_m[0])
+            forward_m = float(t_mc_cam0[2]) - gx_offset * (-math.sin(clamped_yaw))
+            right_m = float(t_mc_cam0[0]) - gx_offset * math.cos(clamped_yaw)
+            rel_gate_yaw = clamped_yaw
+        else:
+            forward_m = float(t_cam0[2])
+            right_m = float(t_cam0[0])
+
         if forward_m <= 0.02 or forward_m > 5.0:
             return None
 
         dist_m = math.hypot(forward_m, right_m)
         bearing_rad = math.atan2(right_m, forward_m)
-
-        # Gate forward travel vector (+gy = col 1 of r_gc) in car body horizontal plane
-        g_fwd_cam0 = self._r_pitch_t @ r_gc[:, 1]
-        rel_gate_yaw = math.atan2(float(g_fwd_cam0[0]), float(g_fwd_cam0[2]))
 
         # Project gate opening center (0, 0, pillar_marker_center_z) into image pixels for HUD targeting
         target_local = np.array([0.0, 0.0, self.spec.aruco.pillar_marker_center_z_mm / 1000.0], dtype=np.float64)
@@ -530,10 +680,11 @@ class GatePerception:
 
         # Marker side length in pixels determines sampling radius
         side_px = float(np.linalg.norm(pts[1] - pts[0]) + np.linalg.norm(pts[2] - pts[1])) * 0.5
-        sample_r = max(3, int(round(side_px * 0.24)))
+        sample_r = max(3, int(round(side_px * 0.20)))
 
-        # Standardized vertical positions of Red / Yellow / Green centers below top ArUco #60
-        lamp_uv = np.array([[[0.5, 2.00]], [[0.5, 2.99]], [[0.5, 3.98]]], dtype=np.float32)
+        # Standardized vertical positions of Red / Yellow / Green centers below enlarged top ArUco #60
+        # (75% housing width, 1.2-bit quiet zone -> inner side 85.71/160, lamp centers at y=170/223/276 in 160x320)
+        lamp_uv = np.array([[[0.5, 1.69]], [[0.5, 2.31]], [[0.5, 2.93]]], dtype=np.float32)
         projected = cv2.perspectiveTransform(lamp_uv, h_mat).reshape(3, 2)
 
         h_img, w_img = image.shape[:2]
@@ -602,8 +753,14 @@ class GatePerception:
             lamp_scores={k: round(v, 3) for k, v in lamp_scores.items()},
         )
 
-    def process(self, frame: Frame, *, target_gate: int | None = 1) -> GatePerceptionState:
-        """Detect all visible ArUco gates + Gate 1 traffic light in a single BGR Frame."""
+    def process(
+        self,
+        frame: Frame,
+        *,
+        target_gate: int | None = 1,
+        detect_rival: bool = True,
+    ) -> GatePerceptionState:
+        """Detect all visible ArUco gates + Gate 1 traffic light (+ optional rival in race mode) in a single BGR Frame."""
         reason = self._check_frame_quality(frame.image)
         if reason is not None:
             return GatePerceptionState(
@@ -618,6 +775,7 @@ class GatePerception:
         corners_list, ids, _ = self._detector.detectMarkers(frame.image)
 
         grouped: dict[tuple[int, GateSide], list[tuple[GateMarkerPlacement, np.ndarray]]] = {}
+        marker_mask_rects: list[tuple[int, int, int, int, bool]] = []
         tl_anchor_corners: np.ndarray | None = None
         rival_aruco: tuple[int, np.ndarray] | None = None
         tl_anchor_id = self.spec.aruco.traffic_light_anchor_id
@@ -636,6 +794,28 @@ class GatePerception:
                 if placement is None:
                     continue
                 grouped.setdefault((placement.gate_number, placement.side), []).append((placement, c_arr))
+                pts_m = c_arr.reshape(4, 2)
+                extend_floor = placement.position in ("left_pillar", "right_pillar")
+                marker_mask_rects.append(
+                    (
+                        int(math.floor(float(np.min(pts_m[:, 0])))),
+                        int(math.floor(float(np.min(pts_m[:, 1])))),
+                        int(math.ceil(float(np.max(pts_m[:, 0])))),
+                        int(math.ceil(float(np.max(pts_m[:, 1])))),
+                        extend_floor,
+                    )
+                )
+
+        # Fast anti-bloom fallback pass for smartphone ArUco #60 when waiting on Gate 1
+        if target_gate == 1 and tl_anchor_corners is None:
+            gray = cv2.cvtColor(frame.image, cv2.COLOR_BGR2GRAY)
+            darkened = cv2.LUT(gray, self._tl_gamma_lut)
+            fb_corners, fb_ids, _ = self._tl_fallback_detector.detectMarkers(darkened)
+            if fb_ids is not None and len(fb_ids) > 0:
+                for c_arr, id_arr in zip(fb_corners, fb_ids):
+                    if int(id_arr[0]) == tl_anchor_id:
+                        tl_anchor_corners = c_arr
+                        break
 
         observations: list[GateObservation] = []
         for (g_num, side), dets in grouped.items():
@@ -660,8 +840,15 @@ class GatePerception:
                         break
 
         tl_obs = self._detect_traffic_light(frame.image, tl_anchor_corners)
-        gate_bboxes = [o.bbox_px for o in observations]
-        rival_obs = self._detect_rival_car(frame.image, rival_aruco, gate_bboxes, K, dist_coeffs)
+        if detect_rival:
+            rival_obs = self._detect_rival_car(
+                frame.image, rival_aruco, marker_mask_rects, tl_anchor_corners, K, dist_coeffs
+            )
+        else:
+            self._visual_rival_streak = 0
+            self._last_visual_rival_center_px = None
+            rival_obs = RivalObservation()
+
         return GatePerceptionState(
             is_valid=True,
             frame_id=frame.frame_id,

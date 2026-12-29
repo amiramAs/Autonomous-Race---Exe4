@@ -107,7 +107,7 @@ def run_gate_benchmark_episode(
             assert frame is not None
             total_frames += 1
 
-            p_state = perception.process(frame, target_gate=controller._target_gate)
+            p_state = perception.process(frame, target_gate=controller._target_gate, detect_rival=cfg.race_mode)
             mapper.update(p_state)
             decision = controller.compute(p_state, mapper, sim.dt)
             cmd = decision.command

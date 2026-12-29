@@ -36,6 +36,7 @@ class SettingsPayload(BaseModel):
     gate_seed: int | None = None
     gate_race_mode: bool | None = None
     gate_car_id: int | None = None
+    gate_wait_for_traffic_light: bool | None = None
     video_path: str | None = None
     loop_video: bool | None = None
     record_enabled: bool | None = None
@@ -121,19 +122,23 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
         return FileResponse(STATIC_DIR / "traffic_light.html")
 
     @app.get("/api/traffic-light/anchor.png")
-    async def traffic_light_anchor_png() -> Response:
-        """Generate crisp PNG of reserved ArUco #60 (DICT_4X4_100) with white quiet zone for /traffic-light."""
+    async def traffic_light_anchor_png(white: int = 192) -> Response:
+        """Generate crisp PNG of reserved ArUco #60 (DICT_4X4_100) with 1.2-bit quiet zone and anti-bloom white level."""
         spec = load_gate_spec(DEFAULT_GATE_SPEC_PATH)
         aruco_dict = spec.aruco.get_dictionary()
+        white_val = max(120, min(255, int(white)))
+        marker_px = 240  # 6x6 bits -> 40 px/bit
+        quiet = 48       # 1.2-bit quiet zone per side (total 336x336 -> 1/7 quiet, 5/7 inner marker)
         marker = cv2.aruco.generateImageMarker(
             aruco_dict,
             spec.aruco.traffic_light_anchor_id,
-            240,
+            marker_px,
             borderBits=spec.aruco.border_bits,
         )
-        quiet = 30
-        canvas = np.full((240 + 2 * quiet, 240 + 2 * quiet), 255, dtype=np.uint8)
-        canvas[quiet : quiet + 240, quiet : quiet + 240] = marker
+        # Tone down white bits to anti-bloom light gray (default 192 = #c0c0c0) while keeping black bits pure 0
+        marker_toned = np.where(marker > 127, white_val, 0).astype(np.uint8)
+        canvas = np.full((marker_px + 2 * quiet, marker_px + 2 * quiet), white_val, dtype=np.uint8)
+        canvas[quiet : quiet + marker_px, quiet : quiet + marker_px] = marker_toned
         ok, buf = cv2.imencode(".png", canvas)
         if not ok:
             raise HTTPException(status_code=500, detail="Failed to encode ArUco #60 PNG.")

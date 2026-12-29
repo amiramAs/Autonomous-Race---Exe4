@@ -97,6 +97,7 @@ class SessionConfig:
     gate_seed: int = 42
     gate_race_mode: bool = False
     gate_car_id: int = 1
+    gate_wait_for_traffic_light: bool = True
     video_path: str = ""
     loop_video: bool = True
     record_enabled: bool = False
@@ -1082,6 +1083,9 @@ class AppSessionManager:
                     raise ValueError(f"Unsupported gate_car_id: {cid!r} (expected 1 or 2)")
                 cfg.gate_car_id = cid
 
+            if "gate_wait_for_traffic_light" in updates and updates["gate_wait_for_traffic_light"] is not None:
+                cfg.gate_wait_for_traffic_light = bool(updates["gate_wait_for_traffic_light"])
+
             if "video_path" in updates and updates["video_path"] is not None:
                 vpath = str(updates["video_path"]).strip()
                 if vpath != cfg.video_path:
@@ -1548,11 +1552,12 @@ class AppSessionManager:
 
                 gt_pre = sim.get_ground_truth()
                 active_target = controller._target_gate if drive_mode == "autonomous" else gt_pre.target_gate
-                p_state = perception.process(frame, target_gate=active_target)
+                p_state = perception.process(frame, target_gate=active_target, detect_rival=False)
                 map_snap = mapper.update(p_state)
 
                 decision = None
                 if drive_mode == "autonomous":
+                    controller.set_effective_speed_scale(auto_speed_pct / 100.0)
                     decision = controller.compute(p_state, mapper, sim.dt)
                     cmd = self._scale_auto_command(decision.command, auto_speed_pct)
                     controller.notify_executed_command(cmd, sim.dt)
@@ -1671,6 +1676,7 @@ class AppSessionManager:
             dry_run = self._config.car_dry_run
             init_race_mode = self._config.gate_race_mode
             init_car_id = self._config.gate_car_id
+            init_wait_tl = self._config.gate_wait_for_traffic_light
         cal = self._load_calibration(active_cal_path)
         car_label = car_preset_display_name(active_cal_path)
         with self._lock:
@@ -1683,7 +1689,9 @@ class AppSessionManager:
         controller = GateNavigationController(
             GateControllerConfig(
                 gate_count=perception.spec.gate_count,
-                wait_for_traffic_light=True,
+                wait_for_traffic_light=init_wait_tl,
+                # When waiting for a physical traffic light is enabled, never auto-release on red after 2s!
+                no_anchor_release_s=None if init_wait_tl else 2.0,
                 race_mode=init_race_mode,
                 car_id=init_car_id,
                 race_cruise_speed_pct=75.0,
@@ -1716,6 +1724,7 @@ class AppSessionManager:
                         target_speed = self._config.manual_target_speed
                         gate_race_mode = self._config.gate_race_mode
                         gate_car_id = self._config.gate_car_id
+                        gate_wait_tl = self._config.gate_wait_for_traffic_light
                         do_reset = self._pending_reset
                         do_dmode = self._pending_drive_mode_change
                         self._pending_reset = False
@@ -1724,12 +1733,17 @@ class AppSessionManager:
                     if (
                         controller.config.race_mode != gate_race_mode
                         or controller.config.car_id != gate_car_id
+                        or controller.config.wait_for_traffic_light != gate_wait_tl
                     ):
                         controller.config = replace(
                             controller.config,
                             race_mode=gate_race_mode,
                             car_id=gate_car_id,
+                            wait_for_traffic_light=gate_wait_tl,
+                            no_anchor_release_s=None if gate_wait_tl else 2.0,
                         )
+                        if (not gate_wait_tl) and controller._mode == "WAIT_GREEN":
+                            controller._mode = "APPROACH_GATE"
 
                     if do_reset:
                         perception.reset()
@@ -1758,11 +1772,20 @@ class AppSessionManager:
                     if recorder is not None:
                         recorder.set_gates_mapper(mapper)
 
-                    p_state = perception.process(frame, target_gate=controller._target_gate)
+                    p_state = perception.process(
+                        frame,
+                        target_gate=controller._target_gate,
+                        detect_rival=gate_race_mode,
+                    )
                     map_snap = mapper.update(p_state)
+
+                    with self._lock:
+                        active_cal = self._active_calibration or cal
 
                     decision = None
                     if drive_mode == "autonomous":
+                        eff_scale = (auto_speed_pct / 100.0) * active_cal.speed_scale
+                        controller.set_effective_speed_scale(eff_scale)
                         decision = controller.compute(p_state, mapper, loop_dt)
                         raw_cmd = self._scale_auto_command(decision.command, auto_speed_pct)
                         ctrl_mode_lbl = decision.mode
@@ -1773,12 +1796,11 @@ class AppSessionManager:
                         )
                         ctrl_mode_lbl = "MANUAL"
 
-                    with self._lock:
-                        active_cal = self._active_calibration or cal
+                    unboosted_cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=False)
                     cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=(drive_mode == "autonomous"))
                     actuator.send(cmd)
-                    controller.notify_executed_command(raw_cmd, loop_dt)
-                    mapper.predict_odometry(raw_cmd, loop_dt)
+                    controller.notify_executed_command(unboosted_cmd, loop_dt)
+                    mapper.predict_odometry(unboosted_cmd, loop_dt)
 
                     proc_s = max(time.perf_counter() - t0, 1e-6)
                     ema_fps = 0.85 * ema_fps + 0.15 * min(999.9, 1.0 / proc_s)
@@ -1889,10 +1911,13 @@ class AppSessionManager:
                             want_record = self._config.record_enabled
                             rec_name = self._config.record_name
                             auto_speed_pct = self._config.auto_speed_pct
+                            gate_race_mode = self._config.gate_race_mode
                             do_reset = self._pending_reset
                             self._pending_reset = False
                         if do_reset:
                             break
+                        if controller.config.race_mode != gate_race_mode:
+                            controller.config = replace(controller.config, race_mode=gate_race_mode)
                         recorder = self._sync_recorder(recorder, want_record, source.fps, "rec_gates", rec_name)
                         if recorder is not None:
                             recorder.set_gates_mapper(mapper)
@@ -1900,8 +1925,13 @@ class AppSessionManager:
                         frame = source.read()
                         if frame is None:
                             break
-                        p_state = perception.process(frame, target_gate=controller._target_gate)
+                        p_state = perception.process(
+                            frame,
+                            target_gate=controller._target_gate,
+                            detect_rival=gate_race_mode,
+                        )
                         map_snap = mapper.update(p_state)
+                        controller.set_effective_speed_scale(auto_speed_pct / 100.0)
                         decision = controller.compute(p_state, mapper, dt)
                         cmd = self._scale_auto_command(decision.command, auto_speed_pct)
                         controller.notify_executed_command(cmd, dt)

@@ -65,11 +65,19 @@ def test_hybrid_rival_detection_with_and_without_aruco_stickers(show_markers: bo
     world.set_car_pose(2, g1.x - 0.20 * fx, g1.y - 0.20 * fy, g1.heading)
 
     img = world.render_car_fpv(1)
-    perc = GatePerception(world.spec)
+    perc = GatePerception(world.spec, visual_rival_confirm_frames=3)
     mapper = GateArenaMapper(physics_config=world._base_phys_cfg, delay_steps=0)
-    frame = Frame(image=img, frame_id=1, timestamp=0.04)
-    state = perc.process(frame, target_gate=1)
-    snap = mapper.update(state)
+    # ArUco #70/#71 confirms immediately on frame 1; markerless visual rival requires 3 consecutive frames
+    n_frames = 1 if show_markers else 3
+    state = None
+    snap = None
+    for idx in range(1, n_frames + 1):
+        frame = Frame(image=img, frame_id=idx, timestamp=0.04 * idx)
+        state = perc.process(frame, target_gate=1, detect_rival=True)
+        snap = mapper.update(state)
+        if not show_markers and idx < n_frames:
+            assert state.rival.detected is False
+    assert state is not None and snap is not None
 
     assert state.is_valid is True
     assert state.rival.detected is True, f"Rival not detected when show_markers={show_markers}"
@@ -80,6 +88,10 @@ def test_hybrid_rival_detection_with_and_without_aruco_stickers(show_markers: bo
     assert snap.rival.live is True
     assert 0.08 <= snap.rival.x_m <= 0.45
     assert abs(snap.rival.y_m) <= 0.12
+
+    # Solo mode (detect_rival=False) must completely disable rival detection even with rival right ahead!
+    solo_state = perc.process(Frame(image=img, frame_id=99, timestamp=4.0), target_gate=1, detect_rival=False)
+    assert solo_state.rival.detected is False
 
     # Verify GateOverlayRenderer renders the rival marker cleanly on the bottom-right minimap
     from src.telemetry.gate_overlay import GateOverlayRenderer

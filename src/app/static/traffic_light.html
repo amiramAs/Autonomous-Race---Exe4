@@ -42,23 +42,26 @@
       touch-action: manipulation;
     }
 
-    /* Full-height stage keeping exact 1:2 (160x320) proportions matching M8/M9 GatePerception
-       so ArUco #60 at top projects lamp centers onto UV (0.5, 2.00 / 2.99 / 3.98). */
+    /* Full-height stage keeping exact 1:2 (160x320) proportions matching GatePerception
+       so enlarged ArUco #60 (75% width, 1.2-bit quiet zone) projects lamp centers onto
+       UV (0.5, 1.69 / 2.31 / 2.93). Housing stays at full 95dvh because controls float
+       as a compact translucent overlay at the bottom. */
     .phone-stage {
       flex: 1;
       min-height: 0;
       width: 100%;
+      height: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: max(6px, env(safe-area-inset-top)) 8px 6px;
+      padding: max(4px, env(safe-area-inset-top)) 6px max(4px, env(safe-area-inset-bottom));
       position: relative;
     }
 
     .housing {
       position: relative;
-      height: min(82dvh, 186vw);
-      width: calc(min(82dvh, 186vw) * 0.5);
+      height: min(95dvh, 192vw);
+      width: calc(min(95dvh, 192vw) * 0.5);
       background: #101318;
       border: 3px solid #2c3340;
       border-radius: 20px;
@@ -66,26 +69,26 @@
       cursor: pointer;
     }
 
-    body.clean-mode .housing {
-      height: min(95dvh, 192vw);
-      width: calc(min(95dvh, 192vw) * 0.5);
-    }
-
     /* Exact 160x320 layout percentages:
-       ArUco #60 sticker = 78x78 at (41, 9) with 10% quiet zone on each side
-       -> inner black border = 62.4x62.4 at (48.8, 16.8). */
+       ArUco #60 sticker = 120x120 (75% width) at (20, 8) with 1.2-bit quiet zone (1/7 each side)
+       -> inner black border = 85.71x85.71 at (37.14, 25.14).
+       Muted #c0c0c0 white prevents OLED/LCD bloom into black ArUco bits on FPV cameras. */
     .anchor-card {
       position: absolute;
-      left: 25.625%;
-      top: 2.8125%;
-      width: 48.75%;
-      height: 24.375%;
-      background: #ffffff;
-      border-radius: 2px;
+      left: 12.5%;
+      top: 2.5%;
+      width: 75%;
+      height: 37.5%;
+      background: #c0c0c0;
+      border-radius: 3px;
       overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
+    }
+
+    body.bright-anchor .anchor-card {
+      background: #ffffff;
     }
 
     .anchor-card img {
@@ -96,26 +99,26 @@
       display: block;
     }
 
-    /* Lamp housing box: x=22..138 (72.5%), y=101..306 (64.0625%). */
+    /* Lamp housing box: x=20..140 (75%), y=136..310 (54.375%). */
     .lamps-box {
       position: absolute;
-      left: 13.75%;
-      top: 31.5625%;
-      width: 72.5%;
-      height: 64.0625%;
+      left: 12.5%;
+      top: 42.5%;
+      width: 75%;
+      height: 54.375%;
       background: #090b0e;
       border: 2px solid #262c36;
       border-radius: 14px;
       z-index: 1;
     }
 
-    /* Lamp centers directly aligned to GatePerception lamp_uv (v = 2.00, 2.99, 3.98):
-       Red: 142/320 = 44.375%, Orange/Yellow: 203/320 = 63.4375%, Green: 265/320 = 82.8125%. */
+    /* Lamp centers directly aligned to GatePerception lamp_uv (v = 1.69, 2.31, 2.93):
+       Red: 170/320 = 53.125%, Orange/Yellow: 223/320 = 69.6875%, Green: 276/320 = 86.25%. */
     .lamp {
       position: absolute;
       left: 50%;
-      width: 35%;
-      height: 17.5%;
+      width: 28.75%;
+      height: 14.375%;
       transform: translate(-50%, -50%);
       border-radius: 50%;
       z-index: 2;
@@ -123,9 +126,9 @@
       border: 2px solid rgba(255, 255, 255, 0.07);
     }
 
-    .lamp-red    { top: 44.375%; background: #2c0d10; }
-    .lamp-yellow { top: 63.4375%; background: #2d2108; }
-    .lamp-green  { top: 82.8125%; background: #0c2b14; }
+    .lamp-red    { top: 53.125%; background: #2c0d10; }
+    .lamp-yellow { top: 69.6875%; background: #2d2108; }
+    .lamp-green  { top: 86.25%; background: #0c2b14; }
 
     /* High-contrast glowing lamps tuned to OpenCV HSV bands:
        Red: H<=14|>=165, Orange/Amber (yellow slot): H~22 in [15..40], Green: H~65 in [42..95]. */
@@ -147,16 +150,23 @@
       border-color: rgba(190, 255, 200, 0.5);
     }
 
-    /* Mobile-friendly bottom control dock (START + FULLSCREEN only) */
+    /* Compact translucent floating overlay dock so .housing stays at full 95dvh */
     .controls {
-      width: 100%;
-      max-width: 520px;
+      position: fixed;
+      left: 50%;
+      bottom: max(6px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      width: min(94vw, 440px);
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      padding: 10px 12px max(12px, env(safe-area-inset-bottom));
-      background: var(--dock-bg);
-      border-top: 1px solid var(--dock-border);
+      gap: 6px;
+      padding: 8px 10px;
+      background: rgba(14, 18, 26, 0.72);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+      border-radius: 14px;
+      z-index: 20;
     }
 
     body.clean-mode .controls {
@@ -167,21 +177,21 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 10px;
+      gap: 8px;
       width: 100%;
     }
 
     .ctrl-btn {
       flex: 1;
-      min-height: 48px;
+      min-height: 40px;
       border: 1px solid var(--btn-border);
-      background: var(--btn-bg);
+      background: rgba(30, 41, 59, 0.86);
       color: var(--text);
-      font-size: 0.94rem;
+      font-size: 0.84rem;
       font-weight: 700;
       letter-spacing: 0.02em;
-      padding: 10px 12px;
-      border-radius: 10px;
+      padding: 8px 10px;
+      border-radius: 9px;
       cursor: pointer;
       transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
     }
@@ -191,10 +201,15 @@
     }
 
     .ctrl-btn.primary {
-      flex: 1.5;
-      background: #0284c7;
+      flex: 1.3;
+      background: rgba(2, 132, 199, 0.92);
       border-color: #38bdf8;
-      font-size: 1rem;
+      font-size: 0.92rem;
+    }
+
+    .ctrl-btn.active {
+      background: rgba(15, 118, 110, 0.88);
+      border-color: #2dd4bf;
     }
 
     .status-bar {
@@ -239,37 +254,63 @@
     <div class="controls-row">
       <button class="ctrl-btn primary" id="btnAuto" type="button">START</button>
       <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
+      <button class="ctrl-btn active" id="btnContrast" type="button" title="Toggle anti-bloom gray (#c0c0c0) vs white (#ffffff)">CAM GRAY</button>
     </div>
   </div>
 
   <script>
     (() => {
-      // Exact DICT_4X4_100 ID #60 marker (6x6 bits + 10% white quiet zone) for standalone/offline use
+      // Exact DICT_4X4_100 ID #60 marker (6x6 bits + 1.2-bit quiet zone) for standalone/offline use
       // when opened directly on a phone without the FastAPI server.
-      const OFFLINE_ARUCO_60_SVG =
-        "data:image/svg+xml;utf8," +
-        encodeURIComponent(
-          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" shape-rendering="crispEdges">' +
-            '<rect width="300" height="300" fill="#ffffff"/>' +
-            '<rect x="30" y="30" width="240" height="240" fill="#000000"/>' +
-            '<rect x="110" y="70" width="80" height="40" fill="#ffffff"/>' +
-            '<rect x="110" y="110" width="120" height="40" fill="#ffffff"/>' +
-            '<rect x="70" y="150" width="80" height="40" fill="#ffffff"/>' +
-            '<rect x="190" y="150" width="40" height="40" fill="#ffffff"/>' +
-            '<rect x="70" y="190" width="160" height="40" fill="#ffffff"/>' +
-          "</svg>"
+      function buildOfflineAruco60Svg(whiteHex) {
+        return (
+          "data:image/svg+xml;utf8," +
+          encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 336 336" shape-rendering="crispEdges">' +
+              `<rect width="336" height="336" fill="${whiteHex}"/>` +
+              '<rect x="48" y="48" width="240" height="240" fill="#000000"/>' +
+              `<rect x="128" y="88" width="80" height="40" fill="${whiteHex}"/>` +
+              `<rect x="128" y="128" width="120" height="40" fill="${whiteHex}"/>` +
+              `<rect x="88" y="168" width="80" height="40" fill="${whiteHex}"/>` +
+              `<rect x="208" y="168" width="40" height="40" fill="${whiteHex}"/>` +
+              `<rect x="88" y="208" width="160" height="40" fill="${whiteHex}"/>` +
+            "</svg>"
+          )
         );
+      }
+      const OFFLINE_ARUCO_60_SVG = buildOfflineAruco60Svg("#c0c0c0");
 
       const anchorImg = document.getElementById("anchorImg");
+      const btnContrast = document.getElementById("btnContrast");
+      let cameraContrastMode = true;
+
+      function applyAnchorContrast() {
+        document.body.classList.toggle("bright-anchor", !cameraContrastMode);
+        btnContrast.classList.toggle("active", cameraContrastMode);
+        btnContrast.textContent = cameraContrastMode ? "CAM GRAY" : "WHITE";
+        const whiteLevel = cameraContrastMode ? 192 : 255;
+        const whiteHex = cameraContrastMode ? "#c0c0c0" : "#ffffff";
+        if (window.location.protocol === "file:" || anchorImg.dataset.fallbackApplied === "1") {
+          anchorImg.src = buildOfflineAruco60Svg(whiteHex);
+        } else {
+          anchorImg.src = `/api/traffic-light/anchor.png?white=${whiteLevel}`;
+        }
+      }
+
       anchorImg.addEventListener("error", () => {
         if (anchorImg.dataset.fallbackApplied) return;
         anchorImg.dataset.fallbackApplied = "1";
-        anchorImg.src = OFFLINE_ARUCO_60_SVG;
+        anchorImg.src = cameraContrastMode ? OFFLINE_ARUCO_60_SVG : buildOfflineAruco60Svg("#ffffff");
       });
       if (window.location.protocol === "file:") {
         anchorImg.dataset.fallbackApplied = "1";
         anchorImg.src = OFFLINE_ARUCO_60_SVG;
       }
+
+      btnContrast.addEventListener("click", () => {
+        cameraContrastMode = !cameraContrastMode;
+        applyAnchorContrast();
+      });
 
       // Optional query overrides: ?redMin=2&redMax=8&orange=1&autostart=1
       const params = new URLSearchParams(window.location.search);
