@@ -1061,4 +1061,25 @@ def test_traffic_light_page_timing_and_cv_alignment() -> None:
             assert obs.raw_color == active
 
 
+def test_default_real_source_factory_uses_valid_rtsp_transport() -> None:
+    """Ensure AppSessionManager's default real_source_factory constructs RtspVideoSource with rtsp_transport."""
+    from src.car.actuator import CarProtocolConfig
+    from src.car.calibration import CarCalibration
+    from src.car.video_source import RtspVideoSource
+
+    mgr = AppSessionManager()
+    wifi_cal = CarCalibration(protocol=CarProtocolConfig(car_ip="172.16.11.1", rtsp_url="rtsp://172.16.11.1/live/ch00_1"))
+    src_wifi = mgr._real_source_factory(wifi_cal)
+    assert isinstance(src_wifi, RtspVideoSource)
+    assert src_wifi.rtsp_url == "rtsp://172.16.11.1/live/ch00_1"
+    assert src_wifi.rtsp_transport == "udp"
+
+    relay_cal = CarCalibration(protocol=CarProtocolConfig(car_ip="127.0.0.1", rtsp_url="rtsp://127.0.0.1:8554/live/ch00_1"))
+    src_relay = mgr._real_source_factory(relay_cal)
+    assert isinstance(src_relay, RtspVideoSource)
+    assert src_relay.rtsp_url == "rtsp://127.0.0.1:8554/live/ch00_1"
+    assert src_relay.rtsp_transport == "tcp"
+
+
+
 

@@ -271,7 +271,7 @@ def run_real_car_client(
         proto = replace(proto, rtsp_url=f"rtsp://{car_ip}/live/ch00_1")
     cal = replace(cal, protocol=proto)
 
-    source = RtspVideoSource(rtsp_url=proto.rtsp_url, transport=rtsp_transport)
+    source = RtspVideoSource(rtsp_url=proto.rtsp_url, rtsp_transport=rtsp_transport)
     actuator = WifiCarActuator(proto, dry_run=dry_run)
     perception = GatePerception()
     mapper = GateArenaMapper(delay_steps=6)

@@ -227,7 +227,7 @@ class AppSessionManager:
         self._real_source_factory = real_source_factory or (
             lambda cal: RtspVideoSource(
                 rtsp_url=cal.protocol.rtsp_url,
-                transport="tcp" if cal.protocol.car_ip in ("127.0.0.1", "localhost") else "udp",
+                rtsp_transport="tcp" if cal.protocol.car_ip in ("127.0.0.1", "localhost") else "udp",
             )
         )
         self._real_actuator_factory = real_actuator_factory or (
