@@ -132,6 +132,8 @@ def run_sim_car_client(
     record_dir: str | Path | None = None,
     max_duration_s: float | None = None,
     show_window: bool = False,
+    auto_exit_on_finish: bool = True,
+    finish_hold_s: float = 1.2,
 ) -> None:
     """Run one completely independent autonomous car client against sim_server."""
     link = SimServerCarLink(server_url, car_id)
@@ -158,6 +160,7 @@ def run_sim_car_client(
     last_fid = -1
     last_ts: float | None = None
     ema_fps = 25.0
+    finished_wall_t: float | None = None
 
     try:
         while True:
@@ -177,6 +180,7 @@ def run_sim_car_client(
                 controller.reset()
                 overlay.reset()
                 last_ts = None
+                finished_wall_t = None
             if frame.frame_id == last_fid:
                 time.sleep(0.008)
                 continue
@@ -215,6 +219,16 @@ def run_sim_car_client(
                 cv2.imshow(f"Car {car_id} FPV", ovl_img)
                 if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                     break
+
+            if auto_exit_on_finish and decision.mode == "FINISH":
+                if finished_wall_t is None:
+                    finished_wall_t = time.perf_counter()
+                elif (time.perf_counter() - finished_wall_t) >= max(0.0, finish_hold_s):
+                    print(
+                        f"[Car {car_id}] Finished all {perception.spec.gate_count} gates (t={frame.timestamp:.2f}s) — exiting.",
+                        flush=True,
+                    )
+                    break
     except KeyboardInterrupt:
         pass
     finally:
@@ -238,6 +252,8 @@ def run_real_car_client(
     dry_run: bool = False,
     record_dir: str | Path | None = None,
     show_window: bool = True,
+    auto_exit_on_finish: bool = True,
+    finish_hold_s: float = 1.2,
 ) -> None:
     """Run one independent autonomous car client against a physical WiFi RC car (or Android USB relay)."""
     cfg_path = Path(car_config_path)
@@ -283,6 +299,7 @@ def run_real_car_client(
             ema_fps = source.fps if source.fps > 0 else 25.0
             last_t: float | None = None
             t0_run: float | None = None
+            finished_wall_t: float | None = None
             while True:
                 t0 = time.perf_counter()
                 frame = source.read()
@@ -322,6 +339,16 @@ def run_real_car_client(
                     cv2.imshow(f"Real Car {car_id} FPV", ovl_img)
                     if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                         break
+
+                if auto_exit_on_finish and decision.mode == "FINISH":
+                    if finished_wall_t is None:
+                        finished_wall_t = time.perf_counter()
+                    elif (time.perf_counter() - finished_wall_t) >= max(0.0, finish_hold_s):
+                        print(
+                            f"[Real Car {car_id}] Finished all {perception.spec.gate_count} gates (t={elapsed:.2f}s) — exiting.",
+                            flush=True,
+                        )
+                        break
     except KeyboardInterrupt:
         pass
     finally:
@@ -347,6 +374,7 @@ def main() -> None:
     parser.add_argument("--record", action="store_true", help="Save original.mp4, overlay.mp4, commands.csv, gates_map.csv.")
     parser.add_argument("--record-dir", default=None, help="Custom recording output directory.")
     parser.add_argument("--show", action="store_true", help="Open local OpenCV preview window.")
+    parser.add_argument("--no-auto-exit", action="store_true", help="Keep process running after finishing Gate 10.")
     args = parser.parse_args()
 
     rec_dir: Path | None = None
@@ -362,6 +390,7 @@ def main() -> None:
             cruise_speed_pct=args.speed_pct,
             record_dir=rec_dir,
             show_window=args.show,
+            auto_exit_on_finish=not args.no_auto_exit,
         )
     else:
         run_real_car_client(
@@ -376,6 +405,7 @@ def main() -> None:
             dry_run=args.dry_run,
             record_dir=rec_dir,
             show_window=args.show,
+            auto_exit_on_finish=not args.no_auto_exit,
         )
 
 

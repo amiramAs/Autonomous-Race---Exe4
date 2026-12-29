@@ -215,6 +215,9 @@ class AppSessionManager:
         sim_display_height: int = 360,
         video_display_height: int = 450,
         overhead_display_height: int = 320,
+        auto_stop_on_gate_finish: bool = True,
+        gate_finish_hold_s: float = 1.5,
+        on_gate_race_finished: Callable[[], None] | None = None,
     ) -> None:
         self.project_root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[2]
         self._perception_factory = perception_factory
@@ -234,6 +237,9 @@ class AppSessionManager:
         self.sim_display_height = int(sim_display_height)
         self.video_display_height = int(video_display_height)
         self.overhead_display_height = int(overhead_display_height)
+        self.auto_stop_on_gate_finish = bool(auto_stop_on_gate_finish)
+        self.gate_finish_hold_s = max(0.0, float(gate_finish_hold_s))
+        self._on_gate_race_finished = on_gate_race_finished
 
         self._lock = threading.Lock()
         self._overhead_op_lock = threading.Lock()
@@ -1442,6 +1448,8 @@ class AppSessionManager:
         manual_speed = 0.0
         ema_fps = sim.fps
         recorder: RaceRecorder | None = None
+        finished_wall_t: float | None = None
+        auto_finished = False
 
         try:
             while not self._stop_event.is_set():
@@ -1604,6 +1612,15 @@ class AppSessionManager:
                         mapped_gates_count=len(map_snap.gates),
                     )
 
+                if self.auto_stop_on_gate_finish and gt.race_finished:
+                    if finished_wall_t is None:
+                        finished_wall_t = time.perf_counter()
+                    elif (time.perf_counter() - finished_wall_t) >= self.gate_finish_hold_s:
+                        auto_finished = True
+                        break
+                else:
+                    finished_wall_t = None
+
                 sleep_s = sim.dt - (time.perf_counter() - t0)
                 if sleep_s > 0.0:
                     self._stop_event.wait(timeout=sleep_s)
@@ -1613,6 +1630,8 @@ class AppSessionManager:
                 with self._lock:
                     self._active_recording_dir = None
             sim.close()
+            if auto_finished and self._on_gate_race_finished is not None:
+                self._on_gate_race_finished()
 
     def _loop_gate_real_car(self) -> None:
         """Real physical WiFi RC car loop in Phase 2 Gate Arena mode (ArUco + SLAM + gates_map.csv)."""
@@ -1644,6 +1663,8 @@ class AppSessionManager:
                 ema_fps = source.fps if source.fps > 0 else 25.0
                 last_t: float | None = None
                 start_t: float | None = None
+                finished_wall_t: float | None = None
+                auto_finished = False
                 while not self._stop_event.is_set():
                     t0 = time.perf_counter()
                     with self._lock:
@@ -1664,6 +1685,7 @@ class AppSessionManager:
                         controller.reset()
                         overlay.reset()
                         start_t = None
+                        finished_wall_t = None
                     if do_dmode:
                         actuator.stop()
 
@@ -1749,11 +1771,23 @@ class AppSessionManager:
                             ctrl_mode=ctrl_mode_lbl,
                             mapped_gates_count=len(map_snap.gates),
                         )
+
+                    if self.auto_stop_on_gate_finish and drive_mode == "autonomous" and controller._mode == "FINISH":
+                        if finished_wall_t is None:
+                            finished_wall_t = time.perf_counter()
+                        elif (time.perf_counter() - finished_wall_t) >= self.gate_finish_hold_s:
+                            actuator.stop()
+                            auto_finished = True
+                            break
+                    else:
+                        finished_wall_t = None
         finally:
             if recorder is not None:
                 recorder.close()
                 with self._lock:
                     self._active_recording_dir = None
+            if auto_finished and self._on_gate_race_finished is not None:
+                self._on_gate_race_finished()
 
     def _loop_gate_recording(self) -> None:
         """Open-loop Gate Perception + 2D SLAM + Arcade Overlay playback over recorded gate videos."""
@@ -1888,6 +1922,8 @@ class AppSessionManager:
         manual_speed = 0.0
         ema_fps = sim.fps
         recorder: RaceRecorder | None = None
+        finished_wall_t: float | None = None
+        auto_finished = False
 
         try:
             while not self._stop_event.is_set():

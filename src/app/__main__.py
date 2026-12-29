@@ -15,6 +15,7 @@ import webbrowser
 
 import uvicorn
 
+from src.app.engine import AppSessionManager
 from src.app.server import create_app
 
 
@@ -43,6 +44,7 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (0.0.0.0 allows smartphone access over WiFi).")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port (default: 8000).")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser window.")
+    parser.add_argument("--keep-open", action="store_true", help="Keep server running after Gate 10 finishes.")
     args = parser.parse_args()
 
     local_url = f"http://127.0.0.1:{args.port}"
@@ -57,8 +59,19 @@ def main() -> None:
     if not args.no_browser:
         threading.Thread(target=_open_browser_delayed, args=(local_url,), daemon=True).start()
 
-    app = create_app()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    server_holder: list[uvicorn.Server] = []
+
+    def _on_gate_finish() -> None:
+        if not args.keep_open and server_holder:
+            print("[App] Gate 10 finished — shutting down server automatically.", flush=True)
+            server_holder[0].should_exit = True
+
+    manager = AppSessionManager(on_gate_race_finished=_on_gate_finish)
+    app = create_app(manager)
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    server = uvicorn.Server(config)
+    server_holder.append(server)
+    server.run()
 
 
 if __name__ == "__main__":

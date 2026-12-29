@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -114,6 +114,10 @@ class RaceServerEngine:
         self._cached_status: dict[str, Any] = {}
         self._seq: int = 0
         self._summary_saved = False
+        self._all_finished_saved = False
+        self._all_finished_wall_t: float | None = None
+        self._on_all_finished: Callable[[], None] | None = None
+        self._all_finished_notified = False
 
         # Render initial start-grid frames & status snapshot immediately
         self._render_and_publish(render_minimap=True)
@@ -187,9 +191,15 @@ class RaceServerEngine:
         elif act == "reset":
             self.world.reset()
             self._summary_saved = False
+            self._all_finished_saved = False
+            self._all_finished_wall_t = None
+            self._all_finished_notified = False
         elif act == "new_seed":
             self.world.regenerate_layout(seed=self.world.seed + 1)
             self._summary_saved = False
+            self._all_finished_saved = False
+            self._all_finished_wall_t = None
+            self._all_finished_notified = False
         elif act == "export_summary" and self.summary_path is not None:
             self.world.export_summary(self.summary_path)
 
@@ -224,6 +234,20 @@ class RaceServerEngine:
                     if self.summary_path is not None and self.world.winner_car_id is not None and not self._summary_saved:
                         self.world.export_summary(self.summary_path)
                         self._summary_saved = True
+                    all_finished = all(slot.finish_time_s is not None for slot in self.world._cars.values())
+                    if all_finished:
+                        if self.summary_path is not None and not self._all_finished_saved:
+                            self.world.export_summary(self.summary_path)
+                            self._all_finished_saved = True
+                        if self._all_finished_wall_t is None:
+                            self._all_finished_wall_t = time.perf_counter()
+                        elif (
+                            self._on_all_finished is not None
+                            and not self._all_finished_notified
+                            and (time.perf_counter() - self._all_finished_wall_t) >= 1.8
+                        ):
+                            self._all_finished_notified = True
+                            self._on_all_finished()
                 elif did_ctrl:
                     self._render_and_publish(render_minimap=True)
 
@@ -303,7 +327,11 @@ class RaceServerEngine:
         return self.get_status()
 
 
-def create_race_app(engine: RaceServerEngine | None = None) -> FastAPI:
+def create_race_app(
+    engine: RaceServerEngine | None = None,
+    *,
+    on_shutdown: Callable[[], None] | None = None,
+) -> FastAPI:
     eng = engine or RaceServerEngine()
 
     @asynccontextmanager
@@ -332,6 +360,14 @@ def create_race_app(engine: RaceServerEngine | None = None) -> FastAPI:
             return await asyncio.to_thread(eng.apply_control, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/race/shutdown")
+    async def race_shutdown() -> dict[str, bool]:
+        if eng.summary_path is not None:
+            await asyncio.to_thread(eng.apply_control, RaceControlPayload(action="export_summary"))
+        if on_shutdown is not None:
+            on_shutdown()
+        return {"ok": True}
 
     @app.get("/api/car/{car_id}/frame.jpg")
     async def car_frame(car_id: int) -> Response:
@@ -429,6 +465,7 @@ def main() -> None:
     parser.add_argument("--light", choices=SUPPORTED_TRAFFIC_LIGHT_MODES, default="auto")
     parser.add_argument("--no-rival-markers", action="store_true", help="Disable ArUco #70/#71 on cars to test pure visual detection.")
     parser.add_argument("--summary-out", default="recordings/latest_race_summary.json")
+    parser.add_argument("--auto-exit", action="store_true", help="Exit server automatically once both cars finish Gate 10.")
     args = parser.parse_args()
 
     engine = RaceServerEngine(
@@ -440,9 +477,21 @@ def main() -> None:
         show_rival_markers=not args.no_rival_markers,
         summary_path=args.summary_out,
     )
-    app = create_race_app(engine)
+    server_holder: list[uvicorn.Server] = []
+
+    def _trigger_shutdown() -> None:
+        if server_holder:
+            server_holder[0].should_exit = True
+
+    if args.auto_exit:
+        engine._on_all_finished = _trigger_shutdown
+
+    app = create_race_app(engine, on_shutdown=_trigger_shutdown)
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    server = uvicorn.Server(config)
+    server_holder.append(server)
     print(f"[SimServer] 2-Car Gate Competition Server running at http://{args.host}:{args.port}/race", flush=True)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    server.run()
 
 
 if __name__ == "__main__":

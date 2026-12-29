@@ -188,14 +188,21 @@ def test_full_two_car_head_to_head_race_completes_and_exports_summary(tmp_path: 
 
 
 def test_sim_server_fastapi_decoupled_endpoints_and_race_dashboard(tmp_path: Path) -> None:
+    shutdown_called = False
+
+    def _on_shutdown() -> None:
+        nonlocal shutdown_called
+        shutdown_called = True
+
+    summary_file = tmp_path / "race_summary.json"
     engine = RaceServerEngine(
         seed=42,
         realism_profile="clean",
         traffic_light_mode="green",
-        summary_path=tmp_path / "race_summary.json",
+        summary_path=summary_file,
         auto_start=True,
     )
-    app = create_race_app(engine)
+    app = create_race_app(engine, on_shutdown=_on_shutdown)
     with TestClient(app) as client:
         # Spectator /race HTML page
         r_html = client.get("/race")
@@ -227,6 +234,12 @@ def test_sim_server_fastapi_decoupled_endpoints_and_race_dashboard(tmp_path: Pat
         assert ctrl_res.status_code == 200
         assert ctrl_res.json()["floor_theme"] == "dark_parquet"
         assert ctrl_res.json()["traffic_light_state"] == "red"
+
+        # Graceful shutdown endpoint flushes summary and invokes callback
+        sd_res = client.post("/api/race/shutdown")
+        assert sd_res.status_code == 200
+        assert shutdown_called is True
+        assert summary_file.exists()
 
 
 def test_android_usb_relay_udp_and_tcp_pass_through_on_localhost() -> None:

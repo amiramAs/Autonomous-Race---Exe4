@@ -54,6 +54,8 @@ def main() -> None:
     parser.add_argument("--no-rival-markers", action="store_true")
     parser.add_argument("--record", action="store_true", help="Save per-car recordings + race_summary.json.")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-auto-exit", action="store_true", help="Keep processes open after Gate 10 finish.")
+    parser.add_argument("--finish-grace-s", type=float, default=15.0, help="Max seconds to wait for 2nd car after winner finishes.")
     args = parser.parse_args()
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -86,28 +88,54 @@ def main() -> None:
         ]
         if args.record:
             c.extend(["--record-dir", str(Path("recordings") / f"race_{ts}" / f"car{cid}")])
+        if args.no_auto_exit:
+            c.append("--no-auto-exit")
         car_cmds.append(c)
 
     procs: list[subprocess.Popen] = []
     try:
-        print(f"[Launcher] Starting Process #1 (Sim Server) on {base_url} ...")
+        print(f"[Launcher] Starting Process #1 (Sim Server) on {base_url} ...", flush=True)
         procs.append(subprocess.Popen(server_cmd))
         if not _wait_for_server(f"{base_url}/api/race/status"):
             raise RuntimeError("Simulator server failed to become ready in time.")
 
         for idx, c_cmd in enumerate(car_cmds, start=2):
-            print(f"[Launcher] Starting Process #{idx} (Car {idx - 1} Client) ...")
+            print(f"[Launcher] Starting Process #{idx} (Car {idx - 1} Client) ...", flush=True)
             procs.append(subprocess.Popen(c_cmd))
 
         if not args.no_browser:
             webbrowser.open(f"{base_url}/race")
 
-        print(f"[Launcher] All 3 processes running! Spectator view: {base_url}/race  (Press Ctrl+C to stop)")
-        while all(p.poll() is None for p in procs):
-            time.sleep(0.3)
+        print(f"[Launcher] All 3 processes running! Spectator view: {base_url}/race  (Press Ctrl+C to stop)", flush=True)
+        srv_proc = procs[0]
+        car_procs = procs[1:]
+        first_finish_t: float | None = None
+
+        while srv_proc.poll() is None:
+            alive_cars = [p for p in car_procs if p.poll() is None]
+            if not alive_cars:
+                # Both cars crossed Gate 10 and exited cleanly!
+                print("[Launcher] Both cars finished Gate 10 — flushing summary and closing automatically.", flush=True)
+                time.sleep(1.2)
+                break
+            if len(alive_cars) < len(car_procs):
+                if first_finish_t is None:
+                    first_finish_t = time.perf_counter()
+                elif (time.perf_counter() - first_finish_t) >= max(2.0, args.finish_grace_s):
+                    print("[Launcher] Winner finished and grace window elapsed — closing automatically.", flush=True)
+                    break
+            time.sleep(0.25)
     except KeyboardInterrupt:
-        print("\n[Launcher] Stopping all 3 processes...")
+        print("\n[Launcher] Stopping all 3 processes...", flush=True)
     finally:
+        # Ask sim_server to export final race_summary.json & shut down gracefully before terminating
+        if procs and procs[0].poll() is None:
+            try:
+                req = urllib.request.Request(f"{base_url}/api/race/shutdown", method="POST", data=b"")
+                with urllib.request.urlopen(req, timeout=1.5):
+                    pass
+            except Exception:
+                pass
         for p in reversed(procs):
             if p.poll() is None:
                 p.terminate()

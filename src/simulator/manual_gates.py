@@ -115,6 +115,8 @@ def run_manual_gate_simulator(
     fps: float = 25.0,
     target_speed: float = 60.0,
     display_height: int = 450,
+    auto_exit_on_finish: bool = True,
+    finish_hold_s: float = 1.5,
 ) -> None:
     enable_high_dpi()
     sim = GateArenaSimulator(
@@ -131,6 +133,7 @@ def run_manual_gate_simulator(
     speed = 0.0
     target_speed = max(10.0, min(100.0, float(target_speed)))
     frame_period = 1.0 / sim.fps
+    finished_wall_t: float | None = None
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     with sim:
@@ -170,6 +173,14 @@ def run_manual_gate_simulator(
                 break
             if key in (ord("q"), ord("Q"), 27):
                 break
+            if auto_exit_on_finish and gt.race_finished:
+                if finished_wall_t is None:
+                    finished_wall_t = time.perf_counter()
+                elif (time.perf_counter() - finished_wall_t) >= max(0.0, finish_hold_s):
+                    print(f"[ManualGates] Finished all {sim.spec.gate_count} gates in {gt.elapsed_time:.2f}s — exiting.", flush=True)
+                    break
+            else:
+                finished_wall_t = None
             elif key in (ord("r"), ord("R")):
                 sim.reset()
                 wheel, speed = WHEEL_CENTER, 0.0
@@ -204,6 +215,7 @@ def main() -> None:
     parser.add_argument("--fps", type=float, default=25.0, help="Simulation frame rate.")
     parser.add_argument("--speed", type=float, default=60.0, help="Target manual drive speed %% (10..100).")
     parser.add_argument("--height", type=int, default=450, help="Native viewport height in pixels.")
+    parser.add_argument("--no-auto-exit", action="store_true", help="Keep window open after finishing Gate 10.")
     args = parser.parse_args()
     run_manual_gate_simulator(
         floor_theme=args.floor,
@@ -214,6 +226,7 @@ def main() -> None:
         fps=args.fps,
         target_speed=args.speed,
         display_height=args.height,
+        auto_exit_on_finish=not args.no_auto_exit,
     )
 
 
