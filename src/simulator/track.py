@@ -22,6 +22,8 @@ SUPPORTED_THEMES: tuple[TrackTheme, ...] = ("dark_mat", "pink_board", "white_boa
 _CAR_SPRITE_PATH = Path(__file__).resolve().parent / "assets" / "rc_car_top.png"
 _CAR_SPRITE_BGRA: np.ndarray | None = None
 _CAR_SPRITE_LOADED: bool = False
+_CAR_SPRITE_TINT_CACHE: dict[tuple[int, int, int] | None, np.ndarray | None] = {}
+_CAR_SPRITE_RESIZED_GLOBAL_CACHE: dict[tuple[tuple[int, int, int] | None, int, int], np.ndarray] = {}
 
 
 def _get_car_top_sprite() -> np.ndarray | None:
@@ -35,6 +37,118 @@ def _get_car_top_sprite() -> np.ndarray | None:
             if loaded is not None and loaded.ndim == 3 and loaded.shape[2] == 4:
                 _CAR_SPRITE_BGRA = loaded
     return _CAR_SPRITE_BGRA
+
+
+def get_tinted_car_top_sprite(tint_bgr: tuple[int, int, int] | None = None) -> np.ndarray | None:
+    """Return the photographic top-down RC car BGRA sprite, optionally repainted to `tint_bgr`."""
+    if tint_bgr in _CAR_SPRITE_TINT_CACHE:
+        return _CAR_SPRITE_TINT_CACHE[tint_bgr]
+
+    base = _get_car_top_sprite()
+    if base is None:
+        return None
+    if tint_bgr is None:
+        _CAR_SPRITE_TINT_CACHE[None] = base
+        return base
+
+    tgt_bgr = np.array([[[int(tint_bgr[0]), int(tint_bgr[1]), int(tint_bgr[2])]]], dtype=np.uint8)
+    tgt_hsv = cv2.cvtColor(tgt_bgr, cv2.COLOR_BGR2HSV)[0, 0]
+    tgt_h, tgt_s, tgt_v = int(tgt_hsv[0]), int(tgt_hsv[1]), int(tgt_hsv[2])
+
+    # Keep the native photographic yellow paint untouched for yellow car configs (e.g. Car 1)
+    if 15 <= tgt_h <= 36 and tgt_s >= 90:
+        _CAR_SPRITE_TINT_CACHE[tint_bgr] = base
+        return base
+
+    hsv = cv2.cvtColor(base[:, :, :3], cv2.COLOR_BGR2HSV).astype(np.float32)
+    alpha = base[:, :, 3]
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    # Select only the painted yellow body shell (leaves windshield, windows, headlights, roof rail intact)
+    paint_mask = (alpha > 20) & (h_ch >= 8.0) & (h_ch <= 44.0) & (s_ch >= 38.0) & (v_ch >= 48.0)
+    # Softly attenuate recolor on specular glare highlights so metallic reflections stay bright
+    paint_w = np.clip((s_ch - 32.0) / 55.0, 0.0, 1.0) * paint_mask.astype(np.float32)
+
+    out_hsv = hsv.copy()
+    out_hsv[:, :, 0] = np.where(paint_mask, float(tgt_h), h_ch)
+    s_target = np.clip(s_ch * 0.55 + float(tgt_s) * 0.58, 0.0, 255.0)
+    out_hsv[:, :, 1] = s_ch * (1.0 - paint_w) + s_target * paint_w
+    v_scale = max(0.62, min(1.08, (float(tgt_v) / 235.0) * 0.92 + 0.14))
+    v_target = np.clip(v_ch * v_scale, 0.0, 255.0)
+    out_hsv[:, :, 2] = v_ch * (1.0 - paint_w * 0.72) + v_target * (paint_w * 0.72)
+
+    recolored_bgr = cv2.cvtColor(np.clip(out_hsv, 0.0, 255.0).astype(np.uint8), cv2.COLOR_HSV2BGR)
+    out = np.dstack([recolored_bgr, alpha])
+    _CAR_SPRITE_TINT_CACHE[tint_bgr] = out
+    return out
+
+
+def draw_car_top_sprite(
+    canvas: np.ndarray,
+    cx: float,
+    cy: float,
+    heading_rad: float,
+    length_px: float,
+    width_px: float,
+    *,
+    tint_bgr: tuple[int, int, int] | None = None,
+    shadow_alpha: float = 0.45,
+) -> bool:
+    """Composite the rotated top-down RC car photo onto `canvas` at (cx, cy). Returns True if sprite drew."""
+    sprite = get_tinted_car_top_sprite(tint_bgr)
+    if sprite is None:
+        return False
+
+    h_img, w_img = canvas.shape[:2]
+    w_s = max(4, int(round(length_px)))
+    h_s = max(3, int(round(width_px)))
+    cache_key = (tint_bgr, w_s, h_s)
+    resized_car = _CAR_SPRITE_RESIZED_GLOBAL_CACHE.get(cache_key)
+    if resized_car is None:
+        resized_car = cv2.resize(sprite, (w_s, h_s), interpolation=cv2.INTER_AREA)
+        _CAR_SPRITE_RESIZED_GLOBAL_CACHE[cache_key] = resized_car
+
+    # Rotate sprite (+X nose) to match heading_rad (positive = clockwise in screen coords)
+    diag = int(math.ceil(math.hypot(w_s, h_s))) + 4
+    pad_box = np.zeros((diag, diag, 4), dtype=np.uint8)
+    px0 = (diag - w_s) // 2
+    py0 = (diag - h_s) // 2
+    pad_box[py0 : py0 + h_s, px0 : px0 + w_s] = resized_car
+
+    rot_mat = cv2.getRotationMatrix2D((diag * 0.5, diag * 0.5), -math.degrees(heading_rad), 1.0)
+    rotated = cv2.warpAffine(
+        pad_box,
+        rot_mat,
+        (diag, diag),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+
+    dst_x1 = int(round(cx - diag * 0.5))
+    dst_y1 = int(round(cy - diag * 0.5))
+    passes = ((2, 2, True), (0, 0, False)) if shadow_alpha > 0.01 else ((0, 0, False),)
+    for off_x, off_y, is_shadow in passes:
+        x1 = dst_x1 + off_x
+        y1 = dst_y1 + off_y
+        x2 = x1 + diag
+        y2 = y1 + diag
+        sx1 = max(0, -x1)
+        sy1 = max(0, -y1)
+        cx1 = max(0, x1)
+        cy1 = max(0, y1)
+        cx2 = min(w_img, x2)
+        cy2 = min(h_img, y2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            continue
+        sh_h = cy2 - cy1
+        sh_w = cx2 - cx1
+        patch = rotated[sy1 : sy1 + sh_h, sx1 : sx1 + sh_w]
+        a = (patch[:, :, 3:4].astype(np.float32) / 255.0) * (shadow_alpha if is_shadow else 1.0)
+        roi = canvas[cy1:cy2, cx1:cx2]
+        fg = np.zeros_like(patch[:, :, :3], dtype=np.float32) if is_shadow else patch[:, :, :3].astype(np.float32)
+        roi[:] = np.clip(fg * a + roi.astype(np.float32) * (1.0 - a), 0.0, 255.0).astype(np.uint8)
+    return True
 MatStyle = Literal["classic", "gp_mat"]
 
 
@@ -607,58 +721,19 @@ class Track:
         cy = oy + v_m * scale
         px_per_m = self.ppm * scale
 
-        sprite = _get_car_top_sprite()
-        if sprite is not None:
-            car_len_px = max(4.0, car_length_m * px_per_m)
-            car_wid_px = max(3.0, car_width_m * px_per_m)
-            w_s = max(2, int(round(car_len_px)))
-            h_s = max(2, int(round(car_wid_px)))
-            resized_car = self._car_sprite_resized_cache.get((w_s, h_s))
-            if resized_car is None:
-                resized_car = cv2.resize(sprite, (w_s, h_s), interpolation=cv2.INTER_AREA)
-                self._car_sprite_resized_cache[(w_s, h_s)] = resized_car
-
-            # Rotate sprite (+X nose) to match car_heading (positive = clockwise in screen coords)
-            diag = int(math.ceil(math.hypot(w_s, h_s))) + 4
-            pad_box = np.zeros((diag, diag, 4), dtype=np.uint8)
-            px0 = (diag - w_s) // 2
-            py0 = (diag - h_s) // 2
-            pad_box[py0 : py0 + h_s, px0 : px0 + w_s] = resized_car
-
-            rot_mat = cv2.getRotationMatrix2D((diag * 0.5, diag * 0.5), -math.degrees(car_heading), 1.0)
-            rotated = cv2.warpAffine(
-                pad_box,
-                rot_mat,
-                (diag, diag),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0, 0),
-            )
-
-            # Composite subtle ground drop shadow + rotated car sprite centered at (cx, cy)
-            dst_x1 = int(round(cx - diag * 0.5))
-            dst_y1 = int(round(cy - diag * 0.5))
-            for off_x, off_y, is_shadow in ((1, 1, True), (0, 0, False)):
-                x1 = dst_x1 + off_x
-                y1 = dst_y1 + off_y
-                x2 = x1 + diag
-                y2 = y1 + diag
-                sx1 = max(0, -x1)
-                sy1 = max(0, -y1)
-                cx1 = max(0, x1)
-                cy1 = max(0, y1)
-                cx2 = min(size, x2)
-                cy2 = min(size, y2)
-                if cx2 <= cx1 or cy2 <= cy1:
-                    continue
-                sh_h = cy2 - cy1
-                sh_w = cx2 - cx1
-                patch = rotated[sy1 : sy1 + sh_h, sx1 : sx1 + sh_w]
-                a = (patch[:, :, 3:4].astype(np.float32) / 255.0) * (0.45 if is_shadow else 1.0)
-                roi = canvas[cy1:cy2, cx1:cx2]
-                fg = np.zeros_like(patch[:, :, :3], dtype=np.float32) if is_shadow else patch[:, :, :3].astype(np.float32)
-                roi[:] = np.clip(fg * a + roi.astype(np.float32) * (1.0 - a), 0.0, 255.0).astype(np.uint8)
-        else:
+        car_len_px = max(4.0, car_length_m * px_per_m)
+        car_wid_px = max(3.0, car_width_m * px_per_m)
+        drew_sprite = draw_car_top_sprite(
+            canvas,
+            cx,
+            cy,
+            car_heading,
+            car_len_px,
+            car_wid_px,
+            tint_bgr=None,
+            shadow_alpha=0.45,
+        )
+        if not drew_sprite:
             fwd = np.array([math.cos(car_heading), math.sin(car_heading)])
             right = np.array([-math.sin(car_heading), math.cos(car_heading)])
             half_l = max(3.0, 0.5 * car_length_m * px_per_m)

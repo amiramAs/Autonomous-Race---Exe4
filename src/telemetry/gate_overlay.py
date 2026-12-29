@@ -12,6 +12,7 @@ from src.autonomy.gate_controller import GateControlDecision
 from src.autonomy.gate_mapper import MapSnapshot
 from src.autonomy.gate_perception import GatePerceptionState
 from src.core.models import WHEEL_CENTER, ControlCommand, Frame
+from src.simulator.track import draw_car_top_sprite
 from src.telemetry.overlay import _blend_rect
 
 
@@ -393,7 +394,7 @@ class GateOverlayRenderer:
             cv2.line(canvas, gc, gtip, g_col, 1, cv2.LINE_AA)
             cv2.putText(canvas, str(gid), (gc[0] + 3, gc[1] - 2), font, 0.30 * scale, (240, 245, 252), 1, cv2.LINE_AA)
 
-        # Car pose triangle + FOV wedge
+        # Photographic RC car sprite + FOV wedge (map +X points UP -> screen angle = ch - pi/2)
         car_u, car_v = _w2m(map_snap.car_x, map_snap.car_y)
         ch = map_snap.car_heading
         fov_h = math.radians(44.0)
@@ -402,9 +403,22 @@ class GateOverlayRenderer:
         cv2.line(canvas, (car_u, car_v), cone_l, (105, 155, 210), 1, cv2.LINE_AA)
         cv2.line(canvas, (car_u, car_v), cone_r, (105, 155, 210), 1, cv2.LINE_AA)
 
-        nose = _w2m(map_snap.car_x + 0.11 * math.cos(ch), map_snap.car_y + 0.11 * math.sin(ch))
-        cv2.circle(canvas, (car_u, car_v), max(3, int(round(3.5 * scale))), (45, 145, 255), -1, cv2.LINE_AA)
-        cv2.line(canvas, (car_u, car_v), nose, (255, 255, 255), 1, cv2.LINE_AA)
+        mini_car_len = max(14.0, min(22.0, 16.0 * scale))
+        mini_car_wid = mini_car_len * (3.0 / 6.5)
+        drew_car = draw_car_top_sprite(
+            canvas,
+            float(car_u),
+            float(car_v),
+            ch - (math.pi * 0.5),
+            mini_car_len,
+            mini_car_wid,
+            tint_bgr=None,
+            shadow_alpha=0.40,
+        )
+        if not drew_car:
+            nose = _w2m(map_snap.car_x + 0.11 * math.cos(ch), map_snap.car_y + 0.11 * math.sin(ch))
+            cv2.circle(canvas, (car_u, car_v), max(3, int(round(3.5 * scale))), (45, 145, 255), -1, cv2.LINE_AA)
+            cv2.line(canvas, (car_u, car_v), nose, (255, 255, 255), 1, cv2.LINE_AA)
 
     def render(
         self,

@@ -467,13 +467,15 @@ class TwoCarArenaWorld:
 
         for cid, slot in ((1, c1), (2, c2)):
             s = slot.physics.state
-            px = _w2px(s.x, s.y)
-            nose = _w2px(s.x + 0.11 * math.cos(s.heading), s.y + 0.11 * math.sin(s.heading))
-            cv2.circle(img, px, 7, slot.color_bgr, -1, cv2.LINE_AA)
-            cv2.circle(img, px, 7, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.line(img, px, nose, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(img, f"C{cid}", (px[0] + 8, px[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(img, f"C{cid}", (px[0] + 8, px[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, slot.color_bgr, 1, cv2.LINE_AA)
+            # Place compact C1/C2 pill cleanly behind each car's rear bumper so side-by-side labels never swap!
+            tail_px = _w2px(s.x - 0.19 * math.cos(s.heading), s.y - 0.19 * math.sin(s.heading))
+            lbl = f"C{cid}"
+            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            tx = max(4, min(size - tw - 6, tail_px[0] - tw // 2))
+            ty = max(th + 4, min(size - 4, tail_px[1] + th // 2))
+            cv2.rectangle(img, (tx - 3, ty - th - 2), (tx + tw + 3, ty + 2), (18, 22, 28), -1)
+            cv2.rectangle(img, (tx - 3, ty - th - 2), (tx + tw + 3, ty + 2), slot.color_bgr, 1)
+            cv2.putText(img, lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (245, 248, 252), 1, cv2.LINE_AA)
 
         return img
 

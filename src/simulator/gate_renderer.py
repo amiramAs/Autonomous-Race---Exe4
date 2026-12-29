@@ -37,6 +37,7 @@ from src.simulator.gate_arena import (
     TrafficLightState,
 )
 from src.simulator.renderer import CameraConfig
+from src.simulator.track import draw_car_top_sprite
 
 
 @dataclass(frozen=True)
@@ -135,14 +136,42 @@ class RivalCarVisual:
     label: str = "CAR"
 
 
-# --- Cached floor & marker texture builders ---
+# --- Cached floor, ceiling, room-wall & marker texture builders ---
 
-_FLOOR_CACHE: dict[tuple[ArenaFloorTheme, int], np.ndarray] = {}
+_FLOOR_CACHE: dict[tuple[ArenaFloorTheme, int, bool], np.ndarray] = {}
+_CEILING_CACHE: dict[int, np.ndarray] = {}
+_WALL_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
-def _build_floor_texture(theme: ArenaFloorTheme, size_px: int = 1200) -> np.ndarray:
+def _apply_room_edge_ao(img: np.ndarray, border_frac: float = 0.085, strength: float = 0.22) -> np.ndarray:
+    """Apply soft ambient occlusion darkening around the 4x4 m room perimeter where floor meets walls."""
+    h, w = img.shape[:2]
+    ys = np.linspace(0.0, 1.0, h, dtype=np.float32)
+    xs = np.linspace(0.0, 1.0, w, dtype=np.float32)
+    dy = np.minimum(ys, 1.0 - ys) / max(1e-4, border_frac)
+    dx = np.minimum(xs, 1.0 - xs) / max(1e-4, border_frac)
+    edge = np.minimum(np.clip(dy, 0.0, 1.0)[:, None], np.clip(dx, 0.0, 1.0)[None, :])
+    ao = 1.0 - strength * ((1.0 - edge) ** 2)
+    return np.clip(img.astype(np.float32) * ao[:, :, None], 0.0, 255.0).astype(np.uint8)
+
+
+def _add_overhead_floor_sheen(img: np.ndarray, boost: float = 16.0) -> np.ndarray:
+    """Bake soft overhead fluorescent light reflection pools matching the 4 ceiling LED fixtures."""
+    h, w = img.shape[:2]
+    ys = np.linspace(-2.0, 2.0, h, dtype=np.float32)[:, None]
+    xs = np.linspace(-2.0, 2.0, w, dtype=np.float32)[None, :]
+    sheen = np.zeros((h, w), dtype=np.float32)
+    for lx in (-0.95, 0.95):
+        for ly in (-0.95, 0.95):
+            r2 = ((xs - lx) ** 2 + (ys - ly) ** 2) / 0.55
+            sheen += np.exp(-r2)
+    out = img.astype(np.float32) + (sheen[:, :, None] * float(boost))
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def _build_floor_texture(theme: ArenaFloorTheme, size_px: int = 1200, *, for_fpv: bool = False) -> np.ndarray:
     """Build and cache a realistic 4.0 x 4.0 m floor texture with NO taped 2x2 m border."""
-    key = (theme, size_px)
+    key = (theme, size_px, for_fpv)
     cached = _FLOOR_CACHE.get(key)
     if cached is not None:
         return cached
@@ -150,30 +179,40 @@ def _build_floor_texture(theme: ArenaFloorTheme, size_px: int = 1200) -> np.ndar
     rng = np.random.default_rng(1001 if theme == "lab_tiles" else 2002 if theme == "dark_parquet" else 3003)
 
     if theme == "lab_tiles":
-        # Light warm gray ceramic lab tiles (~33 cm tiles -> 12x12 grid across 4x4 m)
-        img = np.full((size_px, size_px, 3), (186, 192, 196), dtype=np.uint8)
+        # Architectural porcelain ceramic lab tiles (~33 cm tiles -> 12x12 grid across 4x4 m)
+        img = np.full((size_px, size_px, 3), (192, 198, 202), dtype=np.uint8)
         n_tiles = 12
         tile_px = size_px / float(n_tiles)
         for ty in range(n_tiles):
             for tx in range(n_tiles):
                 x1, y1 = int(round(tx * tile_px)), int(round(ty * tile_px))
                 x2, y2 = int(round((tx + 1) * tile_px)), int(round((ty + 1) * tile_px))
-                delta = int(rng.integers(-7, 8))
-                col = (184 + delta, 190 + delta, 194 + delta)
+                delta = int(rng.integers(-6, 7))
+                warm = int(rng.integers(-2, 3))
+                col = (190 + delta - warm, 196 + delta, 201 + delta + warm)
                 cv2.rectangle(img, (x1, y1), (x2, y2), col, thickness=-1)
-        # Subtle mineral speckle + grout seams
-        speckle = rng.normal(0.0, 2.8, size=(size_px, size_px, 1)).astype(np.int16)
+                # Subtle micro-bevel highlight on top-left of each ceramic tile
+                cv2.line(img, (x1 + 2, y1 + 2), (x2 - 2, y1 + 2), (min(255, col[0] + 6), min(255, col[1] + 6), min(255, col[2] + 6)), 1)
+        # Subtle porcelain mineral micro-texture
+        speckle = rng.normal(0.0, 2.2, size=(size_px, size_px, 1)).astype(np.int16)
         img = np.clip(img.astype(np.int16) + speckle, 0, 255).astype(np.uint8)
+        # Soft anti-aliased grout lines (gentle contrast prevents shimmering/dotting at grazing FPV angles)
+        grout_col = (158, 164, 169) if for_fpv else (148, 154, 160)
+        grout_t = 3 if for_fpv else 2
         for i in range(1, n_tiles):
             p = int(round(i * tile_px))
-            cv2.line(img, (p, 0), (p, size_px), (144, 150, 155), 2)
-            cv2.line(img, (0, p), (size_px, p), (144, 150, 155), 2)
+            cv2.line(img, (p, 0), (p, size_px), grout_col, grout_t)
+            cv2.line(img, (0, p), (size_px, p), grout_col, grout_t)
+        img = _add_overhead_floor_sheen(img, boost=14.0 if for_fpv else 6.0)
+        img = _apply_room_edge_ao(img, border_frac=0.09, strength=0.20 if for_fpv else 0.12)
+        if for_fpv:
+            img = cv2.GaussianBlur(img, (3, 3), 0.75)
 
     elif theme == "dark_parquet":
-        # Rich dark walnut wood planks with realistic staggered seams and grain streaks
-        img = np.full((size_px, size_px, 3), (48, 66, 92), dtype=np.uint8)
-        plank_h = max(12, size_px // 28)
-        plank_w = max(48, size_px // 5)
+        # Rich satin walnut hardwood planks with staggered seams and smooth wood grain
+        img = np.full((size_px, size_px, 3), (50, 68, 96), dtype=np.uint8)
+        plank_h = max(16, size_px // 24)
+        plank_w = max(56, size_px // 5)
         y = 0
         row = 0
         while y < size_px:
@@ -184,38 +223,222 @@ def _build_floor_texture(theme: ArenaFloorTheme, size_px: int = 1200) -> np.ndar
                 x1 = max(0, x)
                 x2 = min(size_px, x + plank_w)
                 if x2 > x1:
-                    tone = int(rng.integers(-12, 13))
+                    tone = int(rng.integers(-11, 12))
                     base = (
-                        max(20, 44 + tone),
-                        max(28, 62 + tone),
-                        max(40, 88 + tone),
+                        max(22, 46 + tone),
+                        max(30, 64 + tone),
+                        max(44, 92 + tone),
                     )
                     cv2.rectangle(img, (x1, y), (x2, y2), base, thickness=-1)
-                    # Horizontal wood grain streaks inside plank
-                    for _ in range(3):
-                        gy = int(rng.integers(y, max(y + 1, y2)))
-                        g_delta = int(rng.integers(-9, 10))
+                    # Smooth wood grain streaks
+                    for _ in range(4):
+                        gy = int(rng.integers(y + 1, max(y + 2, y2)))
+                        g_delta = int(rng.integers(-7, 8))
                         g_col = (
-                            max(12, base[0] + g_delta),
-                            max(18, base[1] + g_delta),
-                            max(24, base[2] + g_delta),
+                            max(14, base[0] + g_delta),
+                            max(20, base[1] + g_delta),
+                            max(28, base[2] + g_delta),
                         )
                         cv2.line(img, (x1, gy), (x2, gy), g_col, 1)
-                    cv2.line(img, (x1, y), (x1, y2), (24, 34, 48), 1)
+                    cv2.line(img, (x1, y), (x1, y2), (30, 42, 58), 2 if for_fpv else 1)
                 x += plank_w
-            cv2.line(img, (0, y), (size_px, y), (22, 32, 46), 2)
+            cv2.line(img, (0, y), (size_px, y), (28, 40, 56), 2)
             y = y2
             row += 1
+        img = _add_overhead_floor_sheen(img, boost=11.0 if for_fpv else 5.0)
+        img = _apply_room_edge_ao(img, border_frac=0.09, strength=0.22 if for_fpv else 0.14)
+        if for_fpv:
+            img = cv2.GaussianBlur(img, (3, 3), 0.80)
 
     else:  # white_surface
-        # Clean matte white studio/lab surface with very subtle lighting texture
-        img = np.full((size_px, size_px, 3), (232, 234, 236), dtype=np.uint8)
-        noise = rng.normal(0.0, 2.0, size=(size_px, size_px, 1)).astype(np.int16)
+        # Clean satin studio/lab floor with subtle architectural expansion seams & natural edge shading
+        img = np.full((size_px, size_px, 3), (232, 235, 238), dtype=np.uint8)
+        noise = rng.normal(0.0, 1.8, size=(size_px, size_px, 1)).astype(np.int16)
         img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        step = size_px // 6
+        for i in range(1, 6):
+            p = i * step
+            cv2.line(img, (p, 0), (p, size_px), (216, 220, 224), 2)
+            cv2.line(img, (0, p), (size_px, p), (216, 220, 224), 2)
+        img = _add_overhead_floor_sheen(img, boost=10.0 if for_fpv else 4.0)
+        img = _apply_room_edge_ao(img, border_frac=0.09, strength=0.16 if for_fpv else 0.10)
         img = cv2.GaussianBlur(img, (5, 5), 1.0)
 
     _FLOOR_CACHE[key] = img
     return img
+
+
+def _build_ceiling_texture(size_px: int = 512) -> np.ndarray:
+    """Build and cache an indoor acoustic-tile ceiling texture with 4 glowing LED panel lights."""
+    cached = _CEILING_CACHE.get(size_px)
+    if cached is not None:
+        return cached
+
+    img = np.full((size_px, size_px, 3), (186, 192, 196), dtype=np.uint8)
+    # Acoustic ceiling grid (8x8 panels)
+    n_grid = 8
+    step = size_px / float(n_grid)
+    for i in range(1, n_grid):
+        p = int(round(i * step))
+        cv2.line(img, (p, 0), (p, size_px), (156, 162, 168), 2)
+        cv2.line(img, (0, p), (size_px, p), (156, 162, 168), 2)
+
+    # 4 recessed bright fluorescent/LED ceiling light fixtures with soft bloom halos
+    halo = np.zeros_like(img, dtype=np.float32)
+    pw = int(round(size_px * 0.16))
+    ph = int(round(size_px * 0.08))
+    for cx_f in (0.26, 0.74):
+        for cy_f in (0.26, 0.74):
+            cx_p, cy_p = int(round(cx_f * size_px)), int(round(cy_f * size_px))
+            cv2.rectangle(halo, (cx_p - pw, cy_p - ph), (cx_p + pw, cy_p + ph), (120.0, 128.0, 134.0), -1)
+    halo = cv2.GaussianBlur(halo, (61, 61), 18.0)
+    img = np.clip(img.astype(np.float32) + halo * 0.55, 0, 255).astype(np.uint8)
+
+    for cx_f in (0.26, 0.74):
+        for cy_f in (0.26, 0.74):
+            cx_p, cy_p = int(round(cx_f * size_px)), int(round(cy_f * size_px))
+            cv2.rectangle(img, (cx_p - pw // 2 - 3, cy_p - ph // 2 - 3), (cx_p + pw // 2 + 3, cy_p + ph // 2 + 3), (144, 150, 156), -1)
+            cv2.rectangle(img, (cx_p - pw // 2, cy_p - ph // 2), (cx_p + pw // 2, cy_p + ph // 2), (246, 251, 255), -1)
+
+    img = _apply_room_edge_ao(img, border_frac=0.14, strength=0.22)
+    _CEILING_CACHE[size_px] = img
+    return img
+
+
+def _build_wall_textures(tex_w: int = 960, tex_h: int = 280) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build and cache 4 distinct architectural indoor robotics-lab wall textures (N, E, S, W)."""
+    cached = _WALL_CACHE.get(tex_w)
+    if cached is not None:
+        return cached
+
+    rng = np.random.default_rng(4042)
+    base_colors = (
+        (194, 200, 204),  # North wall: warm off-white plaster
+        (186, 192, 197),  # East wall: slightly shaded plaster
+        (190, 196, 200),  # South wall: warm off-white plaster
+        (184, 190, 195),  # West wall: subtle cool shade
+    )
+    walls: list[np.ndarray] = []
+    base_h = int(round(tex_h * (0.085 / 1.15)))
+    y_base = tex_h - base_h
+
+    for idx, bcol in enumerate(base_colors):
+        w_img = np.full((tex_h, tex_w, 3), bcol, dtype=np.uint8)
+        # Subtle plaster grain
+        grain = rng.normal(0.0, 1.8, size=(tex_h, tex_w, 1)).astype(np.int16)
+        w_img = np.clip(w_img.astype(np.int16) + grain, 0, 255).astype(np.uint8)
+
+        # Vertical wall lighting & top/bottom/corner ambient occlusion
+        ys = np.linspace(0.0, 1.0, tex_h, dtype=np.float32)[:, None]
+        xs = np.linspace(0.0, 1.0, tex_w, dtype=np.float32)[None, :]
+        # Soft corner darkening at left & right edges + ceiling cove shadow at top
+        corner_ao = 1.0 - 0.16 * (np.exp(-xs * 14.0) + np.exp(-(1.0 - xs) * 14.0))
+        vert_ao = 0.87 + 0.13 * np.sin(ys * math.pi * 0.85) - 0.08 * np.exp(-ys * 12.0)
+        w_img = np.clip(w_img.astype(np.float32) * (corner_ao * vert_ao)[:, :, None], 0, 255).astype(np.uint8)
+
+        # Subtle painted chair-rail molding across the room at mid-lower height
+        rail_y = int(round(tex_h * 0.72))
+        cv2.line(w_img, (0, rail_y), (tex_w, rail_y), (156, 162, 168), 2)
+        cv2.line(w_img, (0, rail_y + 2), (tex_w, rail_y + 2), (212, 216, 220), 1)
+
+        if idx == 0:
+            # North wall: large robotics-lab whiteboard + framed poster + power outlet
+            wb_x1, wb_y1, wb_x2, wb_y2 = int(tex_w * 0.24), int(tex_h * 0.16), int(tex_w * 0.66), int(tex_h * 0.66)
+            cv2.rectangle(w_img, (wb_x1 + 4, wb_y1 + 5), (wb_x2 + 4, wb_y2 + 5), (146, 152, 158), -1)  # Drop shadow
+            cv2.rectangle(w_img, (wb_x1, wb_y1), (wb_x2, wb_y2), (118, 124, 132), -1)                  # Aluminum frame
+            cv2.rectangle(w_img, (wb_x1 + 5, wb_y1 + 5), (wb_x2 - 5, wb_y2 - 5), (236, 240, 244), -1)  # Glossy board
+            # Subtle robotics/course sketch on whiteboard (proportional to board size)
+            wb_w = wb_x2 - wb_x1
+            wb_h = wb_y2 - wb_y1
+            cv2.ellipse(w_img, (wb_x1 + int(wb_w * 0.28), wb_y1 + int(wb_h * 0.48)), (max(12, int(wb_w * 0.18)), max(8, int(wb_h * 0.24))), -8, 0, 360, (190, 140, 95), 2, cv2.LINE_AA)
+            cv2.line(w_img, (wb_x1 + int(wb_w * 0.54), wb_y1 + int(wb_h * 0.24)), (wb_x1 + int(wb_w * 0.88), wb_y1 + int(wb_h * 0.24)), (130, 136, 145), 2)
+            cv2.line(w_img, (wb_x1 + int(wb_w * 0.54), wb_y1 + int(wb_h * 0.40)), (wb_x1 + int(wb_w * 0.82), wb_y1 + int(wb_h * 0.40)), (115, 165, 120), 2)
+            cv2.line(w_img, (wb_x1 + int(wb_w * 0.54), wb_y1 + int(wb_h * 0.56)), (wb_x1 + int(wb_w * 0.76), wb_y1 + int(wb_h * 0.56)), (120, 125, 195), 2)
+            # Marker tray
+            cv2.rectangle(w_img, (wb_x1 + int(wb_w * 0.08), wb_y2), (wb_x2 - int(wb_w * 0.08), wb_y2 + 5), (92, 98, 106), -1)
+
+            # Framed engineering poster to the right
+            px1, py1, px2, py2 = int(tex_w * 0.74), int(tex_h * 0.20), int(tex_w * 0.88), int(tex_h * 0.62)
+            pw_p, ph_p = px2 - px1, py2 - py1
+            cv2.rectangle(w_img, (px1 + 3, py1 + 4), (px2 + 3, py2 + 4), (144, 150, 156), -1)
+            cv2.rectangle(w_img, (px1, py1), (px2, py2), (56, 62, 72), -1)
+            cv2.rectangle(w_img, (px1 + 4, py1 + 4), (px2 - 4, py2 - 4), (218, 224, 232), -1)
+            cv2.rectangle(w_img, (px1 + int(pw_p * 0.12), py1 + int(ph_p * 0.14)), (px2 - int(pw_p * 0.12), py1 + int(ph_p * 0.48)), (175, 130, 72), -1)
+            cv2.line(w_img, (px1 + int(pw_p * 0.14), py1 + int(ph_p * 0.62)), (px2 - int(pw_p * 0.16), py1 + int(ph_p * 0.62)), (110, 118, 128), 2)
+            cv2.line(w_img, (px1 + int(pw_p * 0.14), py1 + int(ph_p * 0.74)), (px2 - int(pw_p * 0.26), py1 + int(ph_p * 0.74)), (130, 138, 148), 2)
+
+        elif idx == 1:
+            # East wall: 2 tall frosted/daylight lab windows with horizontal blinds & dark aluminum mullions
+            for wx_start in (0.14, 0.56):
+                wx1, wy1 = int(tex_w * wx_start), int(tex_h * 0.10)
+                wx2, wy2 = int(tex_w * (wx_start + 0.30)), int(tex_h * 0.68)
+                cv2.rectangle(w_img, (wx1, wy1), (wx2, wy2), (76, 82, 90), -1)  # Frame
+                # Soft daylight sky/outdoor glow inside glass
+                cv2.rectangle(w_img, (wx1 + 6, wy1 + 6), (wx2 - 6, wy2 - 6), (228, 236, 242), -1)
+                cv2.rectangle(w_img, (wx1 + 6, wy1 + 6), (wx2 - 6, wy1 + 52), (242, 247, 250), -1)
+                # Subtle horizontal Venetian blinds slats in upper 60%
+                for by in range(wy1 + 10, wy1 + int((wy2 - wy1) * 0.62), 9):
+                    cv2.line(w_img, (wx1 + 7, by), (wx2 - 7, by), (196, 204, 210), 2)
+                # Center vertical mullion + window sill
+                mx = (wx1 + wx2) // 2
+                cv2.rectangle(w_img, (mx - 3, wy1), (mx + 3, wy2), (76, 82, 90), -1)
+                cv2.rectangle(w_img, (wx1 - 6, wy2), (wx2 + 6, wy2 + 7), (124, 130, 138), -1)
+
+        elif idx == 2:
+            # South wall: wooden lab doorway + wall-mounted telemetry TV monitor
+            dx1, dy1, dx2, dy2 = int(tex_w * 0.14), int(tex_h * 0.10), int(tex_w * 0.34), y_base
+            cv2.rectangle(w_img, (dx1 - 6, dy1 - 6), (dx2 + 6, dy2), (76, 94, 118), -1)   # Door frame
+            cv2.rectangle(w_img, (dx1, dy1), (dx2, dy2), (96, 122, 154), -1)              # Warm oak wood door
+            cv2.rectangle(w_img, (dx1 + 18, dy1 + 18), (dx2 - 18, dy1 + 98), (82, 106, 136), 2)
+            cv2.rectangle(w_img, (dx1 + 18, dy1 + 114), (dx2 - 18, dy2 - 16), (82, 106, 136), 2)
+            cv2.circle(w_img, (dx2 - 18, dy1 + 116), 5, (186, 192, 198), -1, cv2.LINE_AA)  # Metallic handle
+            cv2.line(w_img, (dx2 - 30, dy1 + 116), (dx2 - 16, dy1 + 116), (170, 176, 184), 3)
+
+            # Wall-mounted dark telemetry monitor
+            mx1, my1, mx2, my2 = int(tex_w * 0.52), int(tex_h * 0.18), int(tex_w * 0.80), int(tex_h * 0.62)
+            cv2.rectangle(w_img, (mx1 + 4, my1 + 5), (mx2 + 4, my2 + 5), (142, 148, 154), -1)
+            cv2.rectangle(w_img, (mx1, my1), (mx2, my2), (34, 38, 44), -1)
+            cv2.rectangle(w_img, (mx1 + 6, my1 + 6), (mx2 - 6, my2 - 6), (52, 58, 68), -1)
+            # Subtle glossy diagonal sheen across dark screen
+            sheen_pts = np.array([[mx1 + 8, my1 + 8], [mx1 + 95, my1 + 8], [mx1 + 42, my2 - 8], [mx1 + 8, my2 - 8]], dtype=np.int32)
+            cv2.fillConvexPoly(w_img, sheen_pts, (62, 70, 82))
+
+        else:
+            # West wall: warm wooden acoustic slat panels + framed schematic poster
+            for sx_start in (0.12, 0.72):
+                sx1, sy1 = int(tex_w * sx_start), int(tex_h * 0.12)
+                sx2, sy2 = int(tex_w * (sx_start + 0.16)), y_base - 4
+                cv2.rectangle(w_img, (sx1, sy1), (sx2, sy2), (48, 56, 66), -1)
+                for x_slat in range(sx1 + 4, sx2 - 3, 12):
+                    cv2.rectangle(w_img, (x_slat, sy1 + 2), (x_slat + 7, sy2 - 2), (96, 126, 158), -1)
+
+            # Central cork/pin board with proportional pinned lab notes
+            bx1, by1, bx2, by2 = int(tex_w * 0.34), int(tex_h * 0.20), int(tex_w * 0.65), int(tex_h * 0.62)
+            bw_b, bh_b = bx2 - bx1, by2 - by1
+            cv2.rectangle(w_img, (bx1 + 3, by1 + 4), (bx2 + 3, by2 + 4), (140, 146, 152), -1)
+            cv2.rectangle(w_img, (bx1, by1), (bx2, by2), (76, 94, 114), -1)
+            cv2.rectangle(w_img, (bx1 + 5, by1 + 5), (bx2 - 5, by2 - 5), (118, 152, 184), -1)
+            cv2.rectangle(w_img, (bx1 + int(bw_b * 0.08), by1 + int(bh_b * 0.16)), (bx1 + int(bw_b * 0.28), by1 + int(bh_b * 0.66)), (235, 240, 242), -1)
+            cv2.rectangle(w_img, (bx1 + int(bw_b * 0.34), by1 + int(bh_b * 0.22)), (bx1 + int(bw_b * 0.58), by1 + int(bh_b * 0.78)), (225, 236, 206), -1)
+            cv2.rectangle(w_img, (bx1 + int(bw_b * 0.64), by1 + int(bh_b * 0.14)), (bx1 + int(bw_b * 0.88), by1 + int(bh_b * 0.72)), (242, 232, 212), -1)
+
+        # Clean electrical outlet plates near floor
+        for ox_f in (0.20, 0.82):
+            ox = int(tex_w * ox_f)
+            oy = y_base - 18
+            cv2.rectangle(w_img, (ox - 6, oy - 9), (ox + 6, oy + 9), (220, 224, 228), -1)
+            cv2.rectangle(w_img, (ox - 6, oy - 9), (ox + 6, oy + 9), (148, 154, 160), 1)
+
+        # Architectural dark-slate baseboard molding along floor edge
+        cv2.rectangle(w_img, (0, y_base), (tex_w, tex_h), (82, 90, 102), -1)
+        cv2.line(w_img, (0, y_base), (tex_w, y_base), (118, 126, 138), 2)
+        cv2.line(w_img, (0, tex_h - 2), (tex_w, tex_h - 2), (52, 58, 66), 2)
+
+        walls.append(w_img)
+
+    out = (walls[0], walls[1], walls[2], walls[3])
+    _WALL_CACHE[tex_w] = out
+    return out
 
 
 def _render_aruco_sticker_bgr(
@@ -261,16 +484,16 @@ def _render_traffic_light_face_bgr(
     state: TrafficLightState,
     anchor_sticker: np.ndarray,
 ) -> np.ndarray:
-    """Render realistic smartphone screen (dark bezel + top ArUco #60 + 3 traffic light lenses)."""
+    """Render realistic smartphone screen (sleek metallic bezel + top ArUco #60 + 3 glowing lenses)."""
     w, h = 160, 320
-    img = np.full((h, w, 3), (20, 22, 26), dtype=np.uint8)
-    # Outer metallic phone bezel
-    cv2.rectangle(img, (2, 2), (w - 3, h - 3), (62, 66, 74), 3)
+    img = np.full((h, w, 3), (18, 20, 24), dtype=np.uint8)
+    # Brushed aluminum outer smartphone bezel + inner chamfer
+    cv2.rectangle(img, (0, 0), (w - 1, h - 1), (86, 92, 102), 3)
+    cv2.rectangle(img, (3, 3), (w - 4, h - 4), (42, 46, 54), 2)
+    # Subtle speaker earpiece slit at very top edge
+    cv2.line(img, (w // 2 - 14, 5), (w // 2 + 14, 5), (28, 30, 34), 2)
 
-    # Top white strip hosting ArUco #60 anchor (matches user requirement: barcode at top of phone)
-    # Must match TrafficLightPose.anchor_corners_local_m() aspect placement!
-    # Phone body is 82 x 168 mm; anchor sticker outer is 40 x 40 mm centered at z = 168 - 4 - 16 - 5 = 143 mm
-    # From top: 25 mm / 168 mm = 0.149 -> y_center = 48 px, sticker_px = round(40/82 * 160) = 78 px
+    # Top white strip hosting ArUco #60 anchor (matches TrafficLightPose.anchor_corners_local_m() placement)
     sticker_sz = 78
     sx1 = (w - sticker_sz) // 2
     sy1 = 9
@@ -280,8 +503,14 @@ def _render_traffic_light_face_bgr(
     # Traffic light display housing below the ArUco card
     tl_top = sy1 + sticker_sz + 14
     tl_bot = h - 14
-    cv2.rectangle(img, (22, tl_top), (w - 22, tl_bot), (12, 13, 16), thickness=-1)
-    cv2.rectangle(img, (22, tl_top), (w - 22, tl_bot), (46, 50, 58), thickness=2)
+    cv2.rectangle(img, (20, tl_top), (w - 20, tl_bot), (11, 12, 16), thickness=-1)
+    cv2.rectangle(img, (20, tl_top), (w - 20, tl_bot), (52, 58, 68), thickness=2)
+
+    # Subtle diagonal glass reflection sheen across the OLED display background
+    sheen_poly = np.array([[22, tl_top + 2], [92, tl_top + 2], [44, tl_bot - 2], [22, tl_bot - 2]], dtype=np.int32)
+    sheen_layer = img.copy()
+    cv2.fillConvexPoly(sheen_layer, sheen_poly, (36, 40, 48))
+    cv2.addWeighted(sheen_layer, 0.28, img, 0.72, 0.0, dst=img)
 
     cx = w // 2
     span = tl_bot - tl_top
@@ -293,23 +522,26 @@ def _render_traffic_light_face_bgr(
     radius = max(18, int(span * 0.135))
 
     lamps = (
-        ("red", ys[0], (30, 32, 255), (22, 24, 64)),
-        ("yellow", ys[1], (25, 225, 255), (18, 52, 64)),
-        ("green", ys[2], (45, 245, 55), (20, 56, 22)),
+        ("red", ys[0], (30, 32, 255), (20, 22, 60)),
+        ("yellow", ys[1], (25, 225, 255), (16, 48, 60)),
+        ("green", ys[2], (45, 245, 55), (18, 54, 22)),
     )
     for name, cy_l, lit_col, dim_col in lamps:
+        # Subtle recessed lens bezel ring
+        cv2.circle(img, (cx, cy_l), radius + 3, (32, 36, 44), thickness=2, lineType=cv2.LINE_AA)
         if state == name:
             # Soft glowing halo around active traffic light lens
             halo = np.zeros_like(img)
-            cv2.circle(halo, (cx, cy_l), int(radius * 1.65), lit_col, thickness=-1)
-            halo = cv2.GaussianBlur(halo, (31, 31), 9.0)
-            img = cv2.addWeighted(img, 1.0, halo, 0.65, 0.0)
+            cv2.circle(halo, (cx, cy_l), int(radius * 1.75), lit_col, thickness=-1)
+            halo = cv2.GaussianBlur(halo, (35, 35), 10.0)
+            img = cv2.addWeighted(img, 1.0, halo, 0.68, 0.0)
             cv2.circle(img, (cx, cy_l), radius, lit_col, thickness=-1, lineType=cv2.LINE_AA)
-            # Bright specular core
-            cv2.circle(img, (cx, cy_l), int(radius * 0.52), (225, 250, 255) if name != "red" else (180, 195, 255), thickness=-1, lineType=cv2.LINE_AA)
+            # Bright specular LED core + tiny glass glint
+            cv2.circle(img, (cx, cy_l), int(radius * 0.52), (228, 252, 255) if name != "red" else (186, 200, 255), thickness=-1, lineType=cv2.LINE_AA)
+            cv2.circle(img, (cx - radius // 3, cy_l - radius // 3), max(2, radius // 5), (248, 252, 255), thickness=-1, lineType=cv2.LINE_AA)
         else:
             cv2.circle(img, (cx, cy_l), radius, dim_col, thickness=-1, lineType=cv2.LINE_AA)
-            cv2.circle(img, (cx, cy_l), radius, (42, 46, 52), thickness=1, lineType=cv2.LINE_AA)
+            cv2.circle(img, (cx, cy_l), radius, (44, 48, 56), thickness=1, lineType=cv2.LINE_AA)
 
     return img
 
@@ -611,86 +843,131 @@ class GateArenaRenderer:
         cam_pos: np.ndarray,
         room_half: float,
     ) -> None:
-        """Render the 4x4 m floor via perspective homography + 4x4 m indoor classroom walls."""
+        """Render the 4x4 m anti-aliased floor, 3D acoustic ceiling with LED lights, and textured 4x4 m lab walls."""
         w, h = canvas.shape[1], canvas.shape[0]
-        # Ceiling base fill above walls
-        canvas[:] = (166, 172, 176)
-
-        floor_tex = _build_floor_texture(self.floor_theme, size_px=1200)
-        tex_sz = floor_tex.shape[0]
+        wall_h = 1.15
         world_span = 2.0 * room_half
-        inv_ppm = world_span / float(tex_sz)
 
-        # Floor texture pixel (u_f, v_f) -> world (X, Y, 0)
-        # X = -room_half + u_f * inv_ppm, Y = -room_half + v_f * inv_ppm
-        t_tex_to_world = np.array(
-            [
-                [inv_ppm, 0.0, -room_half],
-                [0.0, inv_ppm, -room_half],
-                [0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
-        # World floor point (X, Y, 1) -> camera coords = R_wc @ ([X, Y, 0] - cam_pos)
-        m_world_to_cam = np.column_stack([r_wc[:, 0], r_wc[:, 1], -(r_wc @ cam_pos)])
-        homography = self.K @ m_world_to_cam @ t_tex_to_world
-
-        border_col = (
-            (176, 182, 186) if self.floor_theme == "lab_tiles"
-            else (42, 58, 82) if self.floor_theme == "dark_parquet"
-            else (225, 227, 230)
-        )
-        warped_floor = cv2.warpPerspective(
-            floor_tex,
-            homography,
-            (w, h),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=border_col,
-        )
-        # Only paint below-horizon floor pixels (where floor zc > 0)
-        # Compute horizon line from camera forward-down projection
-        # A ray at image pixel (u, v) points to world Z < 0 when (R_wc^T @ K^-1 @ [u,v,1])_z < 0
-        # Equivalent linear test in (u, v): row_z @ [u, v, 1] < 0
+        # Compute per-pixel vertical ray direction to split below-horizon (floor) and above-horizon (ceiling)
         world_z_coeffs = (r_wc[:, 2] @ self._k_inv).astype(np.float32)
         ray_z = world_z_coeffs[0] * self._us_f32 + world_z_coeffs[1] * self._vs_f32 + world_z_coeffs[2]
         floor_mask = ray_z < -1e-4
-        canvas[floor_mask] = warped_floor[floor_mask]
 
-        # Overhead floor glare reflection band (fast uint8 additive specular sheen on floor only)
-        if self.realism.floor_glare_strength > 0.01:
-            gloss = 1.0 if self.floor_theme == "lab_tiles" else 0.7 if self.floor_theme == "dark_parquet" else 0.85
-            add_u8 = np.clip(self._floor_glare_blob * (255.0 * self.realism.floor_glare_strength * gloss * 0.45), 0, 90).astype(np.uint8)
-            add_u8[~floor_mask] = 0
-            cv2.add(canvas, cv2.cvtColor(add_u8, cv2.COLOR_GRAY2BGR), dst=canvas)
+        # Fast horizon row bounds so ceiling only warps top band and floor only warps bottom band!
+        floor_rows = np.any(floor_mask, axis=1)
+        ceil_rows = np.any(~floor_mask, axis=1)
+        y_floor_min = int(np.argmax(floor_rows)) if np.any(floor_rows) else h
+        y_ceil_max = int(h - np.argmax(ceil_rows[::-1])) if np.any(ceil_rows) else 0
 
-        # Render 4 physical room perimeter walls at +/- room_half (height 1.1 m) with baseboard & lab accents
-        wall_h = 1.15
-        base_h = 0.085
+        # 1. Textured 3D acoustic ceiling at z = wall_h with glowing LED panels (warped only into upper band)
+        if y_ceil_max > 0:
+            ceil_tex = _build_ceiling_texture(size_px=384)
+            inv_ppm_c = world_span / float(ceil_tex.shape[0])
+            t_c_to_world = np.array(
+                [[inv_ppm_c, 0.0, -room_half], [0.0, inv_ppm_c, -room_half], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            ceil_origin_cam = r_wc @ (np.array([0.0, 0.0, wall_h], dtype=np.float64) - cam_pos)
+            m_ceil_to_cam = np.column_stack([r_wc[:, 0], r_wc[:, 1], ceil_origin_cam])
+            h_ceil = self.K @ m_ceil_to_cam @ t_c_to_world
+            warped_ceil = cv2.warpPerspective(
+                ceil_tex,
+                h_ceil,
+                (w, y_ceil_max),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(172, 178, 182),
+            )
+            canvas[:y_ceil_max] = warped_ceil
+        if y_ceil_max < h:
+            canvas[y_ceil_max:] = (172, 178, 182)
+
+        # 2. Anti-aliased 4x4 m indoor floor at z = 0 (warped only into lower band)
+        if y_floor_min < h:
+            floor_h = h - y_floor_min
+            floor_tex = _build_floor_texture(self.floor_theme, size_px=800, for_fpv=True)
+            inv_ppm = world_span / float(floor_tex.shape[0])
+            t_tex_to_world = np.array(
+                [[inv_ppm, 0.0, -room_half], [0.0, inv_ppm, -room_half], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            m_world_to_cam = np.column_stack([r_wc[:, 0], r_wc[:, 1], -(r_wc @ cam_pos)])
+            t_shift_f = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -float(y_floor_min)], [0.0, 0.0, 1.0]], dtype=np.float64)
+            homography = t_shift_f @ self.K @ m_world_to_cam @ t_tex_to_world
+
+            border_col = (
+                (176, 182, 186) if self.floor_theme == "lab_tiles"
+                else (42, 58, 82) if self.floor_theme == "dark_parquet"
+                else (225, 227, 230)
+            )
+            warped_floor = cv2.warpPerspective(
+                floor_tex,
+                homography,
+                (w, floor_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=border_col,
+            )
+            fm_sub = floor_mask[y_floor_min:]
+            c_sub = canvas[y_floor_min:]
+            c_sub[fm_sub] = warped_floor[fm_sub]
+
+            # Overhead floor glare reflection band (fast uint8 additive specular sheen on floor only)
+            if self.realism.floor_glare_strength > 0.01:
+                gloss = 1.0 if self.floor_theme == "lab_tiles" else 0.7 if self.floor_theme == "dark_parquet" else 0.85
+                add_u8 = np.clip(self._floor_glare_blob[y_floor_min:] * (255.0 * self.realism.floor_glare_strength * gloss * 0.38), 0, 75).astype(np.uint8)
+                add_u8[~fm_sub] = 0
+                cv2.add(c_sub, cv2.cvtColor(add_u8, cv2.COLOR_GRAY2BGR), dst=c_sub)
+
+        # 3. 4 texture-mapped 3D indoor robotics-lab perimeter walls with exact near-plane clipping
+        wall_textures = _build_wall_textures(tex_w=640, tex_h=200)
         walls = (
-            # (p1_xy, p2_xy, inward_normal, base_wall_bgr)
-            ((-room_half, -room_half), (room_half, -room_half), (0.0, 1.0, 0.0), (176, 182, 186)),
-            ((room_half, -room_half), (room_half, room_half), (-1.0, 0.0, 0.0), (168, 174, 178)),
-            ((room_half, room_half), (-room_half, room_half), (0.0, -1.0, 0.0), (174, 180, 184)),
-            ((-room_half, room_half), (-room_half, -room_half), (1.0, 0.0, 0.0), (164, 170, 175)),
+            ((-room_half, -room_half), (room_half, -room_half), (0.0, 1.0, 0.0), wall_textures[0]),
+            ((room_half, -room_half), (room_half, room_half), (-1.0, 0.0, 0.0), wall_textures[1]),
+            ((room_half, room_half), (-room_half, room_half), (0.0, -1.0, 0.0), wall_textures[2]),
+            ((-room_half, room_half), (-room_half, -room_half), (1.0, 0.0, 0.0), wall_textures[3]),
         )
-        for (x1, y1), (x2, y2), normal, wall_col in walls:
+        for (x1, y1), (x2, y2), normal, wall_tex in walls:
             mid = np.array([(x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.25], dtype=np.float64)
-            to_cam = cam_pos - mid
-            if float(np.dot(normal, to_cam)) <= 0.0:
+            if float(np.dot(normal, cam_pos - mid)) <= 0.0:
                 continue
-            shade = 0.86 + 0.14 * max(0.0, float(np.dot(normal, self._light_dir)))
             quad = np.array(
                 [[x1, y1, 0.0], [x2, y2, 0.0], [x2, y2, wall_h], [x1, y1, wall_h]],
                 dtype=np.float64,
             )
-            self._draw_3d_polygon(canvas, quad, _shade_color(wall_col, shade), r_wc, cam_pos)
-            # Baseboard trim strip along floor edge (gives clear depth perception of 4x4 m room walls)
-            b_quad = np.array(
-                [[x1, y1, 0.0], [x2, y2, 0.0], [x2, y2, base_h], [x1, y1, base_h]],
-                dtype=np.float64,
+            cam_pts = (quad - cam_pos[None, :]) @ r_wc.T
+            clipped = self._clip_polygon_near_plane(cam_pts, z_near=0.025)
+            if clipped is None:
+                continue
+            u = self.fx * (clipped[:, 0] / clipped[:, 2]) + self.cx
+            v = self.fy * (clipped[:, 1] / clipped[:, 2]) + self.cy
+            bx1 = max(0, int(math.floor(float(np.min(u)))))
+            by1 = max(0, int(math.floor(float(np.min(v)))))
+            bx2 = min(w, int(math.ceil(float(np.max(u)))) + 1)
+            by2 = min(h, int(math.ceil(float(np.max(v)))) + 1)
+            bw, bh = bx2 - bx1, by2 - by1
+            if bw < 2 or bh < 2:
+                continue
+
+            th_w, tw_w = wall_tex.shape[:2]
+            u_vec = np.array([x2 - x1, y2 - y1, 0.0], dtype=np.float64) / float(max(1, tw_w - 1))
+            v_vec = np.array([0.0, 0.0, -wall_h], dtype=np.float64) / float(max(1, th_w - 1))
+            top_left_w = np.array([x1, y1, wall_h], dtype=np.float64)
+            m_wall = np.column_stack([r_wc @ u_vec, r_wc @ v_vec, r_wc @ (top_left_w - cam_pos)])
+            t_shift = np.array([[1.0, 0.0, -bx1], [0.0, 1.0, -by1], [0.0, 0.0, 1.0]], dtype=np.float64)
+            h_wall = t_shift @ self.K @ m_wall
+            warped_wall = cv2.warpPerspective(
+                wall_tex,
+                h_wall,
+                (bw, bh),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
             )
-            self._draw_3d_polygon(canvas, b_quad, _shade_color((96, 106, 118), shade), r_wc, cam_pos)
+            poly_local = np.round(np.stack([u - bx1, v - by1], axis=-1)).astype(np.int32)
+            mask = np.zeros((bh, bw), dtype=np.uint8)
+            cv2.fillPoly(mask, [poly_local], 255)
+            roi = canvas[by1:by2, bx1:bx2]
+            cv2.copyTo(warped_wall, mask, roi)
 
     def _render_cast_shadows(
         self,
@@ -761,49 +1038,168 @@ class GateArenaRenderer:
         r_wc: np.ndarray,
         cam_pos: np.ndarray,
     ) -> None:
-        """Render a rigid 3D box/crate/chair/cone room obstacle with shaded faces."""
+        """Render detailed 3D room obstacles (shipping box, ribbed crate, 4-leg lab chair, reflective cone)."""
         hw, hd, hh = 0.5 * prop.width_m, 0.5 * prop.depth_m, prop.height_m
         c, s = math.cos(prop.yaw), math.sin(prop.yaw)
         rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
         origin = np.array([prop.x, prop.y, 0.0], dtype=np.float64)
 
         if prop.kind == "cone":
-            # 4-sided traffic cone pyramid
-            base = np.array([[-hw, -hd, 0.0], [hw, -hd, 0.0], [hw, hd, 0.0], [-hw, hd, 0.0]], dtype=np.float64)
-            apex = np.array([[0.0, 0.0, hh]], dtype=np.float64)
-            bw = (base @ rot.T) + origin
-            aw = (apex @ rot.T) + origin
-            for i in range(4):
-                tri = np.array([bw[i], bw[(i + 1) % 4], aw[0]], dtype=np.float64)
-                shade = 0.78 + 0.22 * ((i % 2) == 0)
-                self._draw_3d_polygon(canvas, tri, _shade_color(prop.color_bgr, shade), r_wc, cam_pos)
+            # Weighted dark square rubber base plate
+            base_h = max(0.012, hh * 0.07)
+            self._draw_local_box(
+                canvas, rot, origin,
+                (-hw * 1.05, hw * 1.05), (-hd * 1.05, hd * 1.05), (0.0, base_h),
+                (38, 40, 44), r_wc, cam_pos, outline_scale=0.65,
+            )
+            # 8-sided circular 3D traffic cone body with white reflective collar band
+            n_seg = 8
+            r_bot = 0.78 * min(hw, hd)
+            r_top = 0.14 * r_bot
+            z_levels = (
+                (base_h, base_h + (hh - base_h) * 0.36, prop.color_bgr),
+                (base_h + (hh - base_h) * 0.36, base_h + (hh - base_h) * 0.62, (236, 240, 245)),
+                (base_h + (hh - base_h) * 0.62, hh, prop.color_bgr),
+            )
+            angles = [2.0 * math.pi * k / n_seg for k in range(n_seg)]
+            cone_faces: list[tuple[float, np.ndarray, tuple[int, int, int]]] = []
+            for z0, z1, col in z_levels:
+                t0 = (z0 - base_h) / max(1e-6, hh - base_h)
+                t1 = (z1 - base_h) / max(1e-6, hh - base_h)
+                r0 = r_bot * (1.0 - t0) + r_top * t0
+                r1 = r_bot * (1.0 - t1) + r_top * t1
+                for k in range(n_seg):
+                    a0, a1 = angles[k], angles[(k + 1) % n_seg]
+                    a_mid = 0.5 * (a0 + a1) if k < n_seg - 1 else (a0 + math.pi / n_seg)
+                    n_loc = np.array([math.cos(a_mid), math.sin(a_mid), 0.32], dtype=np.float64)
+                    n_loc /= float(np.linalg.norm(n_loc))
+                    n_w = rot @ n_loc
+                    pts_loc = np.array(
+                        [
+                            [r0 * math.cos(a0), r0 * math.sin(a0), z0],
+                            [r0 * math.cos(a1), r0 * math.sin(a1), z0],
+                            [r1 * math.cos(a1), r1 * math.sin(a1), z1],
+                            [r1 * math.cos(a0), r1 * math.sin(a0), z1],
+                        ],
+                        dtype=np.float64,
+                    )
+                    pts_w = (pts_loc @ rot.T) + origin
+                    center = np.mean(pts_w, axis=0)
+                    if float(np.dot(n_w, cam_pos - center)) <= 0.0:
+                        continue
+                    depth = float(((center - cam_pos) @ r_wc.T)[2])
+                    shade = 0.62 + 0.38 * max(0.0, float(np.dot(n_w, self._light_dir)))
+                    cone_faces.append((depth, pts_w, _shade_color(col, shade)))
+            cone_faces.sort(key=lambda item: item[0], reverse=True)
+            for _d, pts_w, col in cone_faces:
+                self._draw_3d_polygon(canvas, pts_w, col, r_wc, cam_pos)
             return
 
-        # 3D box with visible side faces + top face
-        corners_local = np.array(
-            [
-                [-hw, -hd, 0.0], [hw, -hd, 0.0], [hw, hd, 0.0], [-hw, hd, 0.0],
-                [-hw, -hd, hh],  [hw, -hd, hh],  [hw, hd, hh],  [-hw, hd, hh],
-            ],
-            dtype=np.float64,
+        if prop.kind == "chair":
+            # Realistic 3D 4-legged lab chair (metallic legs + seat cushion + upright backrest)
+            seat_z = hh * 0.48
+            seat_t = max(0.025, hh * 0.08)
+            leg_r = max(0.012, min(hw, hd) * 0.11)
+            leg_col = (58, 62, 68)
+            # Sort 4 legs back-to-front relative to camera
+            leg_positions = [
+                (-hw + leg_r * 1.4, -hd + leg_r * 1.4),
+                (hw - leg_r * 1.4, -hd + leg_r * 1.4),
+                (hw - leg_r * 1.4, hd - leg_r * 1.4),
+                (-hw + leg_r * 1.4, hd - leg_r * 1.4),
+            ]
+            leg_depths = []
+            for lx, ly in leg_positions:
+                pw = (np.array([lx, ly, seat_z * 0.5]) @ rot.T) + origin
+                d = float(((pw - cam_pos) @ r_wc.T)[2])
+                leg_depths.append((d, lx, ly))
+            leg_depths.sort(key=lambda item: item[0], reverse=True)
+            for _d, lx, ly in leg_depths:
+                self._draw_local_box(
+                    canvas, rot, origin,
+                    (lx - leg_r, lx + leg_r), (ly - leg_r, ly + leg_r), (0.0, seat_z),
+                    leg_col, r_wc, cam_pos, outline_scale=0.60,
+                )
+            # Seat cushion + dark under-frame
+            self._draw_local_box(
+                canvas, rot, origin,
+                (-hw, hw), (-hd, hd), (seat_z - 0.012, seat_z + seat_t),
+                prop.color_bgr, r_wc, cam_pos, outline_scale=0.68,
+            )
+            # Backrest posts + cushioned backrest panel along +y edge
+            back_y0 = hd - max(0.032, hd * 0.22)
+            self._draw_local_box(
+                canvas, rot, origin,
+                (-hw * 0.92, hw * 0.92), (back_y0, hd), (seat_z + seat_t, hh),
+                _shade_color(prop.color_bgr, 0.92), r_wc, cam_pos, outline_scale=0.68,
+            )
+            return
+
+        # Cardboard shipping box or ribbed plastic lab crate
+        self._draw_local_box(
+            canvas, rot, origin,
+            (-hw, hw), (-hd, hd), (0.0, hh),
+            prop.color_bgr, r_wc, cam_pos, outline_scale=0.72,
         )
-        cw = (corners_local @ rot.T) + origin
-        faces = (
-            ((0, 1, 5, 4), (0.0, -1.0, 0.0)),
-            ((1, 2, 6, 5), (1.0, 0.0, 0.0)),
-            ((2, 3, 7, 6), (0.0, 1.0, 0.0)),
-            ((3, 0, 4, 7), (-1.0, 0.0, 0.0)),
-            ((4, 5, 6, 7), (0.0, 0.0, 1.0)),
-        )
-        outline = _shade_color(prop.color_bgr, 0.55)
-        for idxs, n_loc in faces:
-            n_w = rot @ np.array(n_loc, dtype=np.float64)
-            face_pts = cw[list(idxs)]
-            center = np.mean(face_pts, axis=0)
-            if float(np.dot(n_w, cam_pos - center)) <= 0.0:
-                continue
-            shade = 0.62 + 0.38 * max(0.0, float(np.dot(n_w, self._light_dir)))
-            self._draw_3d_polygon(canvas, face_pts, _shade_color(prop.color_bgr, shade), r_wc, cam_pos, outline_bgr=outline)
+        if prop.kind == "crate":
+            # Thick molded top rim + dark recessed handle slots on visible sides
+            rim_h = max(0.024, hh * 0.14)
+            self._draw_local_box(
+                canvas, rot, origin,
+                (-hw * 1.04, hw * 1.04), (-hd * 1.04, hd * 1.04), (hh - rim_h, hh + 0.004),
+                _shade_color(prop.color_bgr, 1.12), r_wc, cam_pos, outline_scale=0.68,
+            )
+            for sign, axis_n in ((-1.0, (0.0, -1.0, 0.0)), (1.0, (0.0, 1.0, 0.0))):
+                n_w = rot @ np.array(axis_n, dtype=np.float64)
+                c_w = (np.array([0.0, sign * hd, hh * 0.72]) @ rot.T) + origin
+                if float(np.dot(n_w, cam_pos - c_w)) > 0.0:
+                    slot = np.array(
+                        [
+                            [-hw * 0.34, sign * (hd + 0.001), hh * 0.68],
+                            [hw * 0.34, sign * (hd + 0.001), hh * 0.68],
+                            [hw * 0.34, sign * (hd + 0.001), hh * 0.78],
+                            [-hw * 0.34, sign * (hd + 0.001), hh * 0.78],
+                        ],
+                        dtype=np.float64,
+                    )
+                    self._draw_3d_polygon(canvas, (slot @ rot.T) + origin, (32, 36, 42), r_wc, cam_pos)
+        else:
+            # Shipping box: kraft packing tape strip over top & down front/back + white shipping label
+            tape_w = min(0.036, hw * 0.28)
+            tape_col = _shade_color((118, 162, 206), 0.92)
+            # Top tape strip
+            top_n = rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if float(np.dot(top_n, cam_pos - (origin + np.array([0.0, 0.0, hh])))) > 0.0:
+                t_top = np.array(
+                    [[-tape_w, -hd, hh + 0.001], [tape_w, -hd, hh + 0.001], [tape_w, hd, hh + 0.001], [-tape_w, hd, hh + 0.001]],
+                    dtype=np.float64,
+                )
+                self._draw_3d_polygon(canvas, (t_top @ rot.T) + origin, tape_col, r_wc, cam_pos)
+            # Side tape flaps + small white shipping label
+            for sign, n_loc in ((-1.0, (0.0, -1.0, 0.0)), (1.0, (0.0, 1.0, 0.0))):
+                n_w = rot @ np.array(n_loc, dtype=np.float64)
+                c_w = (np.array([0.0, sign * hd, hh * 0.5]) @ rot.T) + origin
+                if float(np.dot(n_w, cam_pos - c_w)) > 0.0:
+                    flap = np.array(
+                        [
+                            [-tape_w, sign * (hd + 0.001), hh * 0.62],
+                            [tape_w, sign * (hd + 0.001), hh * 0.62],
+                            [tape_w, sign * (hd + 0.001), hh],
+                            [-tape_w, sign * (hd + 0.001), hh],
+                        ],
+                        dtype=np.float64,
+                    )
+                    self._draw_3d_polygon(canvas, (flap @ rot.T) + origin, tape_col, r_wc, cam_pos)
+                    lbl = np.array(
+                        [
+                            [hw * 0.18, sign * (hd + 0.001), hh * 0.30],
+                            [hw * 0.72, sign * (hd + 0.001), hh * 0.30],
+                            [hw * 0.72, sign * (hd + 0.001), hh * 0.56],
+                            [hw * 0.18, sign * (hd + 0.001), hh * 0.56],
+                        ],
+                        dtype=np.float64,
+                    )
+                    self._draw_3d_polygon(canvas, (lbl @ rot.T) + origin, (226, 230, 234), r_wc, cam_pos)
 
     def _render_gate(
         self,
@@ -866,41 +1262,36 @@ class GateArenaRenderer:
         for sq in side_quads:
             self._draw_3d_polygon(canvas, gate.local_points_to_world(np.array(sq, dtype=np.float64)), edge_col, r_wc, cam_pos)
 
-        # 3. Main visible arch face (decomposed into 3 clean convex polygons: left pillar, top lintel, right pillar)
+        # 3. Main visible arch face as one seamless concave polygon (eliminates ugly internal seam lines!)
         in_ch = ch * 0.55
-        left_pillar = np.array(
+        arch_poly = np.array(
             [
                 [-ho_w, vis_y, 0.0],
-                [-hi_w, vis_y, 0.0],
-                [-hi_w, vis_y, hi_h - in_ch],
-                [-hi_w + in_ch, vis_y, hi_h],
-                [-ho_w + ch, vis_y, ho_h],
                 [-ho_w, vis_y, ho_h - ch],
-            ],
-            dtype=np.float64,
-        )
-        top_lintel = np.array(
-            [
-                [-hi_w + in_ch, vis_y, hi_h],
-                [hi_w - in_ch, vis_y, hi_h],
-                [ho_w - ch, vis_y, ho_h],
                 [-ho_w + ch, vis_y, ho_h],
-            ],
-            dtype=np.float64,
-        )
-        right_pillar = np.array(
-            [
-                [hi_w, vis_y, 0.0],
-                [ho_w, vis_y, 0.0],
-                [ho_w, vis_y, ho_h - ch],
                 [ho_w - ch, vis_y, ho_h],
-                [hi_w - in_ch, vis_y, hi_h],
+                [ho_w, vis_y, ho_h - ch],
+                [ho_w, vis_y, 0.0],
+                [hi_w, vis_y, 0.0],
                 [hi_w, vis_y, hi_h - in_ch],
+                [hi_w - in_ch, vis_y, hi_h],
+                [-hi_w + in_ch, vis_y, hi_h],
+                [-hi_w, vis_y, hi_h - in_ch],
+                [-hi_w, vis_y, 0.0],
             ],
             dtype=np.float64,
         )
-        for poly in (left_pillar, top_lintel, right_pillar):
-            self._draw_3d_polygon(canvas, gate.local_points_to_world(poly), face_col, r_wc, cam_pos, outline_bgr=outline_col)
+        soft_outline = _shade_color(gate.color_bgr, face_shade * 0.72)
+        self._draw_3d_polygon(canvas, gate.local_points_to_world(arch_poly), face_col, r_wc, cam_pos, outline_bgr=soft_outline)
+
+        # Subtle top-bevel specular highlight along the lintel shoulder so the arch catches overhead light
+        top_edge_pts = gate.local_points_to_world(
+            np.array([[-ho_w + ch, vis_y, ho_h - 0.001], [ho_w - ch, vis_y, ho_h - 0.001]], dtype=np.float64)
+        )
+        uv_te, zc_te = self._project_points(top_edge_pts, r_wc, cam_pos)
+        if float(np.min(zc_te)) > 0.05:
+            hi_col = _shade_color(gate.color_bgr, min(1.35, face_shade * 1.22))
+            cv2.line(canvas, tuple(np.round(uv_te[0]).astype(int)), tuple(np.round(uv_te[1]).astype(int)), hi_col, 1, cv2.LINE_AA)
 
         # 4. Compute 3D depth blur & sticker glare for this gate
         depth_blur = self._depth_blur_for_distance(dist_m)
@@ -1112,6 +1503,268 @@ class GateArenaRenderer:
             shade = 0.66 + 0.34 * max(0.0, float(np.dot(n_w, self._light_dir)))
             self._draw_3d_polygon(canvas, pts, _shade_color(color_bgr, shade), r_wc, cam_pos, outline_bgr=outline)
 
+    @staticmethod
+    def _build_suv_mesh_template() -> dict[str, object]:
+        """Precompute the sculpted 3D Porsche-style mini-SUV + FPV camera pod mesh ONCE for fast vectorized rendering."""
+        # Each face entry: (verts_list, normal_loc, center_loc, layer, color_kind, fixed_bgr, shininess, spec, ambient)
+        verts_all: list[list[float]] = []
+        face_slices: list[tuple[int, int]] = []
+        normals_loc: list[list[float]] = []
+        centers_loc: list[list[float]] = []
+        layers: list[int] = []
+        is_body_col: list[bool] = []
+        fixed_bgrs: list[tuple[int, int, int]] = []
+        shininess_arr: list[float] = []
+        spec_arr: list[float] = []
+        ambient_arr: list[float] = []
+
+        trim_dark = (32, 34, 38)
+        glass_col = (24, 30, 38)
+        glass_hi = (102, 122, 142)
+        alloy_col = (194, 200, 208)
+        chrome_col = (216, 222, 228)
+
+        def _add(
+            pts: list[list[float]],
+            ref: tuple[float, float, float],
+            col: tuple[int, int, int] | None,
+            *,
+            layer: int = 2,
+            shininess: float = 24.0,
+            spec: float = 0.28,
+            ambient: float = 0.45,
+            explicit_n: tuple[float, float, float] | None = None,
+        ) -> None:
+            arr = np.asarray(pts, dtype=np.float64)
+            if len(arr) < 3:
+                return
+            if explicit_n is not None:
+                n = np.asarray(explicit_n, dtype=np.float64)
+            else:
+                n = np.cross(arr[1] - arr[0], arr[2] - arr[0])
+            nn = float(np.linalg.norm(n))
+            if nn < 1e-9:
+                return
+            n = n / nn
+            c = np.mean(arr, axis=0)
+            if explicit_n is None and float(np.dot(n, c - np.asarray(ref, dtype=np.float64))) < 0.0:
+                n = -n
+            start = len(verts_all)
+            verts_all.extend(pts)
+            face_slices.append((start, len(verts_all)))
+            normals_loc.append([float(n[0]), float(n[1]), float(n[2])])
+            centers_loc.append([float(c[0]), float(c[1]), float(c[2])])
+            layers.append(layer)
+            is_body_col.append(col is None)
+            fixed_bgrs.append((0, 0, 0) if col is None else col)
+            shininess_arr.append(shininess)
+            spec_arr.append(spec)
+            ambient_arr.append(ambient)
+
+        def _loft(
+            rings: list[list[list[float]]],
+            ref: tuple[float, float, float],
+            col: tuple[int, int, int] | None,
+            *,
+            layer: int = 2,
+            shininess: float = 26.0,
+            spec: float = 0.32,
+            ambient: float = 0.46,
+            cap_ends: bool = True,
+        ) -> None:
+            n_pts = len(rings[0])
+            for ri in range(len(rings) - 1):
+                r0, r1 = rings[ri], rings[ri + 1]
+                for pi in range(n_pts):
+                    pn = (pi + 1) % n_pts
+                    _add([r0[pi], r0[pn], r1[pn], r1[pi]], ref, col, layer=layer, shininess=shininess, spec=spec, ambient=ambient)
+            if cap_ends:
+                _add(rings[0], ref, col, layer=layer, shininess=shininess, spec=spec, ambient=ambient)
+                _add(rings[-1], ref, col, layer=layer, shininess=shininess, spec=spec, ambient=ambient)
+
+        # 1. Sculpted lower SUV body hull (Layer 2)
+        def _body_ring(y: float, w_bot: float, w_mid: float, w_top: float, z_bot: float, z_mid: float, z_top: float) -> list[list[float]]:
+            return [
+                [-w_bot, y, z_bot],
+                [-w_mid, y, z_mid],
+                [-w_top, y, z_top],
+                [+w_top, y, z_top],
+                [+w_mid, y, z_mid],
+                [+w_bot, y, z_bot],
+            ]
+
+        body_rings = [
+            _body_ring(-0.0345, 0.0114, 0.0132, 0.0124, 0.0044, 0.0092, 0.0132),
+            _body_ring(-0.0290, 0.0136, 0.0154, 0.0144, 0.0038, 0.0102, 0.0150),
+            _body_ring(+0.0135, 0.0138, 0.0154, 0.0144, 0.0038, 0.0105, 0.0154),
+            _body_ring(+0.0245, 0.0134, 0.0150, 0.0138, 0.0040, 0.0098, 0.0136),
+            _body_ring(+0.0325, 0.0120, 0.0136, 0.0122, 0.0042, 0.0085, 0.0108),
+            _body_ring(+0.0352, 0.0100, 0.0114, 0.0102, 0.0044, 0.0066, 0.0078),
+        ]
+        _loft(body_rings, (0.0, 0.0, 0.0095), None, layer=2, shininess=28.0, spec=0.34, ambient=0.46)
+
+        # Dark lower rocker skirts between front and rear wheel arches (Layer 2)
+        for sx in (-1.0, 1.0):
+            _add(
+                [
+                    [sx * 0.0140, -0.0130, 0.0034],
+                    [sx * 0.0140, +0.0130, 0.0034],
+                    [sx * 0.0152, +0.0130, 0.0058],
+                    [sx * 0.0152, -0.0130, 0.0058],
+                ],
+                (0.0, 0.0, 0.0045),
+                trim_dark,
+                layer=2,
+                shininess=10.0,
+                spec=0.10,
+                explicit_n=(sx, 0.0, -0.15),
+            )
+
+        # 2. Four true 10-sided 3D cylindrical wheels sitting proud & crisp with metallic alloy rims!
+        # Tire treads sit in Layer 2 (sorted with body by depth), outer tire + alloy rim + hub sit cleanly on fender side (Layer 3)
+        w_n = 10
+        w_angs = [2.0 * math.pi * k / w_n for k in range(w_n)]
+        r_tire = 0.0064
+        r_rim = 0.0040
+        r_hub = 0.0014
+        z_axle = r_tire
+        for sx in (-1.0, 1.0):
+            x_in = sx * 0.0124
+            x_out = sx * 0.0172
+            for wy in (-0.0205, 0.0205):
+                w_ref = (sx * 0.0148, wy, z_axle)
+                # Subtle dark wheel-well arch backdrop behind tire
+                well_pts = [[sx * 0.0156, wy + (r_tire + 0.0010) * math.cos(a), z_axle + (r_tire + 0.0010) * math.sin(a)] for a in w_angs]
+                _add(well_pts, w_ref, (18, 20, 24), layer=3, shininess=6.0, spec=0.04, ambient=0.35, explicit_n=(sx, 0.0, 0.0))
+                # Tire tread barrel
+                for k in range(w_n):
+                    a0, a1 = w_angs[k], w_angs[(k + 1) % w_n]
+                    y0, z0 = wy + r_tire * math.cos(a0), z_axle + r_tire * math.sin(a0)
+                    y1, z1 = wy + r_tire * math.cos(a1), z_axle + r_tire * math.sin(a1)
+                    _add(
+                        [[x_in, y0, z0], [x_out, y0, z0], [x_out, y1, z1], [x_in, y1, z1]],
+                        w_ref,
+                        (26, 28, 32),
+                        layer=2,
+                        shininess=8.0,
+                        spec=0.08,
+                        ambient=0.40,
+                    )
+                # Outer rubber sidewall + brushed alloy wheel rim + center cap (Layer 3 so wheel is NEVER cut by fender!)
+                outer_tire = [[x_out, wy + r_tire * math.cos(a), z_axle + r_tire * math.sin(a)] for a in w_angs]
+                outer_rim = [[x_out + sx * 0.0002, wy + r_rim * math.cos(a), z_axle + r_rim * math.sin(a)] for a in w_angs]
+                outer_hub = [[x_out + sx * 0.0004, wy + r_hub * math.cos(a), z_axle + r_hub * math.sin(a)] for a in w_angs]
+                _add(outer_tire, w_ref, (28, 30, 34), layer=3, shininess=10.0, spec=0.10, explicit_n=(sx, 0.0, 0.0))
+                _add(outer_rim, w_ref, alloy_col, layer=3, shininess=44.0, spec=0.60, ambient=0.52, explicit_n=(sx, 0.0, 0.0))
+                _add(outer_hub, w_ref, (44, 48, 54), layer=3, shininess=18.0, spec=0.20, explicit_n=(sx, 0.0, 0.0))
+                inner_tire = [[x_in, wy + r_tire * math.cos(a), z_axle + r_tire * math.sin(a)] for a in w_angs]
+                _add(inner_tire, w_ref, (24, 26, 30), layer=1, shininess=6.0, spec=0.05, explicit_n=(-sx, 0.0, 0.0))
+
+        # 3. Sculpted inward-tapered SUV cabin / greenhouse (Layer 4)
+        cabin_rings = [
+            [[-0.0140, -0.0285, 0.0148], [-0.0140, +0.0150, 0.0152], [+0.0140, +0.0150, 0.0152], [+0.0140, -0.0285, 0.0148]],
+            [[-0.0110, -0.0218, 0.0228], [-0.0110, +0.0052, 0.0230], [+0.0110, +0.0052, 0.0230], [+0.0110, -0.0218, 0.0228]],
+        ]
+        _loft(cabin_rings, (0.0, -0.006, 0.0185), None, layer=4, shininess=28.0, spec=0.34, ambient=0.46)
+
+        # 3D Wing Side Mirrors near A-pillars (Layer 4)
+        for sx in (-1.0, 1.0):
+            m_in, m_out = sx * 0.0142, sx * 0.0184
+            m_rings = [
+                [[m_in, 0.0085, 0.0146], [m_in, 0.0120, 0.0146], [m_in, 0.0120, 0.0168], [m_in, 0.0085, 0.0168]],
+                [[m_out, 0.0090, 0.0149], [m_out, 0.0116, 0.0149], [m_out, 0.0116, 0.0166], [m_out, 0.0090, 0.0166]],
+            ]
+            _loft(m_rings, (sx * 0.0163, 0.0102, 0.0158), None, layer=4, shininess=28.0, spec=0.32, ambient=0.45)
+
+        # 4. Glossy tinted windows with sky-reflection sheen + fascia details (Layer 5)
+        ws_n = (0.0, 0.64, 0.77)
+        _add([[-0.0120, 0.0148, 0.0154], [+0.0120, 0.0148, 0.0154], [+0.0098, 0.0058, 0.0226], [-0.0098, 0.0058, 0.0226]], (0.0, 0.0, 0.015), glass_col, layer=5, shininess=48.0, spec=0.65, ambient=0.42, explicit_n=ws_n)
+        _add([[-0.0092, 0.0141, 0.0161], [-0.0018, 0.0141, 0.0161], [-0.0052, 0.0067, 0.0221], [-0.0090, 0.0067, 0.0221]], (0.0, 0.0, 0.015), glass_hi, layer=5, shininess=60.0, spec=0.52, ambient=0.52, explicit_n=ws_n)
+
+        rw_n = (0.0, -0.74, 0.67)
+        _add([[-0.0116, -0.0281, 0.0152], [+0.0116, -0.0281, 0.0152], [+0.0096, -0.0222, 0.0224], [-0.0096, -0.0222, 0.0224]], (0.0, 0.0, 0.015), glass_col, layer=5, shininess=48.0, spec=0.60, ambient=0.42, explicit_n=rw_n)
+
+        for sx in (-1.0, 1.0):
+            sw_n = (sx * 0.93, 0.0, 0.37)
+            for yb0, yb1, yt0, yt1 in ((+0.0008, +0.0115, +0.0008, +0.0046), (-0.0122, -0.0012, -0.0115, -0.0012), (-0.0235, -0.0142, -0.0205, -0.0138)):
+                _add([[sx * 0.0137, yb0, 0.0155], [sx * 0.0137, yb1, 0.0155], [sx * 0.0113, yt1, 0.0222], [sx * 0.0113, yt0, 0.0222]], (0.0, -0.005, 0.018), glass_col, layer=5, shininess=48.0, spec=0.58, ambient=0.42, explicit_n=sw_n)
+
+        # Front grille + chrome slat + swept Porsche-style LED headlights
+        _add([[-0.0076, 0.0353, 0.0047], [+0.0076, 0.0353, 0.0047], [+0.0068, 0.0334, 0.0094], [-0.0068, 0.0334, 0.0094]], (0.0, 0.02, 0.007), (26, 28, 32), layer=5, shininess=16.0, spec=0.14, explicit_n=(0.0, 0.94, 0.34))
+        _add([[-0.0066, 0.0346, 0.0068], [+0.0066, 0.0346, 0.0068], [+0.0064, 0.0342, 0.0076], [-0.0064, 0.0342, 0.0076]], (0.0, 0.02, 0.007), chrome_col, layer=5, shininess=45.0, spec=0.55, explicit_n=(0.0, 0.94, 0.34))
+        for sx in (-1.0, 1.0):
+            hl_n = (sx * 0.28, 0.78, 0.56)
+            _add([[sx * 0.0078, 0.0330, 0.0092], [sx * 0.0130, 0.0315, 0.0096], [sx * 0.0122, 0.0272, 0.0126], [sx * 0.0080, 0.0292, 0.0122]], (0.0, 0.02, 0.009), (182, 194, 204), layer=5, shininess=50.0, spec=0.65, ambient=0.68, explicit_n=hl_n)
+            _add([[sx * 0.0088, 0.0326, 0.0098], [sx * 0.0120, 0.0314, 0.0101], [sx * 0.0115, 0.0286, 0.0120], [sx * 0.0089, 0.0299, 0.0118]], (0.0, 0.02, 0.009), (236, 246, 255), layer=5, shininess=64.0, spec=0.80, ambient=0.85, explicit_n=hl_n)
+
+        # Rear diffuser + twin chrome exhausts + license plate + wrap-around LED taillights
+        _add([[-0.0104, -0.0347, 0.0044], [+0.0104, -0.0347, 0.0044], [+0.0108, -0.0342, 0.0074], [-0.0108, -0.0342, 0.0074]], (0.0, -0.02, 0.006), trim_dark, layer=5, shininess=12.0, spec=0.10, explicit_n=(0.0, -0.98, 0.18))
+        for sx in (-1.0, 1.0):
+            _add([[sx * 0.0064, -0.0350, 0.0048], [sx * 0.0090, -0.0350, 0.0048], [sx * 0.0090, -0.0348, 0.0065], [sx * 0.0064, -0.0348, 0.0065]], (0.0, -0.02, 0.005), chrome_col, layer=5, shininess=55.0, spec=0.70, explicit_n=(0.0, -1.0, 0.0))
+        _add([[-0.0042, -0.0343, 0.0078], [+0.0042, -0.0343, 0.0078], [+0.0042, -0.0338, 0.0106], [-0.0042, -0.0338, 0.0106]], (0.0, -0.02, 0.009), (225, 232, 238), layer=5, shininess=20.0, spec=0.18, explicit_n=(0.0, -0.98, 0.18))
+        for sx in (-1.0, 1.0):
+            tl_n = (sx * 0.16, -0.95, 0.25)
+            _add([[sx * 0.0068, -0.0340, 0.0102], [sx * 0.0128, -0.0336, 0.0102], [sx * 0.0122, -0.0324, 0.0132], [sx * 0.0068, -0.0328, 0.0132]], (0.0, -0.02, 0.011), (36, 36, 188), layer=5, shininess=44.0, spec=0.52, ambient=0.62, explicit_n=tl_n)
+            _add([[sx * 0.0078, -0.0339, 0.0109], [sx * 0.0118, -0.0336, 0.0109], [sx * 0.0115, -0.0328, 0.0124], [sx * 0.0078, -0.0331, 0.0124]], (0.0, -0.02, 0.011), (62, 76, 245), layer=5, shininess=50.0, spec=0.55, ambient=0.78, explicit_n=tl_n)
+
+        # 5. Sleek chamfered matte-black FPV roof camera pod + 10-sided cylindrical lens barrel (Layer 6)
+        pod_col = (34, 36, 40)
+        pod_rings = [
+            [[-0.0105, -0.0190, 0.0226], [+0.0105, -0.0190, 0.0226], [+0.0105, +0.0128, 0.0226], [-0.0105, +0.0128, 0.0226]],
+            [[-0.0105, -0.0190, 0.0348], [+0.0105, -0.0190, 0.0348], [+0.0105, +0.0128, 0.0348], [-0.0105, +0.0128, 0.0348]],
+            [[-0.0086, -0.0172, 0.0366], [+0.0086, -0.0172, 0.0366], [+0.0086, +0.0110, 0.0366], [-0.0086, +0.0110, 0.0366]],
+        ]
+        _loft(pod_rings, (0.0, -0.003, 0.029), pod_col, layer=6, shininess=10.0, spec=0.04, ambient=0.42)
+
+        l_n = 10
+        l_angs = [2.0 * math.pi * k / l_n for k in range(l_n)]
+        l_cz = 0.0294
+        l_rad = 0.0056
+        l_y0, l_y1 = 0.0126, 0.0208
+        l_ref = (0.0, 0.0168, l_cz)
+        for k in range(l_n):
+            a0, a1 = l_angs[k], l_angs[(k + 1) % l_n]
+            x0, z0 = l_rad * math.cos(a0), l_cz + l_rad * math.sin(a0)
+            x1, z1 = l_rad * math.cos(a1), l_cz + l_rad * math.sin(a1)
+            _add([[x0, l_y0, z0], [x1, l_y0, z1], [x1, l_y1, z1], [x0, l_y1, z0]], l_ref, (30, 32, 36), layer=6, shininess=18.0, spec=0.14, ambient=0.40)
+        bezel_pts = [[l_rad * math.cos(a), l_y1, l_cz + l_rad * math.sin(a)] for a in l_angs]
+        _add(bezel_pts, l_ref, (50, 54, 62), layer=6, shininess=30.0, spec=0.28, explicit_n=(0.0, 1.0, 0.0))
+
+        sh_angles = np.linspace(0.0, 2.0 * math.pi, 14, endpoint=False)
+        sh_outer = np.column_stack([0.0205 * np.cos(sh_angles), 0.0395 * np.sin(sh_angles), np.zeros_like(sh_angles)])
+        sh_inner = np.column_stack([0.0165 * np.cos(sh_angles), 0.0345 * np.sin(sh_angles), np.zeros_like(sh_angles)])
+        ant_loc = np.array(
+            [
+                [0.0, -0.003, 0.0366],
+                [0.0005, -0.002, 0.0415],
+                [0.0020, 0.0005, 0.0462],
+                [0.0048, 0.0045, 0.0504],
+                [0.0082, 0.0095, 0.0534],
+                [0.0110, 0.0132, 0.0550],
+            ],
+            dtype=np.float64,
+        )
+
+        return {
+            "verts": np.asarray(verts_all, dtype=np.float64),
+            "slices": face_slices,
+            "normals": np.asarray(normals_loc, dtype=np.float64),
+            "centers": np.asarray(centers_loc, dtype=np.float64),
+            "layers": np.asarray(layers, dtype=np.int32),
+            "is_body": np.asarray(is_body_col, dtype=bool),
+            "fixed_bgr": np.asarray(fixed_bgrs, dtype=np.float64),
+            "shininess": np.asarray(shininess_arr, dtype=np.float64),
+            "spec": np.asarray(spec_arr, dtype=np.float64),
+            "ambient": np.asarray(ambient_arr, dtype=np.float64),
+            "sh_outer": sh_outer,
+            "sh_inner": sh_inner,
+            "ant_loc": ant_loc,
+            "lens_y": l_y1,
+            "lens_cz": l_cz,
+        }
+
+    _SUV_MESH_CACHE: dict[str, object] | None = None
+
     def _render_rival_car(
         self,
         canvas: np.ndarray,
@@ -1120,114 +1773,131 @@ class GateArenaRenderer:
         cam_pos: np.ndarray,
         dist_m: float,
     ) -> None:
-        """Render a realistic 3D mini-SUV FPV RC car (matching real photos: SUV body + roof camera pod + lens + antenna)."""
+        """Vectorized sculpted 3D Porsche-style mini-SUV FPV RC car renderer (~1.5 ms on CPU)."""
+        if GateArenaRenderer._SUV_MESH_CACHE is None:
+            GateArenaRenderer._SUV_MESH_CACHE = self._build_suv_mesh_template()
+        mesh = GateArenaRenderer._SUV_MESH_CACHE
+
         c, s = math.cos(rival.heading), math.sin(rival.heading)
-        # Local frame: +x = car right, +y = car forward, +z = up
         rot = np.array([[-s, c, 0.0], [c, s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
         origin = np.array([rival.x, rival.y, 0.0], dtype=np.float64)
+        w_img, h_img = canvas.shape[1], canvas.shape[0]
 
-        def _w(pts_loc: list[list[float]]) -> np.ndarray:
-            return (np.asarray(pts_loc, dtype=np.float64) @ rot.T) + origin
-
-        # 1. Soft floor shadow under car body
+        # 1. Soft two-layer elliptical ambient occlusion shadow under the chassis & tires
         if self.realism.cast_shadow_alpha > 0.01:
-            sh = _w([[-0.018, -0.036, 0.0], [0.018, -0.036, 0.0], [0.018, 0.036, 0.0], [-0.018, 0.036, 0.0]])
-            self._draw_3d_polygon(canvas, sh, (18, 20, 24), r_wc, cam_pos, alpha=self.realism.cast_shadow_alpha * 1.1)
-
-        # 2. Four black tires with silver alloy hubs
-        for wx_s in (-1.0, 1.0):
-            for wy in (-0.020, 0.020):
-                x_in = wx_s * 0.0130
-                x_out = wx_s * 0.0165
-                self._draw_local_box(
-                    canvas, rot, origin,
-                    (min(x_in, x_out), max(x_in, x_out)),
-                    (wy - 0.0055, wy + 0.0055),
-                    (0.0, 0.0110),
-                    (32, 34, 38), r_wc, cam_pos, outline_scale=0.45,
+            for sh_pts, a_mult in ((mesh["sh_outer"], 0.50), (mesh["sh_inner"], 0.80)):  # type: ignore[index]
+                pts_w = (sh_pts @ rot.T) + origin
+                self._draw_3d_polygon(
+                    canvas,
+                    pts_w,
+                    (14, 16, 20),
+                    r_wc,
+                    cam_pos,
+                    alpha=min(0.65, self.realism.cast_shadow_alpha * a_mult),
                 )
 
-        # 3. Lower SUV body hull (3.0 cm wide x 6.5 cm long x 1.2 cm high)
-        self._draw_local_box(
-            canvas, rot, origin,
-            (-0.0150, 0.0150), (-0.0325, 0.0325), (0.0030, 0.0140),
-            rival.color_bgr, r_wc, cam_pos, outline_scale=0.58,
-        )
+        # 2. Vectorized world/camera transforms, backface culling, and Blinn-Phong lighting across ALL faces at once!
+        verts_w = (mesh["verts"] @ rot.T) + origin  # type: ignore[operator,index]
+        verts_cam = (verts_w - cam_pos[None, :]) @ r_wc.T
+        if float(np.max(verts_cam[:, 2])) <= 0.025:
+            return
+        safe_z = np.maximum(verts_cam[:, 2], 0.015)
+        u_all = self.fx * (verts_cam[:, 0] / safe_z) + self.cx
+        v_all = self.fy * (verts_cam[:, 1] / safe_z) + self.cy
+        if float(np.max(u_all)) < 0 or float(np.min(u_all)) >= w_img or float(np.max(v_all)) < 0 or float(np.min(v_all)) >= h_img:
+            return
+        uv_int = np.round(np.stack([u_all, v_all], axis=-1)).astype(np.int32)
 
-        # 4. Upper SUV cabin greenhouse (tapered roof + dark tinted windows)
-        self._draw_local_box(
-            canvas, rot, origin,
-            (-0.0130, 0.0130), (-0.0265, 0.0145), (0.0140, 0.0225),
-            rival.color_bgr, r_wc, cam_pos, outline_scale=0.58,
-        )
+        normals_w = mesh["normals"] @ rot.T  # type: ignore[operator,index]
+        centers_w = (mesh["centers"] @ rot.T) + origin  # type: ignore[operator,index]
+        to_cam = cam_pos[None, :] - centers_w
+        to_cam_len = np.maximum(np.linalg.norm(to_cam, axis=1, keepdims=True), 1e-6)
+        to_cam_u = to_cam / to_cam_len
+        ndotv = np.sum(normals_w * to_cam_u, axis=1)
+        centers_cam_z = (centers_w - cam_pos[None, :]) @ r_wc[2, :]
 
-        # Tinted front windshield, rear hatchback window, side windows, headlights & taillights
-        win_col = (30, 34, 40)
-        # Windshield (front +y)
-        if float(np.dot(rot @ np.array([0.0, 0.8, 0.6]), cam_pos - origin)) > 0.0:
-            ws = _w([[-0.0115, 0.0195, 0.0142], [0.0115, 0.0195, 0.0142], [0.0110, 0.0135, 0.0218], [-0.0110, 0.0135, 0.0218]])
-            self._draw_3d_polygon(canvas, ws, win_col, r_wc, cam_pos)
-            # Front grille & headlights
-            gr = _w([[-0.0085, 0.0328, 0.0045], [0.0085, 0.0328, 0.0045], [0.0085, 0.0328, 0.0095], [-0.0085, 0.0328, 0.0095]])
-            self._draw_3d_polygon(canvas, gr, (30, 32, 36), r_wc, cam_pos)
-            for hx in (-0.011, 0.011):
-                hl = _w([[hx - 0.003, 0.0328, 0.009], [hx + 0.003, 0.0328, 0.009], [hx + 0.003, 0.0328, 0.0125], [hx - 0.003, 0.0328, 0.0125]])
-                self._draw_3d_polygon(canvas, hl, (220, 232, 240), r_wc, cam_pos)
-        # Rear window & dark red taillights (-y)
-        if float(np.dot(rot @ np.array([0.0, -1.0, 0.0]), cam_pos - origin)) > 0.0:
-            rw = _w([[-0.0105, -0.0270, 0.0145], [0.0105, -0.0270, 0.0145], [0.0100, -0.0245, 0.0215], [-0.0100, -0.0245, 0.0215]])
-            self._draw_3d_polygon(canvas, rw, win_col, r_wc, cam_pos)
-            for tx in (-0.0115, 0.0115):
-                tl_q = _w([[tx - 0.003, -0.0328, 0.009], [tx + 0.003, -0.0328, 0.009], [tx + 0.003, -0.0328, 0.0125], [tx - 0.003, -0.0328, 0.0125]])
-                self._draw_3d_polygon(canvas, tl_q, (35, 32, 138), r_wc, cam_pos)
-        # Side dark windows
-        for sx in (-1.0, 1.0):
-            if float(np.dot(rot @ np.array([sx, 0.0, 0.0]), cam_pos - origin)) > 0.0:
-                sw = _w([[sx * 0.0133, -0.022, 0.0148], [sx * 0.0133, 0.011, 0.0148], [sx * 0.0133, 0.009, 0.0212], [sx * 0.0133, -0.020, 0.0212]])
-                self._draw_3d_polygon(canvas, sw, win_col, r_wc, cam_pos)
+        vis_idx = np.nonzero((ndotv > -0.02) & (centers_cam_z > 0.015))[0]
+        if len(vis_idx) == 0:
+            return
 
-        # 5. Distinctive matte-black FPV roof camera pod (2.3 cm W x 3.4 cm L x 1.5 cm H)
-        pod_col = (44, 46, 50)
-        self._draw_local_box(
-            canvas, rot, origin,
-            (-0.0115, 0.0115), (-0.0200, 0.0140), (0.0225, 0.0375),
-            pod_col, r_wc, cam_pos, outline_scale=0.50,
-        )
+        # Vectorized hemisphere + key/fill diffuse + Blinn-Phong specular shading
+        ld = self._light_dir
+        fill_vec = np.array([-ld[0], -ld[1], 0.55], dtype=np.float64)
+        fill_vec /= float(np.linalg.norm(fill_vec))
 
-        # 6. Protruding cylindrical front camera lens barrel (+y over windshield)
-        self._draw_local_box(
-            canvas, rot, origin,
-            (-0.0062, 0.0062), (0.0140, 0.0225), (0.0245, 0.0360),
-            (34, 36, 40), r_wc, cam_pos, outline_scale=0.45,
-        )
-        # Dark glass lens eye on front of barrel
-        if float(np.dot(rot @ np.array([0.0, 1.0, 0.0]), cam_pos - origin)) > 0.0:
-            lens_center = _w([[0.0, 0.0228, 0.0302]])
+        n_vis = normals_w[vis_idx]
+        v_vis = to_cam_u[vis_idx]
+        diff = np.maximum(0.0, n_vis @ ld)
+        fill = np.maximum(0.0, n_vis @ fill_vec) * 0.16
+        hemi = 0.5 + 0.5 * n_vis[:, 2]
+        illum = mesh["ambient"][vis_idx] + 0.18 * hemi + 0.42 * diff + fill  # type: ignore[index]
+
+        h_vec = ld[None, :] + v_vis
+        h_vec /= np.maximum(np.linalg.norm(h_vec, axis=1, keepdims=True), 1e-6)
+        ndh = np.maximum(0.0, np.sum(n_vis * h_vec, axis=1))
+        spec = (ndh ** mesh["shininess"][vis_idx]) * mesh["spec"][vis_idx]  # type: ignore[index]
+
+        base_bgr = mesh["fixed_bgr"][vis_idx].copy()  # type: ignore[index]
+        body_mask = mesh["is_body"][vis_idx]  # type: ignore[index]
+        base_bgr[body_mask] = np.array(rival.color_bgr, dtype=np.float64)
+
+        spec_tint = np.array([240.0, 248.0, 255.0], dtype=np.float64)
+        shaded_bgr = np.clip(base_bgr * illum[:, None] + spec[:, None] * spec_tint[None, :], 0.0, 255.0).astype(np.int32)
+
+        # Painter sort visible faces by (layer ascending, camera depth descending)
+        layers_vis = mesh["layers"][vis_idx]  # type: ignore[index]
+        depths_vis = centers_cam_z[vis_idx]
+        order = np.lexsort((-depths_vis, layers_vis))
+
+        slices = mesh["slices"]  # type: ignore[index]
+        z_all = verts_cam[:, 2]
+        for oi in order:
+            fi = int(vis_idx[oi])
+            s0, s1 = slices[fi]
+            col = (int(shaded_bgr[oi, 0]), int(shaded_bgr[oi, 1]), int(shaded_bgr[oi, 2]))
+            if float(np.min(z_all[s0:s1])) > 0.018:
+                cv2.fillPoly(canvas, [uv_int[s0:s1]], col, lineType=cv2.LINE_AA)
+            else:
+                clipped = self._clip_polygon_near_plane(verts_cam[s0:s1], z_near=0.012)
+                if clipped is not None:
+                    cu = self.fx * (clipped[:, 0] / clipped[:, 2]) + self.cx
+                    cv_y = self.fy * (clipped[:, 1] / clipped[:, 2]) + self.cy
+                    cpoly = np.round(np.stack([cu, cv_y], axis=-1)).astype(np.int32)
+                    cv2.fillPoly(canvas, [cpoly], col, lineType=cv2.LINE_AA)
+
+        # 3. Crisp optical glass lens & blue anti-reflective catchlight on front of lens barrel
+        l_y1 = float(mesh["lens_y"])  # type: ignore[arg-type]
+        l_cz = float(mesh["lens_cz"])  # type: ignore[arg-type]
+        if float(np.dot(rot @ np.array([0.0, 1.0, 0.0]), cam_pos - (origin + np.array([0.0, 0.0, l_cz])))) > 0.05:
+            lens_center = (np.array([[0.0, l_y1 + 0.0004, l_cz]]) @ rot.T) + origin
             uv_l, zc_l = self._project_points(lens_center, r_wc, cam_pos)
             if float(zc_l[0]) > 0.04:
                 r_px = max(2, int(round(self.fx * 0.0042 / float(zc_l[0]))))
                 lc = (int(round(uv_l[0, 0])), int(round(uv_l[0, 1])))
                 cv2.circle(canvas, lc, r_px, (16, 18, 22), -1, cv2.LINE_AA)
-                cv2.circle(canvas, lc, max(1, r_px // 2), (48, 56, 68), 1, cv2.LINE_AA)
+                cv2.circle(canvas, lc, max(1, int(r_px * 0.72)), (56, 36, 24), -1, cv2.LINE_AA)
+                cv2.circle(canvas, lc, max(1, int(r_px * 0.36)), (12, 14, 18), -1, cv2.LINE_AA)
+                if r_px >= 4:
+                    cv2.circle(canvas, (lc[0] - r_px // 3, lc[1] - r_px // 3), max(1, r_px // 4), (215, 236, 250), -1, cv2.LINE_AA)
 
-        # 7. Curved black wire WiFi antenna rising from top of camera pod
-        ant_pts = _w([[0.0, -0.003, 0.0375], [0.001, -0.001, 0.0465], [0.005, 0.006, 0.0535], [0.010, 0.012, 0.0565]])
-        uv_a, zc_a = self._project_points(ant_pts, r_wc, cam_pos)
+        # 4. Smooth curved black wire WiFi antenna rising from top of camera pod
+        ant_w = (mesh["ant_loc"] @ rot.T) + origin  # type: ignore[operator,index]
+        uv_a, zc_a = self._project_points(ant_w, r_wc, cam_pos)
         if float(np.min(zc_a)) > 0.04:
             pts_i = np.round(uv_a).astype(np.int32)
-            cv2.polylines(canvas, [pts_i], False, (26, 28, 32), 2, cv2.LINE_AA)
+            cv2.polylines(canvas, [pts_i], False, (24, 26, 30), 2, cv2.LINE_AA)
+            cv2.circle(canvas, tuple(pts_i[-1]), 2, (20, 22, 26), -1, cv2.LINE_AA)
 
-        # 8. Optional bonus ArUco #70/#71 sticker on rear/side of black camera pod
+        # 5. Optional bonus ArUco #70/#71 sticker on rear/side of matte-black camera pod
         if rival.show_marker:
             tex = self._marker_textures.get(rival.marker_id)
             if tex is not None:
                 ms = 0.0145
-                cz = 0.0300
-                # Mount on rear (-y), left (-x), and right (+x) faces of camera pod with strict backface culling
+                cz = 0.0288
                 pod_tag_faces = (
-                    (np.array([0.0, -1.0, 0.0]), [[-ms * 0.5, -0.0204, cz + ms * 0.5], [ms * 0.5, -0.0204, cz + ms * 0.5], [ms * 0.5, -0.0204, cz - ms * 0.5], [-ms * 0.5, -0.0204, cz - ms * 0.5]]),
-                    (np.array([1.0, 0.0, 0.0]), [[0.0119, -ms * 0.5, cz + ms * 0.5], [0.0119, ms * 0.5, cz + ms * 0.5], [0.0119, ms * 0.5, cz - ms * 0.5], [0.0119, -ms * 0.5, cz - ms * 0.5]]),
-                    (np.array([-1.0, 0.0, 0.0]), [[-0.0119, ms * 0.5, cz + ms * 0.5], [-0.0119, -ms * 0.5, cz + ms * 0.5], [-0.0119, -ms * 0.5, cz - ms * 0.5], [-0.0119, ms * 0.5, cz - ms * 0.5]]),
+                    (np.array([0.0, -1.0, 0.0]), [[-ms * 0.5, -0.0194, cz + ms * 0.5], [ms * 0.5, -0.0194, cz + ms * 0.5], [ms * 0.5, -0.0194, cz - ms * 0.5], [-ms * 0.5, -0.0194, cz - ms * 0.5]]),
+                    (np.array([1.0, 0.0, 0.0]), [[0.0109, -ms * 0.5, cz + ms * 0.5], [0.0109, ms * 0.5, cz + ms * 0.5], [0.0109, ms * 0.5, cz - ms * 0.5], [0.0109, -ms * 0.5, cz - ms * 0.5]]),
+                    (np.array([-1.0, 0.0, 0.0]), [[-0.0109, ms * 0.5, cz + ms * 0.5], [-0.0109, -ms * 0.5, cz + ms * 0.5], [-0.0109, -ms * 0.5, cz - ms * 0.5], [-0.0109, ms * 0.5, cz - ms * 0.5]]),
                 )
                 for n_loc, q_loc in pod_tag_faces:
                     n_w = rot @ n_loc
@@ -1235,7 +1905,7 @@ class GateArenaRenderer:
                         self._warp_3d_quad(
                             canvas,
                             tex,
-                            _w(q_loc),
+                            (np.asarray(q_loc, dtype=np.float64) @ rot.T) + origin,
                             r_wc,
                             cam_pos,
                             shade=0.92,
@@ -1434,12 +2104,36 @@ class GateArenaRenderer:
         # Draw 4x4 m perimeter border
         cv2.rectangle(canvas, (1, 1), (size - 2, size - 2), (55, 62, 74), 3)
 
-        # Draw rigid room props outside 2.5x2.5 m
+        # Draw rigid room props outside 2.5x2.5 m with true oriented top-down shapes & soft drop shadows
         for prop in layout.props:
             c_px = _w2px(prop.x, prop.y)
-            r_px = max(4, int(round(prop.collision_radius_m * ppm)))
-            cv2.circle(canvas, c_px, r_px, prop.color_bgr, thickness=-1, lineType=cv2.LINE_AA)
-            cv2.circle(canvas, c_px, r_px, (35, 38, 44), thickness=1, lineType=cv2.LINE_AA)
+            if prop.kind == "cone":
+                r_px = max(4, int(round(0.5 * prop.width_m * ppm)))
+                cv2.circle(canvas, (c_px[0] + 2, c_px[1] + 2), r_px, (30, 34, 40), thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, c_px, r_px, prop.color_bgr, thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, c_px, max(2, int(r_px * 0.58)), (236, 240, 245), thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, c_px, max(1, int(r_px * 0.28)), prop.color_bgr, thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, c_px, r_px, (35, 38, 44), thickness=1, lineType=cv2.LINE_AA)
+            else:
+                hw_p = 0.5 * prop.width_m
+                hd_p = 0.5 * prop.depth_m
+                cp, sp = math.cos(prop.yaw), math.sin(prop.yaw)
+                corners_m = [(-hw_p, -hd_p), (hw_p, -hd_p), (hw_p, hd_p), (-hw_p, hd_p)]
+                pts_px = np.array(
+                    [_w2px(prop.x + lx * cp - ly * sp, prop.y + lx * sp + ly * cp) for lx, ly in corners_m],
+                    dtype=np.int32,
+                )
+                cv2.fillConvexPoly(canvas, pts_px + np.array([[2, 2]], dtype=np.int32), (32, 36, 42), lineType=cv2.LINE_AA)
+                cv2.fillConvexPoly(canvas, pts_px, prop.color_bgr, lineType=cv2.LINE_AA)
+                if prop.kind == "box":
+                    # Packing tape line across top of box
+                    t1 = _w2px(prop.x - hd_p * (-sp), prop.y - hd_p * cp)
+                    t2 = _w2px(prop.x + hd_p * (-sp), prop.y + hd_p * cp)
+                    cv2.line(canvas, t1, t2, (124, 168, 210), max(2, int(round(0.03 * ppm))), cv2.LINE_AA)
+                elif prop.kind == "chair":
+                    # Backrest edge highlight along +y side of chair
+                    cv2.line(canvas, tuple(pts_px[2]), tuple(pts_px[3]), _shade_color(prop.color_bgr, 0.55), 3, cv2.LINE_AA)
+                cv2.polylines(canvas, [pts_px], True, (35, 38, 44), 1, lineType=cv2.LINE_AA)
 
         # Subtle sequential path guide connecting gates 1 -> 10
         for i in range(len(layout.gates) - 1):
@@ -1498,17 +2192,49 @@ class GateArenaRenderer:
         cv2.fillConvexPoly(cone_overlay, np.array([car_px, cone_l, cone_r], dtype=np.int32), (255, 230, 120), cv2.LINE_AA)
         cv2.addWeighted(cone_overlay, 0.16, canvas, 0.84, 0.0, dst=canvas)
 
-        # Optional rival cars (M10)
+        # Photographic top-down RC car sprites (scaled cleanly for clear readability like Phase 1 minimap)
+        car_len_px = max(20.0, min(32.0, size * 0.068))
+        car_wid_px = car_len_px * (3.0 / 6.5)
+
+        # Optional rival cars (M10): draw tinted top-down RC car sprites (e.g. red Car 2) + subtle FOV wedge
         for rival in other_cars:
             rpx = _w2px(rival.x, rival.y)
-            rtip = _w2px(rival.x + 0.09 * math.cos(rival.heading), rival.y + 0.09 * math.sin(rival.heading))
-            cv2.circle(canvas, rpx, 5, rival.color_bgr, -1, cv2.LINE_AA)
-            cv2.line(canvas, rpx, rtip, (255, 255, 255), 2, cv2.LINE_AA)
+            r_cone_l = _w2px(rival.x + 0.55 * math.cos(rival.heading - fov_half), rival.y + 0.55 * math.sin(rival.heading - fov_half))
+            r_cone_r = _w2px(rival.x + 0.55 * math.cos(rival.heading + fov_half), rival.y + 0.55 * math.sin(rival.heading + fov_half))
+            r_ov = canvas.copy()
+            cv2.fillConvexPoly(r_ov, np.array([rpx, r_cone_l, r_cone_r], dtype=np.int32), rival.color_bgr, cv2.LINE_AA)
+            cv2.addWeighted(r_ov, 0.12, canvas, 0.88, 0.0, dst=canvas)
 
-        # Ego car marker & heading nose
-        nose_px = _w2px(car_x + 0.10 * math.cos(heading), car_y + 0.10 * math.sin(heading))
-        cv2.circle(canvas, car_px, 6, (255, 110, 30), -1, cv2.LINE_AA)
-        cv2.circle(canvas, car_px, 6, (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.line(canvas, car_px, nose_px, (255, 255, 255), 2, cv2.LINE_AA)
+            drew_rival = draw_car_top_sprite(
+                canvas,
+                float(rpx[0]),
+                float(rpx[1]),
+                rival.heading,
+                car_len_px,
+                car_wid_px,
+                tint_bgr=rival.color_bgr,
+                shadow_alpha=0.45,
+            )
+            if not drew_rival:
+                rtip = _w2px(rival.x + 0.09 * math.cos(rival.heading), rival.y + 0.09 * math.sin(rival.heading))
+                cv2.circle(canvas, rpx, 5, rival.color_bgr, -1, cv2.LINE_AA)
+                cv2.line(canvas, rpx, rtip, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # Ego car photographic top-down RC car sprite (matches Phase 1 regular simulator)
+        drew_ego = draw_car_top_sprite(
+            canvas,
+            float(car_px[0]),
+            float(car_px[1]),
+            heading,
+            car_len_px,
+            car_wid_px,
+            tint_bgr=None,
+            shadow_alpha=0.45,
+        )
+        if not drew_ego:
+            nose_px = _w2px(car_x + 0.10 * math.cos(heading), car_y + 0.10 * math.sin(heading))
+            cv2.circle(canvas, car_px, 6, (255, 110, 30), -1, cv2.LINE_AA)
+            cv2.circle(canvas, car_px, 6, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.line(canvas, car_px, nose_px, (255, 255, 255), 2, cv2.LINE_AA)
 
         return canvas

@@ -281,6 +281,19 @@ def test_all_floor_themes_realism_profiles_minimap_and_rival_car() -> None:
     mini = sim.render_top_down(size=360)
     assert mini.shape == (360, 360, 3)
 
+    # Verify photographic top-down car sprite helper supports both native yellow and tinted red cars
+    from src.simulator.track import draw_car_top_sprite, get_tinted_car_top_sprite
+
+    yellow_sp = get_tinted_car_top_sprite(None)
+    red_sp = get_tinted_car_top_sprite((52, 62, 228))
+    assert yellow_sp is not None and red_sp is not None
+    assert yellow_sp.shape == red_sp.shape
+    assert not np.array_equal(yellow_sp[:, :, :3], red_sp[:, :, :3])
+
+    blank = np.zeros((64, 64, 3), dtype=np.uint8)
+    assert draw_car_top_sprite(blank, 32.0, 32.0, 0.35, 24.0, 11.0, tint_bgr=(52, 62, 228)) is True
+    assert int(blank.sum()) > 0
+
 
 def test_camera_jitter_is_zero_when_stationary_and_scales_with_speed() -> None:
     from dataclasses import replace
