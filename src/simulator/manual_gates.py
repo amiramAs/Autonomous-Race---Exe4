@@ -115,7 +115,7 @@ def run_manual_gate_simulator(
     fps: float = 25.0,
     target_speed: float = 60.0,
     display_height: int = 450,
-    auto_exit_on_finish: bool = True,
+    auto_exit_on_finish: bool = False,
     finish_hold_s: float = 1.5,
 ) -> None:
     enable_high_dpi()
@@ -215,7 +215,7 @@ def main() -> None:
     parser.add_argument("--fps", type=float, default=25.0, help="Simulation frame rate.")
     parser.add_argument("--speed", type=float, default=60.0, help="Target manual drive speed %% (10..100).")
     parser.add_argument("--height", type=int, default=450, help="Native viewport height in pixels.")
-    parser.add_argument("--no-auto-exit", action="store_true", help="Keep window open after finishing Gate 10.")
+    parser.add_argument("--auto-exit", action="store_true", help="Automatically close window after finishing Gate 10.")
     args = parser.parse_args()
     run_manual_gate_simulator(
         floor_theme=args.floor,
@@ -226,7 +226,7 @@ def main() -> None:
         fps=args.fps,
         target_speed=args.speed,
         display_height=args.height,
-        auto_exit_on_finish=not args.no_auto_exit,
+        auto_exit_on_finish=args.auto_exit,
     )
 
 

@@ -235,6 +235,24 @@ def test_sim_server_fastapi_decoupled_endpoints_and_race_dashboard(tmp_path: Pat
         assert ctrl_res.json()["floor_theme"] == "dark_parquet"
         assert ctrl_res.json()["traffic_light_state"] == "red"
 
+        # Simulate end-of-race stop -> STOPPED screen + X-Race-Stopped=1 -> Start restarts cleanly!
+        engine.world._cars[1].finish_time_s = 21.5
+        engine.world._cars[2].finish_time_s = 22.1
+        engine.world.winner_car_id = 1
+        engine._stop_finished_race()
+        st_stopped = client.get("/api/race/status").json()
+        assert st_stopped["running"] is False
+        assert st_stopped["race_stopped"] is True
+        f_stopped = client.get("/api/car/1/frame.jpg")
+        assert f_stopped.headers.get("X-Race-Stopped") == "1"
+
+        restart_res = client.post("/api/race/control", json={"action": "start"}).json()
+        assert restart_res["running"] is True
+        assert restart_res["race_stopped"] is False
+        assert restart_res["winner_car_id"] is None
+        f_restarted = client.get("/api/car/1/frame.jpg")
+        assert f_restarted.headers.get("X-Race-Stopped") == "0"
+
         # Graceful shutdown endpoint flushes summary and invokes callback
         sd_res = client.post("/api/race/shutdown")
         assert sd_res.status_code == 200

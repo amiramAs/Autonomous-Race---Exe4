@@ -74,6 +74,8 @@ class SimServerCarLink:
             data = resp.read()
             if resp.status != 200 or not data:
                 return None
+            if resp.getheader("X-Race-Stopped", "0") == "1":
+                return None
             fid = int(resp.getheader("X-Frame-Id", "0"))
             ts = float(resp.getheader("X-Timestamp", str(time.perf_counter())))
             fps = float(resp.getheader("X-Fps", "25.0"))
@@ -132,7 +134,7 @@ def run_sim_car_client(
     record_dir: str | Path | None = None,
     max_duration_s: float | None = None,
     show_window: bool = False,
-    auto_exit_on_finish: bool = True,
+    auto_exit_on_finish: bool = False,
     finish_hold_s: float = 1.2,
 ) -> None:
     """Run one completely independent autonomous car client against sim_server."""
@@ -252,7 +254,7 @@ def run_real_car_client(
     dry_run: bool = False,
     record_dir: str | Path | None = None,
     show_window: bool = True,
-    auto_exit_on_finish: bool = True,
+    auto_exit_on_finish: bool = False,
     finish_hold_s: float = 1.2,
 ) -> None:
     """Run one independent autonomous car client against a physical WiFi RC car (or Android USB relay)."""
@@ -374,7 +376,7 @@ def main() -> None:
     parser.add_argument("--record", action="store_true", help="Save original.mp4, overlay.mp4, commands.csv, gates_map.csv.")
     parser.add_argument("--record-dir", default=None, help="Custom recording output directory.")
     parser.add_argument("--show", action="store_true", help="Open local OpenCV preview window.")
-    parser.add_argument("--no-auto-exit", action="store_true", help="Keep process running after finishing Gate 10.")
+    parser.add_argument("--exit-on-finish", action="store_true", help="Exit client process after finishing Gate 10.")
     args = parser.parse_args()
 
     rec_dir: Path | None = None
@@ -390,7 +392,7 @@ def main() -> None:
             cruise_speed_pct=args.speed_pct,
             record_dir=rec_dir,
             show_window=args.show,
-            auto_exit_on_finish=not args.no_auto_exit,
+            auto_exit_on_finish=args.exit_on_finish,
         )
     else:
         run_real_car_client(
@@ -405,7 +407,7 @@ def main() -> None:
             dry_run=args.dry_run,
             record_dir=rec_dir,
             show_window=args.show,
-            auto_exit_on_finish=not args.no_auto_exit,
+            auto_exit_on_finish=args.exit_on_finish,
         )
 
 

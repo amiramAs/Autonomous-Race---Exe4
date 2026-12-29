@@ -66,6 +66,30 @@ def _encode_jpg(img: np.ndarray, quality: int = 82) -> bytes:
     return buf.tobytes()
 
 
+def _render_race_idle_frame(
+    title: str = "STOPPED",
+    subtitle: str = "Press Start to race again",
+    *,
+    width: int = 640,
+    height: int = 360,
+) -> bytes:
+    """Dark-grid STOPPED/FINISHED canvas matching Part 1 Web Control Center."""
+    canvas = np.full((height, width, 3), (18, 20, 26), dtype=np.uint8)
+    for x in range(0, width, 40):
+        cv2.line(canvas, (x, 0), (x, height), (26, 29, 38), 1)
+    for y in range(0, height, 40):
+        cv2.line(canvas, (0, y), (width, y), (26, 29, 38), 1)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    t_scale = 1.05 if width >= 500 else 0.85
+    s_scale = 0.54 if width >= 500 else 0.44
+    (tw, _), _ = cv2.getTextSize(title, font, t_scale, 2)
+    cv2.putText(canvas, title, ((width - tw) // 2, height // 2 - 10), font, t_scale, (235, 240, 248), 2, cv2.LINE_AA)
+    (sw, _), _ = cv2.getTextSize(subtitle, font, s_scale, 1)
+    cv2.putText(canvas, subtitle, ((width - sw) // 2, height // 2 + 26), font, s_scale, (148, 163, 184), 1, cv2.LINE_AA)
+    return _encode_jpg(canvas, quality=85)
+
+
 class RaceServerEngine:
     """Thread-safe non-blocking 25 Hz runner for TwoCarArenaWorld serving both car clients & spectator UI."""
 
@@ -113,8 +137,10 @@ class RaceServerEngine:
         self._frame_meta: tuple[int, float, float] = (0, 0.0, float(fps))
         self._cached_status: dict[str, Any] = {}
         self._seq: int = 0
+        self._race_stopped: bool = False
         self._summary_saved = False
         self._all_finished_saved = False
+        self._first_finished_wall_t: float | None = None
         self._all_finished_wall_t: float | None = None
         self._on_all_finished: Callable[[], None] | None = None
         self._all_finished_notified = False
@@ -128,9 +154,61 @@ class RaceServerEngine:
             ts1, ts2 = self._cmd_ts[1], self._cmd_ts[2]
         summary = self.world.get_summary_dict()
         summary["running"] = self._running
+        summary["race_stopped"] = self._race_stopped
         summary["cars"]["1"]["client_connected"] = ts1 > 0.0 and (now - ts1) < 2.5
         summary["cars"]["2"]["client_connected"] = ts2 > 0.0 and (now - ts2) < 2.5
         return summary
+
+    def _clear_finish_state(self) -> None:
+        self._race_stopped = False
+        self._summary_saved = False
+        self._all_finished_saved = False
+        self._first_finished_wall_t = None
+        self._all_finished_wall_t = None
+        self._all_finished_notified = False
+        with self._buf_lock:
+            self._ovl_jpg[1] = b""
+            self._ovl_jpg[2] = b""
+            self._ovl_ts[1] = 0.0
+            self._ovl_ts[2] = 0.0
+
+    def _stop_finished_race(self) -> None:
+        """Stop inner race simulation cleanly and switch streams to STOPPED screen ready for Start."""
+        if self.summary_path is not None:
+            self.world.export_summary(self.summary_path)
+            self._summary_saved = True
+            self._all_finished_saved = True
+        self._running = False
+        self._race_stopped = True
+
+        w_id = self.world.winner_car_id
+        if w_id is not None:
+            w_slot = self.world._cars[w_id]
+            ft = f" ({w_slot.finish_time_s:.1f}s)" if w_slot.finish_time_s is not None else ""
+            sub_fpv = f"Car {w_id} won{ft} - Press Start to race again"
+            sub_mini = f"Car {w_id} won{ft} - Press Start"
+        else:
+            sub_fpv = "Race finished - Press Start to race again"
+            sub_mini = "Press Start to race again"
+
+        stopped_fpv = _render_race_idle_frame("STOPPED", sub_fpv, width=640, height=360)
+        stopped_mini = _render_race_idle_frame("STOPPED", sub_mini, width=380, height=380)
+        status = self._build_status_from_world()
+        with self._buf_lock:
+            self._raw_jpg[1] = stopped_fpv
+            self._raw_jpg[2] = stopped_fpv
+            self._ovl_jpg[1] = b""
+            self._ovl_jpg[2] = b""
+            self._ovl_ts[1] = 0.0
+            self._ovl_ts[2] = 0.0
+            self._minimap_jpg = stopped_mini
+            self._cached_status = status
+            self._seq += 1
+        with self._cond:
+            self._cond.notify_all()
+        if self._on_all_finished is not None and not self._all_finished_notified:
+            self._all_finished_notified = True
+            self._on_all_finished()
 
     def _render_and_publish(self, *, render_minimap: bool = True) -> None:
         # Heavy rendering happens WITHOUT holding _buf_lock or _cmd_lock!
@@ -178,28 +256,29 @@ class RaceServerEngine:
             self.world.show_rival_markers = bool(payload.show_rival_markers)
         if payload.difficulty is not None:
             self.world.regenerate_layout(difficulty=payload.difficulty)  # type: ignore[arg-type]
-            self._summary_saved = False
+            self._clear_finish_state()
+            self._running = True
         if payload.seed is not None:
             self.world.regenerate_layout(seed=int(payload.seed))
-            self._summary_saved = False
+            self._clear_finish_state()
+            self._running = True
 
         act = (payload.action or "").strip().lower()
         if act == "start":
+            if self._race_stopped or self.world.winner_car_id is not None:
+                self.world.reset()
+                self._clear_finish_state()
             self._running = True
         elif act == "pause":
             self._running = False
         elif act == "reset":
             self.world.reset()
-            self._summary_saved = False
-            self._all_finished_saved = False
-            self._all_finished_wall_t = None
-            self._all_finished_notified = False
+            self._clear_finish_state()
+            self._running = True
         elif act == "new_seed":
             self.world.regenerate_layout(seed=self.world.seed + 1)
-            self._summary_saved = False
-            self._all_finished_saved = False
-            self._all_finished_wall_t = None
-            self._all_finished_notified = False
+            self._clear_finish_state()
+            self._running = True
         elif act == "export_summary" and self.summary_path is not None:
             self.world.export_summary(self.summary_path)
 
@@ -231,23 +310,25 @@ class RaceServerEngine:
                     self.world.step()
                     tick += 1
                     self._render_and_publish(render_minimap=(tick % 2 == 0 or did_ctrl))
-                    if self.summary_path is not None and self.world.winner_car_id is not None and not self._summary_saved:
-                        self.world.export_summary(self.summary_path)
-                        self._summary_saved = True
+                    if self.world.winner_car_id is not None:
+                        if self.summary_path is not None and not self._summary_saved:
+                            self.world.export_summary(self.summary_path)
+                            self._summary_saved = True
+                        if self._first_finished_wall_t is None:
+                            self._first_finished_wall_t = time.perf_counter()
+
                     all_finished = all(slot.finish_time_s is not None for slot in self.world._cars.values())
                     if all_finished:
-                        if self.summary_path is not None and not self._all_finished_saved:
-                            self.world.export_summary(self.summary_path)
-                            self._all_finished_saved = True
                         if self._all_finished_wall_t is None:
                             self._all_finished_wall_t = time.perf_counter()
-                        elif (
-                            self._on_all_finished is not None
-                            and not self._all_finished_notified
-                            and (time.perf_counter() - self._all_finished_wall_t) >= 1.8
-                        ):
-                            self._all_finished_notified = True
-                            self._on_all_finished()
+                        elif (time.perf_counter() - self._all_finished_wall_t) >= 1.5:
+                            self._stop_finished_race()
+                    elif (
+                        self._first_finished_wall_t is not None
+                        and (time.perf_counter() - self._first_finished_wall_t) >= 12.0
+                    ):
+                        # Winner finished and 2nd car didn't finish within 12s grace -> stop cleanly too
+                        self._stop_finished_race()
                 elif did_ctrl:
                     self._render_and_publish(render_minimap=True)
 
@@ -257,12 +338,12 @@ class RaceServerEngine:
 
     # --- Fast Non-Blocking Accessors (called by HTTP endpoints) ---
 
-    def get_car_frame(self, car_id: int) -> tuple[bytes, int, float, float]:
+    def get_car_frame(self, car_id: int) -> tuple[bytes, int, float, float, bool]:
         if car_id not in (1, 2):
             raise KeyError(f"Unknown car_id {car_id}")
         with self._buf_lock:
             fid, ts, fps_v = self._frame_meta
-            return self._raw_jpg[car_id], fid, ts, fps_v
+            return self._raw_jpg[car_id], fid, ts, fps_v, self._race_stopped
 
     def submit_car_cmd(self, car_id: int, wheel: float, speed: float) -> dict[str, Any]:
         if car_id not in (1, 2):
@@ -277,6 +358,8 @@ class RaceServerEngine:
         if car_id not in (1, 2):
             raise KeyError(f"Unknown car_id {car_id}")
         with self._buf_lock:
+            if self._race_stopped:
+                return
             self._ovl_jpg[car_id] = jpeg_bytes
             self._ovl_ts[car_id] = time.monotonic()
 
@@ -372,7 +455,7 @@ def create_race_app(
     @app.get("/api/car/{car_id}/frame.jpg")
     async def car_frame(car_id: int) -> Response:
         try:
-            jpg, fid, ts, fps_v = eng.get_car_frame(car_id)
+            jpg, fid, ts, fps_v, stopped = eng.get_car_frame(car_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return Response(
@@ -383,6 +466,7 @@ def create_race_app(
                 "X-Frame-Id": str(fid),
                 "X-Timestamp": f"{ts:.4f}",
                 "X-Fps": f"{fps_v:.2f}",
+                "X-Race-Stopped": "1" if stopped else "0",
             },
         )
 

@@ -186,7 +186,7 @@
   <div class="winner-banner" id="winnerBanner">WINNER: CAR 1!</div>
 
   <div class="controls-bar">
-    <button class="btn go" id="btnStart" type="button">Resume</button>
+    <button class="btn go" id="btnStart" type="button">Start</button>
     <button class="btn" id="btnPause" type="button">Pause</button>
     <button class="btn primary" id="btnReset" type="button">Reset Race</button>
     <button class="btn" id="btnNewSeed" type="button">New Seed</button>
@@ -289,8 +289,16 @@
         $("timePill").textContent = `${Number(st.elapsed_time || 0).toFixed(1)}s`;
         $("collPill").textContent = `Car Collisions: ${st.total_car_collisions || 0}`;
         $("seedPill").textContent = `Seed #${st.seed} (${st.difficulty})`;
-        $("runPill").textContent = st.running ? "RUNNING" : "PAUSED";
-        $("runPill").className = st.running ? "pill green" : "pill";
+        if (st.running) {
+          $("runPill").textContent = "RUNNING";
+          $("runPill").className = "pill green";
+        } else if (st.race_stopped) {
+          $("runPill").textContent = "STOPPED";
+          $("runPill").className = "pill";
+        } else {
+          $("runPill").textContent = "PAUSED";
+          $("runPill").className = "pill yellow";
+        }
 
         if (document.activeElement !== $("selLight")) $("selLight").value = st.traffic_light_mode || "auto";
         if (document.activeElement !== $("selFloor")) $("selFloor").value = st.floor_theme || "lab_tiles";

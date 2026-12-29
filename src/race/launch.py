@@ -54,8 +54,6 @@ def main() -> None:
     parser.add_argument("--no-rival-markers", action="store_true")
     parser.add_argument("--record", action="store_true", help="Save per-car recordings + race_summary.json.")
     parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--no-auto-exit", action="store_true", help="Keep processes open after Gate 10 finish.")
-    parser.add_argument("--finish-grace-s", type=float, default=15.0, help="Max seconds to wait for 2nd car after winner finishes.")
     args = parser.parse_args()
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -88,8 +86,6 @@ def main() -> None:
         ]
         if args.record:
             c.extend(["--record-dir", str(Path("recordings") / f"race_{ts}" / f"car{cid}")])
-        if args.no_auto_exit:
-            c.append("--no-auto-exit")
         car_cmds.append(c)
 
     procs: list[subprocess.Popen] = []
@@ -107,24 +103,8 @@ def main() -> None:
             webbrowser.open(f"{base_url}/race")
 
         print(f"[Launcher] All 3 processes running! Spectator view: {base_url}/race  (Press Ctrl+C to stop)", flush=True)
-        srv_proc = procs[0]
-        car_procs = procs[1:]
-        first_finish_t: float | None = None
-
-        while srv_proc.poll() is None:
-            alive_cars = [p for p in car_procs if p.poll() is None]
-            if not alive_cars:
-                # Both cars crossed Gate 10 and exited cleanly!
-                print("[Launcher] Both cars finished Gate 10 — flushing summary and closing automatically.", flush=True)
-                time.sleep(1.2)
-                break
-            if len(alive_cars) < len(car_procs):
-                if first_finish_t is None:
-                    first_finish_t = time.perf_counter()
-                elif (time.perf_counter() - first_finish_t) >= max(2.0, args.finish_grace_s):
-                    print("[Launcher] Winner finished and grace window elapsed — closing automatically.", flush=True)
-                    break
-            time.sleep(0.25)
+        while all(p.poll() is None for p in procs):
+            time.sleep(0.3)
     except KeyboardInterrupt:
         print("\n[Launcher] Stopping all 3 processes...", flush=True)
     finally:
