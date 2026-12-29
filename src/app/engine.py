@@ -1796,6 +1796,8 @@ class AppSessionManager:
                                 else f"REAL GATES:{drive_mode.upper()}"
                             ),
                             elapsed_time=elapsed,
+                            car_name=car_label,
+                            wifi_last4=extract_wifi_last4(wifi_ssid),
                         )
                     if recorder is not None and ovl_img is not None:
                         recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())

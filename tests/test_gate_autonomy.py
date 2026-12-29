@@ -198,3 +198,118 @@ def test_active_reverse_search_activates_when_no_line_of_sight() -> None:
 
     assert saw_reverse is True
     assert passed_g1 is True
+
+
+def test_gate_overlay_deduplicates_duplicate_pass_banner_triggers() -> None:
+    """Passing under a gate must show the checkpoint toast ONCE even if GT and controller fire ~0.5s apart."""
+    from src.autonomy.gate_controller import GateControlDecision
+    from src.autonomy.gate_perception import GatePerceptionState
+    from src.core.models import Frame
+
+    ovl = GateOverlayRenderer(gate_count=10, pass_anim_duration_s=0.95)
+    raw = np.full((360, 640, 3), (120, 120, 120), dtype=np.uint8)
+    cmd = ControlCommand(wheel=50.0, speed=50.0)
+
+    def _frame(fid: int, ts: float) -> Frame:
+        return Frame(image=raw, frame_id=fid, timestamp=ts, fps=25.0)
+
+    def _perc(fid: int, ts: float) -> GatePerceptionState:
+        return GatePerceptionState(is_valid=True, frame_id=fid, timestamp=ts)
+
+    # 1. t=3.0s: Simulator ground truth crosses Gate 1 first (controller still in COMMIT_PASS)
+    dec_commit = GateControlDecision(
+        command=cmd, mode="COMMIT_PASS", target_gate=1, gates_passed=0, just_passed_gate=None,
+        last_split_time_s=None, split_times=(),
+    )
+    ovl.render(
+        _frame(75, 3.0), _perc(75, 3.0), cmd,
+        decision=dec_commit, target_gate=2, gates_passed=1,
+        just_passed_gate=1, split_time_s=3.0, elapsed_time=3.0,
+    )
+    assert ovl._last_anim_gate == 1
+    assert ovl._anim_start_t == pytest.approx(3.0)
+
+    # 2. t=3.5s (~0.5s later): Controller finishes COMMIT_PASS and emits decision.just_passed_gate=1
+    dec_late = GateControlDecision(
+        command=cmd, mode="APPROACH_GATE", target_gate=2, gates_passed=1, just_passed_gate=1,
+        last_split_time_s=3.5, split_times=(3.5,),
+    )
+    ovl.render(
+        _frame(88, 3.5), _perc(88, 3.5), cmd,
+        decision=dec_late, target_gate=2, gates_passed=1,
+        just_passed_gate=None, split_time_s=3.0, elapsed_time=3.5,
+    )
+    # Must NOT restart animation timestamp!
+    assert ovl._anim_start_t == pytest.approx(3.0)
+
+    # 3. t=4.1s (> 3.0 + 0.95s, but < 3.5 + 0.95s): Toast must already be finished, NOT showing a second time!
+    ovl_clean = GateOverlayRenderer(gate_count=10, pass_anim_duration_s=0.95)
+    dec_steady = GateControlDecision(
+        command=cmd, mode="APPROACH_GATE", target_gate=2, gates_passed=1, just_passed_gate=None,
+        last_split_time_s=3.5, split_times=(3.5,),
+    )
+    img_after = ovl.render(_frame(102, 4.1), _perc(102, 4.1), cmd, decision=dec_steady, elapsed_time=4.1)
+    img_clean = ovl_clean.render(_frame(102, 4.1), _perc(102, 4.1), cmd, decision=dec_steady, elapsed_time=4.1)
+    assert np.array_equal(img_after, img_clean)
+
+    # 4. Gate 2 triggers cleanly once; reset() allows Gate 1 again on a new run
+    assert ovl.trigger_pass_animation(2, 6.0, split_time=6.0) is True
+    assert ovl.trigger_pass_animation(2, 6.45, split_time=6.45) is False
+    ovl.reset()
+    assert ovl.trigger_pass_animation(1, 1.0, split_time=1.0) is True
+
+
+def test_gate_overlay_stage1_hud_and_realistic_minimap_sprites() -> None:
+    """Verify Stage 1 PC HUD styling, Hebrew real-car WiFi badge, and realistic minimap sprite assets."""
+    from src.autonomy.gate_mapper import MapSnapshot, MappedGate, MappedRival
+    from src.autonomy.gate_perception import GatePerceptionState
+    from src.core.models import Frame
+    from src.telemetry.gate_overlay import _load_asset
+
+    for asset_key in ("gate_arch", "gate_finish", "start_pad", "floor_tile"):
+        img = _load_asset(asset_key)
+        assert img is not None and img.size > 0, f"Missing realistic minimap asset: {asset_key}"
+
+    raw = np.full((360, 640, 3), (110, 115, 120), dtype=np.uint8)
+    raw_copy = raw.copy()
+    frame = Frame(image=raw, frame_id=33, timestamp=4.2, fps=25.0)
+    perc = GatePerceptionState(is_valid=True, frame_id=33, timestamp=4.2)
+    snap = MapSnapshot(
+        car_x=0.5,
+        car_y=0.1,
+        car_heading=0.2,
+        gates={
+            1: MappedGate(1, 0.0, 2.0, 0.4, 0.0, 0.0, 8, 20.0, passed_time=1.8),
+            2: MappedGate(2, 0.5, 4.0, 0.9, 0.3, 0.6, 5, 12.0, passed_time=None),
+            10: MappedGate(10, 1.0, 4.0, 0.2, 0.8, -1.2, 4, 8.0, passed_time=None),
+        },
+        trail_xy=((0.0, 0.0), (0.25, 0.05), (0.5, 0.1)),
+        rival=MappedRival(x_m=0.8, y_m=0.25, last_seen_time=4.2, age_s=0.0, live=True),
+    )
+    cmd = ControlCommand(wheel=82.6, speed=36.3)
+
+    ovl = GateOverlayRenderer(gate_count=10)
+    out_sim = ovl.render(
+        frame, perc, cmd, map_snapshot=snap, target_gate=2, gates_passed=1,
+        ctrl_mode="APPROACH_GATE", traffic_light_color="green", measured_fps=71.6,
+        mode="GATES:AUTO", elapsed_time=4.2,
+    )
+    out_real = ovl.render(
+        frame, perc, cmd, map_snapshot=snap, target_gate=2, gates_passed=1,
+        ctrl_mode="APPROACH_GATE", traffic_light_color="green", measured_fps=71.6,
+        mode="REAL:AUTO", elapsed_time=4.2, car_name="מאור_2", wifi_last4="1291",
+    )
+
+    assert np.array_equal(frame.image, raw_copy)
+    assert out_sim.shape == raw.shape
+    assert out_real.shape == raw.shape
+    # Stage 1 signature cyan trim line at bottom of 82px HUD bar
+    trim_px = out_sim[81, 40]
+    assert int(trim_px[0]) > 200 and int(trim_px[1]) > 180
+    # Real car Hebrew name + WiFi badge rendered in Row 1
+    row1_diff = float(np.mean(np.abs(out_real[:28, 90:310].astype(np.float32) - out_sim[:28, 90:310].astype(np.float32))))
+    assert row1_diff > 3.0
+    # Realistic textured bottom-right minimap has rich non-flat visual detail
+    minimap_roi = out_sim[360 - 160 : 360 - 10, 640 - 160 : 640 - 10]
+    assert float(np.std(minimap_roi)) > 18.0
+
