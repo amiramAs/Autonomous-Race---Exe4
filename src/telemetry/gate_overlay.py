@@ -112,6 +112,20 @@ class GateOverlayRenderer:
             ty = max(int(round(44 * scale)), int(np.min(pts[:, 1])) - 5)
             cv2.putText(canvas, f"TL:{tl.debounced_color.upper()}", (tx, ty), font, 0.40 * scale, tl_col, thick, cv2.LINE_AA)
 
+        # Highlight detected rival RC car (M11.1)
+        rival = perception.rival
+        if rival.detected and rival.bbox_px is not None:
+            rx1, ry1, rx2, ry2 = rival.bbox_px
+            r_col = (40, 95, 255)  # Bright racing orange-red warning box
+            cv2.rectangle(canvas, (rx1, ry1), (rx2, ry2), r_col, thick + 1, cv2.LINE_AA)
+            rlbl = f"RIVAL {rival.distance_m * 100:.0f}cm"
+            if rival.source == "aruco" and rival.marker_id is not None:
+                rlbl += f" #{rival.marker_id}"
+            rty = max(int(round(44 * scale)), ry1 - 5)
+            (rtw, rth), _ = cv2.getTextSize(rlbl, font, 0.38 * scale, thick)
+            _blend_rect(canvas, rx1, rty - rth - 3, rx1 + rtw + 6, rty + 2, (20, 14, 42), alpha=0.78)
+            cv2.putText(canvas, rlbl, (rx1 + 3, rty), font, 0.38 * scale, r_col, thick, cv2.LINE_AA)
+
     def _draw_top_bar(
         self,
         canvas: np.ndarray,
@@ -138,6 +152,7 @@ class GateOverlayRenderer:
         # Left: Mode + State chip
         state_col = (
             (55, 240, 95) if ctrl_mode == "FINISH"
+            else (40, 95, 255) if ctrl_mode == "STUCK_RECOVERY"
             else (245, 130, 255) if ctrl_mode == "SEARCH_REVERSE"
             else (35, 220, 255) if ctrl_mode == "COMMIT_PASS"
             else (50, 75, 255) if ctrl_mode == "WAIT_GREEN"

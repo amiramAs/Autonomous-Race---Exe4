@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous Race — 2-Car Head-to-Head Spectator</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131926;
+      --surface-alt: #1b2334;
+      --border: #263147;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --car1: #facc15;
+      --car2: #f87171;
+      --green: #22c55e;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .title-wrap { display: flex; align-items: center; gap: 12px; }
+    .title-wrap h1 { font-size: 1.05rem; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+    .pill.green { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+    .pill.yellow { background: #713f12; border-color: #facc15; color: #fef08a; }
+    .pill.red { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+
+    .winner-banner {
+      display: none;
+      text-align: center;
+      padding: 10px;
+      font-size: 1.15rem;
+      font-weight: 800;
+      background: linear-gradient(90deg, #14532d, #0f766e, #14532d);
+      color: #ecfdf5;
+      border-bottom: 2px solid #22c55e;
+      letter-spacing: 0.03em;
+    }
+    .winner-banner.show { display: block; }
+
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 16px;
+      background: #0f1521;
+      border-bottom: 1px solid var(--border);
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      padding: 6px 11px;
+      border-radius: 8px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: #0369a1; border-color: #38bdf8; }
+    .btn.go { background: #15803d; border-color: #22c55e; }
+    select, input[type="number"] {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 8px;
+      font-size: 0.8rem;
+    }
+
+    .stage {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(260px, 0.85fr) minmax(0, 1.15fr);
+      gap: 12px;
+      padding: 12px 16px;
+      align-items: start;
+    }
+    @media (max-width: 1080px) {
+      .stage { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .car1-title { color: var(--car1); font-weight: 800; }
+    .car2-title { color: var(--car2); font-weight: 800; }
+    .stream-img { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; object-fit: contain; }
+    .minimap-img { width: 100%; display: block; background: #000; aspect-ratio: 1 / 1; object-fit: contain; }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding: 10px 12px;
+    }
+    .stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      text-align: center;
+    }
+    .stat-lbl { display: block; font-size: 0.7rem; color: var(--muted); }
+    .stat-val { display: block; font-size: 0.96rem; font-weight: 700; margin-top: 2px; }
+
+    .scoreboard {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .score-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--surface-alt);
+      border-left: 4px solid var(--muted);
+      font-size: 0.85rem;
+    }
+    .score-row.c1 { border-left-color: var(--car1); }
+    .score-row.c2 { border-left-color: var(--car2); }
+    .dot-conn {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #64748b;
+      margin-right: 6px;
+    }
+    .dot-conn.on { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-wrap">
+      <h1>2-Car Head-to-Head Gate Competition (3-Process Sim)</h1>
+      <span class="pill" id="tlPill">LIGHT: RED</span>
+      <span class="pill" id="timePill">0.0s</span>
+      <span class="pill" id="collPill">Car Collisions: 0</span>
+    </div>
+    <div class="title-wrap">
+      <span class="pill" id="seedPill">Seed #42 (standard)</span>
+    </div>
+  </header>
+
+  <div class="winner-banner" id="winnerBanner">WINNER: CAR 1!</div>
+
+  <div class="controls-bar">
+    <button class="btn go" id="btnStart" type="button">Resume</button>
+    <button class="btn" id="btnPause" type="button">Pause</button>
+    <button class="btn primary" id="btnReset" type="button">Reset Race</button>
+    <button class="btn" id="btnNewSeed" type="button">New Seed</button>
+
+    <select id="selLight" title="Traffic Light Mode">
+      <option value="auto">Light: Auto</option>
+      <option value="red">Light: Red</option>
+      <option value="yellow">Light: Yellow</option>
+      <option value="green">Light: Green</option>
+    </select>
+    <select id="selFloor" title="Floor Surface">
+      <option value="lab_tiles">Floor: Lab Tiles</option>
+      <option value="dark_parquet">Floor: Dark Parquet</option>
+      <option value="white_surface">Floor: White</option>
+    </select>
+    <select id="selDiff" title="Layout Difficulty">
+      <option value="standard">Diff: Standard</option>
+      <option value="hard">Diff: Hard</option>
+    </select>
+    <select id="selRealism" title="Realism Profile">
+      <option value="clean">Realism: Clean</option>
+      <option value="realistic" selected>Realism: Realistic</option>
+      <option value="stress">Realism: Stress</option>
+    </select>
+    <label style="font-size:0.8rem;display:flex;align-items:center;gap:5px;color:#cbd5e1;">
+      <input type="checkbox" id="chkMarkers" checked /> Rival ArUco #70/#71
+    </label>
+  </div>
+
+  <main class="stage">
+    <!-- Car 1 Independent Process View -->
+    <section class="card">
+      <div class="card-head">
+        <span class="car1-title"><span class="dot-conn" id="c1Conn"></span>CAR 1 (Yellow SUV — Process #2)</span>
+        <span class="pill" id="c1Progress">0 / 10</span>
+      </div>
+      <img class="stream-img" id="imgCar1" src="/stream/car/1.mjpg" alt="Car 1 FPV Stream" />
+      <div class="stats-grid">
+        <div class="stat"><span class="stat-lbl">Target Gate</span><span class="stat-val" id="c1Target">1</span></div>
+        <div class="stat"><span class="stat-lbl">Speed</span><span class="stat-val" id="c1Speed">0.00 m/s</span></div>
+        <div class="stat"><span class="stat-lbl">Pillar / Car Hits</span><span class="stat-val" id="c1Hits">0 / 0</span></div>
+      </div>
+    </section>
+
+    <!-- Shared Arena Ground-Truth Minimap & Scoreboard -->
+    <section class="card">
+      <div class="card-head">
+        <strong>Shared 4&times;4 m Arena Minimap</strong>
+        <span class="pill" id="runPill">RUNNING</span>
+      </div>
+      <img class="minimap-img" id="imgMini" src="/stream/minimap.mjpg" alt="Shared Arena Minimap" />
+      <div class="scoreboard">
+        <div class="score-row c1">
+          <strong>Car 1 (Yellow)</strong>
+          <span id="sb1">Gates: 0/10</span>
+        </div>
+        <div class="score-row c2">
+          <strong>Car 2 (Red)</strong>
+          <span id="sb2">Gates: 0/10</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Car 2 Independent Process View -->
+    <section class="card">
+      <div class="card-head">
+        <span class="car2-title"><span class="dot-conn" id="c2Conn"></span>CAR 2 (Red SUV — Process #3)</span>
+        <span class="pill" id="c2Progress">0 / 10</span>
+      </div>
+      <img class="stream-img" id="imgCar2" src="/stream/car/2.mjpg" alt="Car 2 FPV Stream" />
+      <div class="stats-grid">
+        <div class="stat"><span class="stat-lbl">Target Gate</span><span class="stat-val" id="c2Target">1</span></div>
+        <div class="stat"><span class="stat-lbl">Speed</span><span class="stat-val" id="c2Speed">0.00 m/s</span></div>
+        <div class="stat"><span class="stat-lbl">Pillar / Car Hits</span><span class="stat-val" id="c2Hits">0 / 0</span></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+
+      async function sendControl(body) {
+        const res = await fetch("/api/race/control", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) renderStatus(await res.json());
+      }
+
+      function renderStatus(st) {
+        const tl = (st.traffic_light_state || "red").toLowerCase();
+        const tlPill = $("tlPill");
+        tlPill.textContent = `LIGHT: ${tl.toUpperCase()}`;
+        tlPill.className = `pill ${tl}`;
+
+        $("timePill").textContent = `${Number(st.elapsed_time || 0).toFixed(1)}s`;
+        $("collPill").textContent = `Car Collisions: ${st.total_car_collisions || 0}`;
+        $("seedPill").textContent = `Seed #${st.seed} (${st.difficulty})`;
+        $("runPill").textContent = st.running ? "RUNNING" : "PAUSED";
+        $("runPill").className = st.running ? "pill green" : "pill";
+
+        if (document.activeElement !== $("selLight")) $("selLight").value = st.traffic_light_mode || "auto";
+        if (document.activeElement !== $("selFloor")) $("selFloor").value = st.floor_theme || "lab_tiles";
+        if (document.activeElement !== $("selDiff")) $("selDiff").value = st.difficulty || "standard";
+        if (document.activeElement !== $("selRealism")) $("selRealism").value = st.realism_profile || "realistic";
+        $("chkMarkers").checked = Boolean(st.show_rival_markers);
+
+        const banner = $("winnerBanner");
+        if (st.winner_car_id) {
+          const wCar = st.cars[String(st.winner_car_id)];
+          const finT = wCar && wCar.finish_time_s != null ? ` in ${wCar.finish_time_s.toFixed(2)}s` : "";
+          banner.textContent = `WINNER: ${wCar ? wCar.name.toUpperCase() : "CAR " + st.winner_car_id}${finT}!`;
+          banner.classList.add("show");
+        } else {
+          banner.classList.remove("show");
+        }
+
+        for (const cid of [1, 2]) {
+          const c = st.cars?.[String(cid)] || {};
+          $(`c${cid}Conn`).classList.toggle("on", Boolean(c.client_connected));
+          $(`c${cid}Progress`).textContent = `${c.gates_passed ?? 0} / ${c.gate_count ?? 10}`;
+          $(`c${cid}Target`).textContent = c.race_finished ? "DONE!" : String(c.target_gate ?? 1);
+          $(`c${cid}Speed`).textContent = `${Number(c.speed_mps ?? 0).toFixed(2)} m/s`;
+          $(`c${cid}Hits`).textContent = `${c.gate_collision_count ?? 0} / ${c.car_collision_count ?? 0}`;
+          const finTxt = c.finish_time_s != null ? ` | FINISH ${c.finish_time_s.toFixed(2)}s` : "";
+          const fsTxt = c.false_start ? " | FALSE START" : "";
+          $(`sb${cid}`).textContent = `Gates: ${c.gates_passed ?? 0}/${c.gate_count ?? 10}${finTxt}${fsTxt}`;
+        }
+      }
+
+      $("btnStart").addEventListener("click", () => sendControl({ action: "start" }));
+      $("btnPause").addEventListener("click", () => sendControl({ action: "pause" }));
+      $("btnReset").addEventListener("click", () => sendControl({ action: "reset" }));
+      $("btnNewSeed").addEventListener("click", () => sendControl({ action: "new_seed" }));
+      $("selLight").addEventListener("change", (e) => sendControl({ traffic_light_mode: e.target.value }));
+      $("selFloor").addEventListener("change", (e) => sendControl({ floor_theme: e.target.value }));
+      $("selDiff").addEventListener("change", (e) => sendControl({ difficulty: e.target.value }));
+      $("selRealism").addEventListener("change", (e) => sendControl({ realism_profile: e.target.value }));
+      $("chkMarkers").addEventListener("change", (e) => sendControl({ show_rival_markers: e.target.checked }));
+
+      async function poll() {
+        try {
+          const res = await fetch("/api/race/status", { cache: "no-store" });
+          if (res.ok) renderStatus(await res.json());
+        } catch (_) {}
+      }
+      poll();
+      setInterval(poll, 250);
+    })();
+  </script>
+</body>
+</html>

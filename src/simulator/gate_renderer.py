@@ -124,13 +124,15 @@ class GateRealismConfig:
 
 @dataclass(frozen=True)
 class RivalCarVisual:
-    """Optional 3D rival car pose for M10 multi-car FPV rendering."""
+    """Realistic 3D mini-SUV FPV RC car pose for M10 multi-car rendering (modeled from real car photos)."""
 
     x: float
     y: float
     heading: float
     marker_id: int = 70
-    color_bgr: tuple[int, int, int] = (45, 70, 220)
+    color_bgr: tuple[int, int, int] = (45, 192, 242)  # Yellow Porsche-style mini SUV default
+    show_marker: bool = True                         # Optional ArUco #70/#71 on camera pod rear/sides
+    label: str = "CAR"
 
 
 # --- Cached floor & marker texture builders ---
@@ -1069,23 +1071,27 @@ class GateArenaRenderer:
                 depth_blur_sigma=self._depth_blur_for_distance(dist_m),
             )
 
-    def _render_rival_car(
+    def _draw_local_box(
         self,
         canvas: np.ndarray,
-        rival: RivalCarVisual,
+        rot: np.ndarray,
+        origin: np.ndarray,
+        x_rng: tuple[float, float],
+        y_rng: tuple[float, float],
+        z_rng: tuple[float, float],
+        color_bgr: tuple[int, int, int],
         r_wc: np.ndarray,
         cam_pos: np.ndarray,
-        dist_m: float,
+        *,
+        outline_scale: float = 0.60,
     ) -> None:
-        """Render a 3D mini RC rival car with roof/rear ArUco tag (M10 forward-compatible)."""
-        hw, hl, hh = 0.018, 0.035, 0.032
-        c, s = math.cos(rival.heading), math.sin(rival.heading)
-        rot = np.array([[-s, c, 0.0], [c, s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        origin = np.array([rival.x, rival.y, 0.0], dtype=np.float64)
+        x0, x1 = x_rng
+        y0, y1 = y_rng
+        z0, z1 = z_rng
         corners = np.array(
             [
-                [-hw, -hl, 0.0], [hw, -hl, 0.0], [hw, hl, 0.0], [-hw, hl, 0.0],
-                [-hw, -hl, hh],  [hw, -hl, hh],  [hw, hl, hh],  [-hw, hl, hh],
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
             ],
             dtype=np.float64,
         )
@@ -1097,38 +1103,144 @@ class GateArenaRenderer:
             ((3, 0, 4, 7), (-1.0, 0.0, 0.0)),
             ((4, 5, 6, 7), (0.0, 0.0, 1.0)),
         )
+        outline = _shade_color(color_bgr, outline_scale)
         for idxs, n_loc in faces:
             n_w = rot @ np.array(n_loc, dtype=np.float64)
             pts = cw[list(idxs)]
             if float(np.dot(n_w, cam_pos - np.mean(pts, axis=0))) <= 0.0:
                 continue
-            shade = 0.65 + 0.35 * max(0.0, float(np.dot(n_w, self._light_dir)))
-            self._draw_3d_polygon(canvas, pts, _shade_color(rival.color_bgr, shade), r_wc, cam_pos)
+            shade = 0.66 + 0.34 * max(0.0, float(np.dot(n_w, self._light_dir)))
+            self._draw_3d_polygon(canvas, pts, _shade_color(color_bgr, shade), r_wc, cam_pos, outline_bgr=outline)
 
-        # Optional small rival ArUco flag on roof
-        tex = self._marker_textures.get(rival.marker_id)
-        if tex is not None:
-            ms = 0.022
-            # Face camera horizontally as a roof beacon
-            back_n = rot @ np.array([0.0, -1.0, 0.0], dtype=np.float64)
-            sign = 1.0 if float(np.dot(back_n, cam_pos - origin)) >= 0.0 else -1.0
-            tag_loc = np.array(
-                [
-                    [-sign * ms * 0.5, 0.0, hh + ms],
-                    [+sign * ms * 0.5, 0.0, hh + ms],
-                    [+sign * ms * 0.5, 0.0, hh],
-                    [-sign * ms * 0.5, 0.0, hh],
-                ],
-                dtype=np.float64,
-            )
-            self._warp_3d_quad(
-                canvas,
-                tex,
-                (tag_loc @ rot.T) + origin,
-                r_wc,
-                cam_pos,
-                depth_blur_sigma=self._depth_blur_for_distance(dist_m),
-            )
+    def _render_rival_car(
+        self,
+        canvas: np.ndarray,
+        rival: RivalCarVisual,
+        r_wc: np.ndarray,
+        cam_pos: np.ndarray,
+        dist_m: float,
+    ) -> None:
+        """Render a realistic 3D mini-SUV FPV RC car (matching real photos: SUV body + roof camera pod + lens + antenna)."""
+        c, s = math.cos(rival.heading), math.sin(rival.heading)
+        # Local frame: +x = car right, +y = car forward, +z = up
+        rot = np.array([[-s, c, 0.0], [c, s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        origin = np.array([rival.x, rival.y, 0.0], dtype=np.float64)
+
+        def _w(pts_loc: list[list[float]]) -> np.ndarray:
+            return (np.asarray(pts_loc, dtype=np.float64) @ rot.T) + origin
+
+        # 1. Soft floor shadow under car body
+        if self.realism.cast_shadow_alpha > 0.01:
+            sh = _w([[-0.018, -0.036, 0.0], [0.018, -0.036, 0.0], [0.018, 0.036, 0.0], [-0.018, 0.036, 0.0]])
+            self._draw_3d_polygon(canvas, sh, (18, 20, 24), r_wc, cam_pos, alpha=self.realism.cast_shadow_alpha * 1.1)
+
+        # 2. Four black tires with silver alloy hubs
+        for wx_s in (-1.0, 1.0):
+            for wy in (-0.020, 0.020):
+                x_in = wx_s * 0.0130
+                x_out = wx_s * 0.0165
+                self._draw_local_box(
+                    canvas, rot, origin,
+                    (min(x_in, x_out), max(x_in, x_out)),
+                    (wy - 0.0055, wy + 0.0055),
+                    (0.0, 0.0110),
+                    (32, 34, 38), r_wc, cam_pos, outline_scale=0.45,
+                )
+
+        # 3. Lower SUV body hull (3.0 cm wide x 6.5 cm long x 1.2 cm high)
+        self._draw_local_box(
+            canvas, rot, origin,
+            (-0.0150, 0.0150), (-0.0325, 0.0325), (0.0030, 0.0140),
+            rival.color_bgr, r_wc, cam_pos, outline_scale=0.58,
+        )
+
+        # 4. Upper SUV cabin greenhouse (tapered roof + dark tinted windows)
+        self._draw_local_box(
+            canvas, rot, origin,
+            (-0.0130, 0.0130), (-0.0265, 0.0145), (0.0140, 0.0225),
+            rival.color_bgr, r_wc, cam_pos, outline_scale=0.58,
+        )
+
+        # Tinted front windshield, rear hatchback window, side windows, headlights & taillights
+        win_col = (30, 34, 40)
+        # Windshield (front +y)
+        if float(np.dot(rot @ np.array([0.0, 0.8, 0.6]), cam_pos - origin)) > 0.0:
+            ws = _w([[-0.0115, 0.0195, 0.0142], [0.0115, 0.0195, 0.0142], [0.0110, 0.0135, 0.0218], [-0.0110, 0.0135, 0.0218]])
+            self._draw_3d_polygon(canvas, ws, win_col, r_wc, cam_pos)
+            # Front grille & headlights
+            gr = _w([[-0.0085, 0.0328, 0.0045], [0.0085, 0.0328, 0.0045], [0.0085, 0.0328, 0.0095], [-0.0085, 0.0328, 0.0095]])
+            self._draw_3d_polygon(canvas, gr, (30, 32, 36), r_wc, cam_pos)
+            for hx in (-0.011, 0.011):
+                hl = _w([[hx - 0.003, 0.0328, 0.009], [hx + 0.003, 0.0328, 0.009], [hx + 0.003, 0.0328, 0.0125], [hx - 0.003, 0.0328, 0.0125]])
+                self._draw_3d_polygon(canvas, hl, (220, 232, 240), r_wc, cam_pos)
+        # Rear window & dark red taillights (-y)
+        if float(np.dot(rot @ np.array([0.0, -1.0, 0.0]), cam_pos - origin)) > 0.0:
+            rw = _w([[-0.0105, -0.0270, 0.0145], [0.0105, -0.0270, 0.0145], [0.0100, -0.0245, 0.0215], [-0.0100, -0.0245, 0.0215]])
+            self._draw_3d_polygon(canvas, rw, win_col, r_wc, cam_pos)
+            for tx in (-0.0115, 0.0115):
+                tl_q = _w([[tx - 0.003, -0.0328, 0.009], [tx + 0.003, -0.0328, 0.009], [tx + 0.003, -0.0328, 0.0125], [tx - 0.003, -0.0328, 0.0125]])
+                self._draw_3d_polygon(canvas, tl_q, (35, 32, 138), r_wc, cam_pos)
+        # Side dark windows
+        for sx in (-1.0, 1.0):
+            if float(np.dot(rot @ np.array([sx, 0.0, 0.0]), cam_pos - origin)) > 0.0:
+                sw = _w([[sx * 0.0133, -0.022, 0.0148], [sx * 0.0133, 0.011, 0.0148], [sx * 0.0133, 0.009, 0.0212], [sx * 0.0133, -0.020, 0.0212]])
+                self._draw_3d_polygon(canvas, sw, win_col, r_wc, cam_pos)
+
+        # 5. Distinctive matte-black FPV roof camera pod (2.3 cm W x 3.4 cm L x 1.5 cm H)
+        pod_col = (44, 46, 50)
+        self._draw_local_box(
+            canvas, rot, origin,
+            (-0.0115, 0.0115), (-0.0200, 0.0140), (0.0225, 0.0375),
+            pod_col, r_wc, cam_pos, outline_scale=0.50,
+        )
+
+        # 6. Protruding cylindrical front camera lens barrel (+y over windshield)
+        self._draw_local_box(
+            canvas, rot, origin,
+            (-0.0062, 0.0062), (0.0140, 0.0225), (0.0245, 0.0360),
+            (34, 36, 40), r_wc, cam_pos, outline_scale=0.45,
+        )
+        # Dark glass lens eye on front of barrel
+        if float(np.dot(rot @ np.array([0.0, 1.0, 0.0]), cam_pos - origin)) > 0.0:
+            lens_center = _w([[0.0, 0.0228, 0.0302]])
+            uv_l, zc_l = self._project_points(lens_center, r_wc, cam_pos)
+            if float(zc_l[0]) > 0.04:
+                r_px = max(2, int(round(self.fx * 0.0042 / float(zc_l[0]))))
+                lc = (int(round(uv_l[0, 0])), int(round(uv_l[0, 1])))
+                cv2.circle(canvas, lc, r_px, (16, 18, 22), -1, cv2.LINE_AA)
+                cv2.circle(canvas, lc, max(1, r_px // 2), (48, 56, 68), 1, cv2.LINE_AA)
+
+        # 7. Curved black wire WiFi antenna rising from top of camera pod
+        ant_pts = _w([[0.0, -0.003, 0.0375], [0.001, -0.001, 0.0465], [0.005, 0.006, 0.0535], [0.010, 0.012, 0.0565]])
+        uv_a, zc_a = self._project_points(ant_pts, r_wc, cam_pos)
+        if float(np.min(zc_a)) > 0.04:
+            pts_i = np.round(uv_a).astype(np.int32)
+            cv2.polylines(canvas, [pts_i], False, (26, 28, 32), 2, cv2.LINE_AA)
+
+        # 8. Optional bonus ArUco #70/#71 sticker on rear/side of black camera pod
+        if rival.show_marker:
+            tex = self._marker_textures.get(rival.marker_id)
+            if tex is not None:
+                ms = 0.0145
+                cz = 0.0300
+                # Mount on rear (-y), left (-x), and right (+x) faces of camera pod with strict backface culling
+                pod_tag_faces = (
+                    (np.array([0.0, -1.0, 0.0]), [[-ms * 0.5, -0.0204, cz + ms * 0.5], [ms * 0.5, -0.0204, cz + ms * 0.5], [ms * 0.5, -0.0204, cz - ms * 0.5], [-ms * 0.5, -0.0204, cz - ms * 0.5]]),
+                    (np.array([1.0, 0.0, 0.0]), [[0.0119, -ms * 0.5, cz + ms * 0.5], [0.0119, ms * 0.5, cz + ms * 0.5], [0.0119, ms * 0.5, cz - ms * 0.5], [0.0119, -ms * 0.5, cz - ms * 0.5]]),
+                    (np.array([-1.0, 0.0, 0.0]), [[-0.0119, ms * 0.5, cz + ms * 0.5], [-0.0119, -ms * 0.5, cz + ms * 0.5], [-0.0119, -ms * 0.5, cz - ms * 0.5], [-0.0119, ms * 0.5, cz - ms * 0.5]]),
+                )
+                for n_loc, q_loc in pod_tag_faces:
+                    n_w = rot @ n_loc
+                    if float(np.dot(n_w, cam_pos - (origin + np.array([0.0, 0.0, cz])))) > 0.12:
+                        self._warp_3d_quad(
+                            canvas,
+                            tex,
+                            _w(q_loc),
+                            r_wc,
+                            cam_pos,
+                            shade=0.92,
+                            depth_blur_sigma=self._depth_blur_for_distance(dist_m),
+                        )
 
     def _apply_camera_optics(self, img: np.ndarray, yaw_rate_rps: float) -> np.ndarray:
         """Apply (k1, k2) radial lens distortion, lens softness, motion blur, RTSP artifacts, vignette & grain."""

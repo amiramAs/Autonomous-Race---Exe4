@@ -11,12 +11,13 @@ Driving philosophy:
 from __future__ import annotations
 
 import math
+import random
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
 from src.autonomy.gate_mapper import GateArenaMapper, MapSnapshot, MappedGate
-from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+from src.autonomy.gate_perception import GateObservation, GatePerceptionState, RivalObservation
 from src.core.models import WHEEL_CENTER, ControlCommand
 from src.simulator.physics import CarPhysicsConfig
 from src.simulator.track import wrap_angle
@@ -26,6 +27,7 @@ GateControllerMode = Literal[
     "APPROACH_GATE",
     "COMMIT_PASS",
     "SEARCH_REVERSE",
+    "STUCK_RECOVERY",
     "FINISH",
 ]
 
@@ -60,6 +62,14 @@ class GateControllerConfig:
     unmakeable_close_m: float = 0.19        # Too close + too far off-center -> reverse & re-align
     unmakeable_lat_m: float = 0.125
 
+    # Phase 2B competitive 2-car race & stuck-recovery parameters (M11.1)
+    race_mode: bool = False                 # Enables competitive speed, lateral overtaking & rival-aware recovery
+    car_id: int = 1                         # Used to seed asymmetric random backoff uniquely per car
+    race_cruise_speed_pct: float = 52.0     # Higher competitive speed when race_mode=True
+    overtake_lateral_offset_m: float = 0.055  # Lateral bias inside 21 cm opening to slip past blocking rival
+    stuck_detect_s: float = 0.65            # Stagnation duration under throttle before STUCK_RECOVERY
+    stuck_motion_thresh: float = 1.65       # Low frame-motion threshold indicating physical stall
+
 
 @dataclass(frozen=True)
 class GateControlDecision:
@@ -74,6 +84,7 @@ class GateControlDecision:
     split_times: tuple[float, ...]
     aim_point_world: tuple[float, float] | None = None
     using_map_guidance: bool = False
+    rival_alert: bool = False
 
 
 class GateNavigationController:
@@ -114,6 +125,17 @@ class GateNavigationController:
         # Delay-compensation queue & output smoothing
         self._cmd_history: deque[tuple[float, ControlCommand]] = deque(maxlen=32)
         self._last_wheel: float = WHEEL_CENTER
+        self._last_speed: float = 0.0
+
+        # M11.1 Stuck detection & asymmetric randomized recovery
+        self._recovery_rng = random.Random(10007 * int(self.config.car_id) + 53)
+        self._stuck_timer_s: float = 0.0
+        self._stuck_ref_dist_m: float | None = None
+        self._recovery_timer_s: float = 0.0
+        self._recovery_duration_s: float = 0.55
+        self._recovery_dir: int = 1 if (self.config.car_id % 2 == 1) else -1
+        self._recovery_cooldown_s: float = 0.0
+        self._recovery_bias_timer_s: float = 0.0
 
     def reset(self) -> None:
         self._mode = "WAIT_GREEN" if self.config.wait_for_traffic_light else "APPROACH_GATE"
@@ -126,6 +148,13 @@ class GateNavigationController:
         self._reset_gate_trackers()
         self._cmd_history.clear()
         self._last_wheel = WHEEL_CENTER
+        self._last_speed = 0.0
+        self._recovery_rng = random.Random(10007 * int(self.config.car_id) + 53)
+        self._stuck_timer_s = 0.0
+        self._stuck_ref_dist_m = None
+        self._recovery_timer_s = 0.0
+        self._recovery_cooldown_s = 0.0
+        self._recovery_bias_timer_s = 0.0
 
     def _reset_gate_trackers(self) -> None:
         self._lost_timer_s = 0.0
@@ -198,11 +227,70 @@ class GateNavigationController:
         wheel = max(0.0, min(100.0, wheel))
 
         # Slow smoothly for sharp turns or close gate entry
+        base_cruise = self.config.race_cruise_speed_pct if self.config.race_mode else self.config.cruise_speed_pct
         steer_effort = abs(wheel - WHEEL_CENTER) / 50.0
         dist_slow = 1.0 if lookahead > 0.35 else max(0.72, lookahead / 0.35)
-        speed = self.config.cruise_speed_pct * (1.0 - 0.32 * steer_effort) * dist_slow
-        speed = max(self.config.align_speed_pct * 0.85, min(self.config.cruise_speed_pct, speed))
+        speed = base_cruise * (1.0 - 0.32 * steer_effort) * dist_slow
+        speed = max(self.config.align_speed_pct * 0.85, min(base_cruise, speed))
         return wheel, speed
+
+    def _enter_stuck_recovery(self, rival: RivalObservation) -> None:
+        """Enter asymmetric STUCK_RECOVERY with randomized backoff to break symmetrical 2-car deadlocks."""
+        self._mode = "STUCK_RECOVERY"
+        self._stuck_timer_s = 0.0
+        self._stuck_ref_dist_m = None
+        self._recovery_timer_s = 0.0
+        # Randomized backoff duration (0.38..0.82 s) ensures two locked cars break symmetry immediately!
+        self._recovery_duration_s = self._recovery_rng.uniform(0.38, 0.82)
+        if rival.detected:
+            # Steer away from rival's side when reversing
+            self._recovery_dir = -1 if rival.right_m >= 0.0 else 1
+        else:
+            # Alternate side with slight random flip
+            self._recovery_dir = -self._recovery_dir if self._recovery_rng.random() < 0.75 else self._recovery_dir
+
+    def _update_stuck_detector(
+        self,
+        perception: GatePerceptionState,
+        front_obs: GateObservation | None,
+        dt: float,
+    ) -> bool:
+        """Return True when car is physically blocked/stalled despite commanding forward throttle."""
+        if self._recovery_cooldown_s > 0.0:
+            self._recovery_cooldown_s = max(0.0, self._recovery_cooldown_s - dt)
+            self._stuck_timer_s = 0.0
+            self._stuck_ref_dist_m = None
+            return False
+
+        if self._last_speed <= 18.0:
+            self._stuck_timer_s = max(0.0, self._stuck_timer_s - dt * 1.5)
+            self._stuck_ref_dist_m = None
+            return False
+
+        low_motion = perception.motion_score < self.config.stuck_motion_thresh
+        marker_stalled = False
+        if front_obs is not None:
+            if self._stuck_ref_dist_m is None:
+                self._stuck_ref_dist_m = front_obs.distance_m
+            elif (self._stuck_ref_dist_m - front_obs.distance_m) > 0.035:
+                # Making clear forward progress toward target gate -> reset stuck timer!
+                self._stuck_ref_dist_m = front_obs.distance_m
+                self._stuck_timer_s = 0.0
+                return False
+            else:
+                marker_stalled = True
+
+        # Trigger faster if rival is literally right in front of bumper + stalled!
+        close_rival = perception.rival.detected and perception.rival.distance_m < 0.24 and abs(perception.rival.right_m) < 0.09
+        if low_motion or (marker_stalled and close_rival):
+            self._stuck_timer_s += dt
+        elif marker_stalled and self.config.race_mode:
+            self._stuck_timer_s += dt * 0.65
+        else:
+            self._stuck_timer_s = max(0.0, self._stuck_timer_s - dt)
+
+        req_s = self.config.stuck_detect_s * (0.72 if close_rival else 1.0)
+        return self._stuck_timer_s >= req_s
 
     def _compute_aim_in_car_frame(self, obs: GateObservation) -> tuple[float, float]:
         """Blend smoothly from pre-gate alignment standoff point into gate center for square passage."""
@@ -349,6 +437,58 @@ class GateNavigationController:
         front_obs = target_obs if (target_obs is not None and target_obs.side == "front") else None
         back_obs = target_obs if (target_obs is not None and target_obs.side == "back") else None
         mapped_target: MappedGate | None = snap.gates.get(self._target_gate)
+        rival = perception.rival
+        rival_ahead = (
+            self.config.race_mode
+            and rival.detected
+            and rival.distance_m < 0.52
+            and abs(rival.right_m) < 0.11
+        )
+        if self._recovery_bias_timer_s > 0.0:
+            self._recovery_bias_timer_s = max(0.0, self._recovery_bias_timer_s - dt)
+
+        # 2b. STUCK_RECOVERY state (asymmetric reverse + lateral offset with randomized backoff)
+        if self._mode == "STUCK_RECOVERY":
+            self._recovery_timer_s += dt
+            if self._recovery_timer_s >= self._recovery_duration_s:
+                self._mode = "APPROACH_GATE"
+                self._recovery_cooldown_s = 1.15
+                self._recovery_bias_timer_s = 1.0
+                self._lost_timer_s = 0.0
+            else:
+                # Reverse while swinging nose away from obstacle/rival
+                rev_wheel = 10.0 if self._recovery_dir >= 0 else 90.0
+                cmd = ControlCommand(wheel=rev_wheel, speed=-max(38.0, self.config.reverse_speed_pct))
+                self._last_wheel = cmd.wheel
+                self._last_speed = cmd.speed
+                return GateControlDecision(
+                    command=cmd,
+                    mode="STUCK_RECOVERY",
+                    target_gate=self._target_gate,
+                    gates_passed=self._gates_passed,
+                    just_passed_gate=None,
+                    last_split_time_s=self._split_times[-1] if self._split_times else None,
+                    split_times=tuple(self._split_times),
+                    rival_alert=True,
+                )
+
+        # Check for physical stall / gate-blockage collision during forward modes
+        if self._mode in ("APPROACH_GATE", "COMMIT_PASS") and self._update_stuck_detector(perception, front_obs, dt):
+            self._enter_stuck_recovery(rival)
+            rev_wheel = 10.0 if self._recovery_dir >= 0 else 90.0
+            cmd = ControlCommand(wheel=rev_wheel, speed=-max(38.0, self.config.reverse_speed_pct))
+            self._last_wheel = cmd.wheel
+            self._last_speed = cmd.speed
+            return GateControlDecision(
+                command=cmd,
+                mode="STUCK_RECOVERY",
+                target_gate=self._target_gate,
+                gates_passed=self._gates_passed,
+                just_passed_gate=None,
+                last_split_time_s=self._split_times[-1] if self._split_times else None,
+                split_times=tuple(self._split_times),
+                rival_alert=True,
+            )
 
         # 3. COMMIT_PASS state (short straight push through gate opening after close entry)
         if self._mode == "COMMIT_PASS":
@@ -384,6 +524,7 @@ class GateNavigationController:
                 cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
 
             self._last_wheel = cmd.wheel
+            self._last_speed = cmd.speed
             return GateControlDecision(
                 command=cmd,
                 mode=self._mode,
@@ -517,10 +658,18 @@ class GateNavigationController:
                     split_times=tuple(self._split_times),
                 )
 
-            # Normal forward approach!
+            # Normal forward approach (with proactive lateral overtaking offset if rival blocks gate center!)
             aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
+            if rival_ahead and rival.distance_m <= (front_obs.distance_m + 0.12):
+                # Slip smoothly to the open side of the 21 cm gate opening
+                avoid_sign = -1.0 if rival.right_m >= 0.0 else 1.0
+                aim_right += avoid_sign * self.config.overtake_lateral_offset_m
+            elif self._recovery_bias_timer_s > 0.0:
+                aim_right += (1.0 if self._recovery_dir >= 0 else -1.0) * (self.config.overtake_lateral_offset_m * 0.8)
+
             wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
             self._last_wheel = wheel
+            self._last_speed = speed
             return GateControlDecision(
                 command=ControlCommand(wheel=wheel, speed=speed),
                 mode="APPROACH_GATE",
@@ -529,6 +678,7 @@ class GateNavigationController:
                 just_passed_gate=None,
                 last_split_time_s=self._split_times[-1] if self._split_times else None,
                 split_times=tuple(self._split_times),
+                rival_alert=rival_ahead,
             )
 
         # Target gate front NOT visible in this frame!
@@ -543,6 +693,7 @@ class GateNavigationController:
             self._commit_wheel = WHEEL_CENTER + max(-8.0, min(8.0, self._last_front_right_m * 60.0))
             cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
             self._last_wheel = cmd.wheel
+            self._last_speed = cmd.speed
             return GateControlDecision(
                 command=cmd,
                 mode="COMMIT_PASS",

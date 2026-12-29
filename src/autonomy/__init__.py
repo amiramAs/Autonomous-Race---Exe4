@@ -23,6 +23,7 @@ from src.autonomy.gate_perception import (
     GateObservation,
     GatePerception,
     GatePerceptionState,
+    RivalObservation,
     TrafficLightObservation,
 )
 from src.autonomy.optimize import CandidateScore, evaluate_candidate, optimize_controller
@@ -50,6 +51,7 @@ __all__ = [
     "PerceptionConfig",
     "PurePursuitConfig",
     "PurePursuitController",
+    "RivalObservation",
     "SimBenchmarkResult",
     "TrafficLightObservation",
     "compute_map_position_error_vs_gt",

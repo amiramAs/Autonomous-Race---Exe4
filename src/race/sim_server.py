@@ -1,0 +1,394 @@
+"""Standalone Process #1: Multi-Car 2x2 m Gate-Arena Simulator Server & /race Spectator Dashboard (M10.1).
+
+Exposes completely decoupled per-car endpoints so Car 1 and Car 2 run as independent OS processes
+with zero inter-car communication:
+    GET  /api/car/{1|2}/frame.jpg   -> Raw FPV frame for that car ONLY (+ X-Frame-Id, X-Timestamp headers)
+    POST /api/car/{1|2}/cmd         -> ControlCommand(wheel, speed) for that car ONLY
+    POST /api/car/{1|2}/overlay     -> Optional HUD overlay JPEG uploaded by that car client for /race view
+    GET  /race                      -> Live 3-column Spectator Dashboard (Car 1 | Minimap + Scoreboard | Car 2)
+    GET  /api/race/status           -> Live scoreboard, winner, traffic light, and settings
+    POST /api/race/control          -> Start, pause, reset, new seed, or change floor/difficulty/realism/light
+
+Usage:
+    py -m src.race.sim_server --port 8090 --seed 42 --realism realistic
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel
+
+from src.core.models import ControlCommand
+from src.race.sim_world import TwoCarArenaWorld
+from src.simulator.gate_arena import (
+    SUPPORTED_DIFFICULTIES,
+    SUPPORTED_FLOOR_THEMES,
+    SUPPORTED_REALISM_PROFILES,
+    SUPPORTED_TRAFFIC_LIGHT_MODES,
+    ArenaFloorTheme,
+    GateLayoutDifficulty,
+    RealismProfile,
+    TrafficLightMode,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class CarCmdPayload(BaseModel):
+    wheel: float = 50.0
+    speed: float = 0.0
+
+
+class RaceControlPayload(BaseModel):
+    action: str | None = None  # "start" | "pause" | "reset" | "new_seed" | "export_summary"
+    seed: int | None = None
+    floor_theme: str | None = None
+    difficulty: str | None = None
+    realism_profile: str | None = None
+    traffic_light_mode: str | None = None
+    show_rival_markers: bool | None = None
+
+
+def _encode_jpg(img: np.ndarray, quality: int = 84) -> bytes:
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        raise RuntimeError("Failed to encode JPEG.")
+    return buf.tobytes()
+
+
+class RaceServerEngine:
+    """Thread-safe 25 Hz background runner for TwoCarArenaWorld serving both car clients & spectator UI."""
+
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        difficulty: GateLayoutDifficulty = "standard",
+        floor_theme: ArenaFloorTheme = "lab_tiles",
+        realism_profile: RealismProfile = "realistic",
+        traffic_light_mode: TrafficLightMode = "auto",
+        show_rival_markers: bool = True,
+        fps: float = 25.0,
+        summary_path: str | Path | None = None,
+        auto_start: bool = True,
+    ) -> None:
+        self.world = TwoCarArenaWorld(
+            fps=fps,
+            seed=seed,
+            difficulty=difficulty,
+            floor_theme=floor_theme,
+            realism_profile=realism_profile,
+            traffic_light_mode=traffic_light_mode,
+            show_rival_markers=show_rival_markers,
+        )
+        self.summary_path = Path(summary_path) if summary_path is not None else None
+        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._stop_event = threading.Event()
+        self._running = bool(auto_start)
+        self._worker: threading.Thread | None = None
+
+        self._raw_jpg: dict[int, bytes] = {1: b"", 2: b""}
+        self._ovl_jpg: dict[int, bytes] = {1: b"", 2: b""}
+        self._ovl_ts: dict[int, float] = {1: 0.0, 2: 0.0}
+        self._cmd_ts: dict[int, float] = {1: 0.0, 2: 0.0}
+        self._minimap_jpg: bytes = b""
+        self._seq: int = 0
+        self._summary_saved = False
+
+        # Render initial start-grid frames immediately
+        self._render_all_locked()
+
+    def _render_all_locked(self) -> None:
+        for cid in (1, 2):
+            self._raw_jpg[cid] = _encode_jpg(self.world.render_car_fpv(cid), quality=86)
+        self._minimap_jpg = _encode_jpg(self.world.render_shared_minimap(size=420), quality=84)
+        self._seq += 1
+
+    def start_loop(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker = threading.Thread(target=self._loop, name="race-sim-server", daemon=True)
+        self._worker.start()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=2.0)
+        if self.summary_path is not None:
+            with self._lock:
+                self.world.export_summary(self.summary_path)
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            with self._lock:
+                if self._running:
+                    # Dead-man timeout: if a car client stops sending commands (>1.2s), zero its command
+                    now = time.monotonic()
+                    for cid in (1, 2):
+                        if self._cmd_ts[cid] > 0.0 and (now - self._cmd_ts[cid]) > 1.2:
+                            self.world.set_car_command(cid, ControlCommand.stop())
+                    self.world.step()
+                    self._render_all_locked()
+                    if self.summary_path is not None and self.world.winner_car_id is not None and not self._summary_saved:
+                        self.world.export_summary(self.summary_path)
+                        self._summary_saved = True
+            with self._cond:
+                self._cond.notify_all()
+            sleep_s = self.world.dt - (time.perf_counter() - t0)
+            if sleep_s > 0.0:
+                self._stop_event.wait(timeout=sleep_s)
+
+    def get_car_frame(self, car_id: int) -> tuple[bytes, int, float, float]:
+        if car_id not in (1, 2):
+            raise KeyError(f"Unknown car_id {car_id}")
+        with self._lock:
+            return self._raw_jpg[car_id], self.world.frame_id, self.world.elapsed_time, self.world.fps
+
+    def submit_car_cmd(self, car_id: int, wheel: float, speed: float) -> dict[str, Any]:
+        if car_id not in (1, 2):
+            raise KeyError(f"Unknown car_id {car_id}")
+        cmd = ControlCommand(wheel=wheel, speed=speed)
+        with self._lock:
+            self.world.set_car_command(car_id, cmd)
+            self._cmd_ts[car_id] = time.monotonic()
+            return {"ok": True, "car_id": car_id, "wheel": cmd.wheel, "speed": cmd.speed}
+
+    def upload_car_overlay(self, car_id: int, jpeg_bytes: bytes) -> None:
+        if car_id not in (1, 2):
+            raise KeyError(f"Unknown car_id {car_id}")
+        with self._lock:
+            self._ovl_jpg[car_id] = jpeg_bytes
+            self._ovl_ts[car_id] = time.monotonic()
+
+    def get_spectator_car_jpg(self, car_id: int) -> bytes:
+        with self._lock:
+            now = time.monotonic()
+            if self._ovl_jpg[car_id] and (now - self._ovl_ts[car_id]) < 2.0:
+                return self._ovl_jpg[car_id]
+            return self._raw_jpg[car_id]
+
+    def get_minimap_jpg(self) -> bytes:
+        with self._lock:
+            return self._minimap_jpg
+
+    def wait_next_seq(self, last_seq: int, timeout: float = 0.25) -> int:
+        with self._cond:
+            if self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            return self._seq
+
+    def get_status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            summary = self.world.get_summary_dict()
+            summary["running"] = self._running
+            for cid in (1, 2):
+                summary["cars"][str(cid)]["client_connected"] = (
+                    self._cmd_ts[cid] > 0.0 and (now - self._cmd_ts[cid]) < 2.0
+                )
+            return summary
+
+    def apply_control(self, payload: RaceControlPayload) -> dict[str, Any]:
+        with self._lock:
+            if payload.floor_theme is not None:
+                if payload.floor_theme not in SUPPORTED_FLOOR_THEMES:
+                    raise ValueError(f"Unsupported floor_theme={payload.floor_theme!r}")
+                self.world.set_floor_theme(payload.floor_theme)  # type: ignore[arg-type]
+            if payload.realism_profile is not None:
+                if payload.realism_profile not in SUPPORTED_REALISM_PROFILES:
+                    raise ValueError(f"Unsupported realism_profile={payload.realism_profile!r}")
+                self.world.set_realism_profile(payload.realism_profile)  # type: ignore[arg-type]
+            if payload.traffic_light_mode is not None:
+                if payload.traffic_light_mode not in SUPPORTED_TRAFFIC_LIGHT_MODES:
+                    raise ValueError(f"Unsupported traffic_light_mode={payload.traffic_light_mode!r}")
+                self.world.set_traffic_light_mode(payload.traffic_light_mode)  # type: ignore[arg-type]
+            if payload.show_rival_markers is not None:
+                self.world.show_rival_markers = bool(payload.show_rival_markers)
+            if payload.difficulty is not None:
+                if payload.difficulty not in SUPPORTED_DIFFICULTIES:
+                    raise ValueError(f"Unsupported difficulty={payload.difficulty!r}")
+                self.world.regenerate_layout(difficulty=payload.difficulty)  # type: ignore[arg-type]
+                self._summary_saved = False
+            if payload.seed is not None:
+                self.world.regenerate_layout(seed=int(payload.seed))
+                self._summary_saved = False
+
+            act = (payload.action or "").strip().lower()
+            if act == "start":
+                self._running = True
+            elif act == "pause":
+                self._running = False
+            elif act == "reset":
+                self.world.reset()
+                self._summary_saved = False
+            elif act == "new_seed":
+                self.world.regenerate_layout(seed=self.world.seed + 1)
+                self._summary_saved = False
+            elif act == "export_summary" and self.summary_path is not None:
+                self.world.export_summary(self.summary_path)
+
+            self._render_all_locked()
+        with self._cond:
+            self._cond.notify_all()
+        return self.get_status()
+
+
+def create_race_app(engine: RaceServerEngine | None = None) -> FastAPI:
+    eng = engine or RaceServerEngine()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        eng.start_loop()
+        try:
+            yield
+        finally:
+            eng.shutdown()
+
+    app = FastAPI(title="Autonomous Race — 2-Car Gate Competition Server", version="2.0.0", lifespan=lifespan)
+    app.state.engine = eng
+
+    @app.get("/")
+    @app.get("/race")
+    async def race_dashboard() -> FileResponse:
+        return FileResponse(STATIC_DIR / "race.html")
+
+    @app.get("/api/race/status")
+    async def race_status() -> dict[str, Any]:
+        return eng.get_status()
+
+    @app.post("/api/race/control")
+    async def race_control(payload: RaceControlPayload) -> dict[str, Any]:
+        try:
+            return eng.apply_control(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/car/{car_id}/frame.jpg")
+    async def car_frame(car_id: int) -> Response:
+        try:
+            jpg, fid, ts, fps_v = eng.get_car_frame(car_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=jpg,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Frame-Id": str(fid),
+                "X-Timestamp": f"{ts:.4f}",
+                "X-Fps": f"{fps_v:.2f}",
+            },
+        )
+
+    @app.post("/api/car/{car_id}/cmd")
+    async def car_cmd(car_id: int, payload: CarCmdPayload) -> dict[str, Any]:
+        try:
+            return eng.submit_car_cmd(car_id, payload.wheel, payload.speed)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/car/{car_id}/overlay")
+    async def car_overlay(car_id: int, request: Request) -> dict[str, bool]:
+        body = await request.body()
+        if not body:
+            raise HTTPException(status_code=400, detail="Empty overlay JPEG payload.")
+        try:
+            eng.upload_car_overlay(car_id, body)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.get("/stream/car/{car_id}.mjpg")
+    async def stream_car(car_id: int, request: Request) -> StreamingResponse:
+        if car_id not in (1, 2):
+            raise HTTPException(status_code=404, detail="car_id must be 1 or 2")
+
+        async def _gen():
+            last_seq = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                last_seq = await asyncio.to_thread(eng.wait_next_seq, last_seq, 0.2)
+                jpg = eng.get_spectator_car_jpg(car_id)
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    + jpg
+                    + b"\r\n"
+                )
+
+        return StreamingResponse(
+            _gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/stream/minimap.mjpg")
+    async def stream_minimap(request: Request) -> StreamingResponse:
+        async def _gen():
+            last_seq = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                last_seq = await asyncio.to_thread(eng.wait_next_seq, last_seq, 0.2)
+                jpg = eng.get_minimap_jpg()
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    + jpg
+                    + b"\r\n"
+                )
+
+        return StreamingResponse(
+            _gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Standalone 2-Car Gate-Arena Simulator Server (Process #1).")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--difficulty", choices=SUPPORTED_DIFFICULTIES, default="standard")
+    parser.add_argument("--floor", choices=SUPPORTED_FLOOR_THEMES, default="lab_tiles")
+    parser.add_argument("--realism", choices=SUPPORTED_REALISM_PROFILES, default="realistic")
+    parser.add_argument("--light", choices=SUPPORTED_TRAFFIC_LIGHT_MODES, default="auto")
+    parser.add_argument("--no-rival-markers", action="store_true", help="Disable ArUco #70/#71 on cars to test pure visual detection.")
+    parser.add_argument("--summary-out", default="recordings/latest_race_summary.json")
+    args = parser.parse_args()
+
+    engine = RaceServerEngine(
+        seed=args.seed,
+        difficulty=args.difficulty,
+        floor_theme=args.floor,
+        realism_profile=args.realism,
+        traffic_light_mode=args.light,
+        show_rival_markers=not args.no_rival_markers,
+        summary_path=args.summary_out,
+    )
+    app = create_race_app(engine)
+    print(f"[SimServer] 2-Car Gate Competition Server running at http://{args.host}:{args.port}/race")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

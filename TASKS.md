@@ -108,13 +108,13 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 ### Phase 2B — Two-Car Head-to-Head Competition
 
 #### M10 — Multi-Process 2-Car Simulator Architecture
-- [ ] **10.1** Standalone simulator server process: manages 2 independent cars in the shared `2×2 m` gate arena (car-to-car & car-to-gate collision physics, independent per-car FPV cameras rendering the rival car in view, shared race timer & gate scoreboard).
-- [ ] **10.2** Decoupled autonomous car client processes: run 2 completely separate autonomous processes on the same machine connecting only to their own FPV stream and command endpoint (zero inter-car communication).
+- [x] **10.1** Standalone simulator server process (`src/race/sim_world.py`, `src/race/sim_server.py`, `src/race/static/race.html`): manages 2 independent cars in the shared `2×2 m` gate arena (rigid car-to-car & wall/prop collision physics, realistic 3D mini-SUV + black FPV roof camera pod + antenna rendering, independent per-car FPV endpoints, live `/race` 3-column spectator dashboard, shared race timer, scoreboard & `race_summary.json`).
+- [x] **10.2** Decoupled autonomous car client processes (`src/race/car_client.py`, `src/race/launch.py`): run 2 completely separate autonomous OS processes on the same machine connecting only to their own FPV stream and command endpoint (zero inter-car communication), with per-car independent recording (`original.mp4`, `overlay.mp4`, `commands.csv`, `gates_map.csv`) and 1-command 3-process launcher.
 
 #### M11 — Gate-Blockage Recovery & Physical 2-Car Networking
-- [ ] **11.1** Collision & gate-blockage recovery: stuck detection (frame motion / marker-growth stagnation under throttle) + asymmetric `RECOVERY` maneuver (reverse with lateral offset + randomized backoff to avoid symmetrical deadlocks; optional rival-car visual detection).
-- [ ] **11.2** Dual physical car execution setup: support running 2 real RC cars on separate WiFi APs (both at `172.16.11.1`) via either 2 PCs or a low-latency Android USB pass-through relay (`adb forward` for RTSP + UDP without IP subnet conflicts).
-- [ ] **11.3** Phase 2B verification & live competition demo: automated 2-car collision/deadlock scenarios in the multi-process simulator + live 2-car physical race.
+- [x] **11.1** Collision & gate-blockage recovery (`src/autonomy/gate_perception.py`, `src/autonomy/gate_controller.py`, `src/telemetry/gate_overlay.py`): hybrid rival detection (bonus ArUco `#70/#71` + markerless dark-pod & colored-SUV visual detector), proactive lateral overtaking bias inside the `21 cm` gate opening, and frame-motion + marker-stagnation stuck detection triggering asymmetric `STUCK_RECOVERY` with randomized backoff (`0.38–0.82 s`).
+- [x] **11.2** Dual physical car execution setup (`src/race/car_client.py`, `tools/android_car_relay.py`, `tools/start_android_relay.ps1`): supports running 2 real RC cars on separate WiFi APs (both at `172.16.11.1`) via either 2 PCs (`--car-ip`/`--rtsp-url`/`--udp-port`) or the zero-dependency Android Termux USB pass-through relay (`adb forward` for RTSP + UDP without IP subnet conflicts).
+- [ ] **11.3** Phase 2B verification & live competition demo: automated 2-car collision, hybrid rival detection, deadlock-breaking & full 2-car race tests passing (`tests/test_race_competition.py`) + live physical 2-car race demo (pending physical gates & 2nd car).
 
 ---
 
