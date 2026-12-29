@@ -344,6 +344,9 @@ class GateOverlayRenderer:
         # Compute auto-fitted bounding box centered on discovered gates + car pose (min span 1.8 m)
         xs = [map_snap.car_x, 0.0] + [g.x_m for g in map_snap.gates.values()]
         ys = [map_snap.car_y, 0.0] + [g.y_m for g in map_snap.gates.values()]
+        if map_snap.rival is not None and math.hypot(map_snap.rival.x_m - map_snap.car_x, map_snap.rival.y_m - map_snap.car_y) < 2.2:
+            xs.append(map_snap.rival.x_m)
+            ys.append(map_snap.rival.y_m)
         min_x, max_x = min(xs), max(xs)
         min_y, max_y = min(ys), max(ys)
         cx_w = 0.5 * (min_x + max_x)
@@ -419,6 +422,32 @@ class GateOverlayRenderer:
             nose = _w2m(map_snap.car_x + 0.11 * math.cos(ch), map_snap.car_y + 0.11 * math.sin(ch))
             cv2.circle(canvas, (car_u, car_v), max(3, int(round(3.5 * scale))), (45, 145, 255), -1, cv2.LINE_AA)
             cv2.line(canvas, (car_u, car_v), nose, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Estimated rival car marker on the 2D minimap when seen (with brief fade-out memory)
+        if map_snap.rival is not None:
+            rv = map_snap.rival
+            ru, rv_px = _w2m(rv.x_m, rv.y_m)
+            fade = 1.0 if rv.live else max(0.30, 1.0 - (rv.age_s / 1.2))
+            ring_r = max(5, int(round((6.5 if rv.live else 8.0) * scale)))
+            dot_r = max(3, int(round(3.5 * scale)))
+            rival_col = (
+                int(round(45 * fade)),
+                int(round(90 * fade)),
+                int(round(255 * fade)),
+            )
+            ring_col = (
+                int(round(65 * fade)),
+                int(round(145 * fade)),
+                int(round(255 * fade)),
+            )
+            if rv.live:
+                # Subtle line-of-sight ray from our car to the spotted rival
+                cv2.line(canvas, (car_u, car_v), (ru, rv_px), (65, 95, 175), 1, cv2.LINE_AA)
+            cv2.circle(canvas, (ru, rv_px), ring_r, ring_col, 1, cv2.LINE_AA)
+            cv2.circle(canvas, (ru, rv_px), dot_r, rival_col, -1, cv2.LINE_AA)
+            cv2.circle(canvas, (ru, rv_px), dot_r, (240, 245, 255), 1, cv2.LINE_AA)
+            r_tag = "R" if rv.live else "R?"
+            cv2.putText(canvas, r_tag, (ru + dot_r + 2, rv_px + 3), font, 0.30 * scale, (140, 190, 255), 1, cv2.LINE_AA)
 
     def render(
         self,

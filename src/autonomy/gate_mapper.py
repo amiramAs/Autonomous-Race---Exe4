@@ -61,14 +61,29 @@ class MappedGate:
 
 
 @dataclass(frozen=True)
+class MappedRival:
+    """Estimated 2D position of a detected rival car in the ego-start map frame."""
+
+    x_m: float
+    y_m: float
+    last_seen_time: float
+    age_s: float
+    live: bool
+    source: str = "visual"
+    marker_id: int | None = None
+    confidence: float = 0.0
+
+
+@dataclass(frozen=True)
 class MapSnapshot:
-    """Immutable snapshot of current car localization, trajectory, and discovered gates for control & HUD."""
+    """Immutable snapshot of current car localization, trajectory, discovered gates, and rival estimate."""
 
     car_x: float
     car_y: float
     car_heading: float
     gates: dict[int, MappedGate]
     trail_xy: tuple[tuple[float, float], ...]
+    rival: MappedRival | None = None
 
 
 class GateArenaMapper:
@@ -94,6 +109,14 @@ class GateArenaMapper:
         self._gates: dict[int, MappedGate] = {}
         self._trail: deque[tuple[float, float]] = deque(maxlen=self.max_trail_points)
         self._start_timestamp: float | None = None
+        self._last_rel_time: float = 0.0
+        self._rival_x: float | None = None
+        self._rival_y: float | None = None
+        self._rival_last_seen_t: float | None = None
+        self._rival_live: bool = False
+        self._rival_source: str = "none"
+        self._rival_marker_id: int | None = None
+        self._rival_conf: float = 0.0
         self.reset()
 
     def reset(self) -> None:
@@ -109,6 +132,14 @@ class GateArenaMapper:
         self._trail.clear()
         self._trail.append((0.0, 0.0))
         self._start_timestamp = None
+        self._last_rel_time = 0.0
+        self._rival_x = None
+        self._rival_y = None
+        self._rival_last_seen_t = None
+        self._rival_live = False
+        self._rival_source = "none"
+        self._rival_marker_id = None
+        self._rival_conf = 0.0
 
     def set_delay_steps(self, steps: int) -> None:
         target = max(0, int(steps))
@@ -173,6 +204,7 @@ class GateArenaMapper:
         if self._start_timestamp is None:
             self._start_timestamp = perception.timestamp
         rel_time = max(0.0, perception.timestamp - self._start_timestamp)
+        self._last_rel_time = rel_time
 
         # Phase 1: Correct car pose drift using well-established anchored gates (observations >= 3)
         corr_w_sum = 0.0
@@ -250,6 +282,37 @@ class GateArenaMapper:
                 existing.observations += 1
                 existing.last_updated_time = round(rel_time, 3)
 
+        # Phase 3: Project visually detected rival car into the ego-start 2D map frame
+        rival = perception.rival
+        if rival.detected and 0.04 < rival.distance_m < 2.2:
+            fwd_r = rival.distance_m * math.cos(rival.bearing_rad)
+            right_r = rival.right_m
+            c_h, s_h = math.cos(self.car_heading), math.sin(self.car_heading)
+            rx_w = self.car_x + fwd_r * c_h - right_r * s_h
+            ry_w = self.car_y + fwd_r * s_h + right_r * c_h
+
+            if (
+                self._rival_x is not None
+                and self._rival_y is not None
+                and self._rival_last_seen_t is not None
+                and (rel_time - self._rival_last_seen_t) < 0.50
+                and math.hypot(rx_w - self._rival_x, ry_w - self._rival_y) < 0.45
+            ):
+                # Mild smoothing keeps the live rival marker steady without lagging behind fast passes
+                alpha_r = 0.65
+                self._rival_x = (1.0 - alpha_r) * self._rival_x + alpha_r * rx_w
+                self._rival_y = (1.0 - alpha_r) * self._rival_y + alpha_r * ry_w
+            else:
+                self._rival_x = rx_w
+                self._rival_y = ry_w
+            self._rival_last_seen_t = rel_time
+            self._rival_live = True
+            self._rival_source = rival.source
+            self._rival_marker_id = rival.marker_id
+            self._rival_conf = rival.confidence
+        else:
+            self._rival_live = False
+
         return self.snapshot()
 
     def mark_gate_passed(self, gate_id: int, timestamp: float) -> None:
@@ -281,12 +344,27 @@ class GateArenaMapper:
             )
             for gid, g in self._gates.items()
         }
+        rival_snap: MappedRival | None = None
+        if self._rival_x is not None and self._rival_y is not None and self._rival_last_seen_t is not None:
+            age_s = max(0.0, self._last_rel_time - self._rival_last_seen_t)
+            if age_s <= 1.2:
+                rival_snap = MappedRival(
+                    x_m=self._rival_x,
+                    y_m=self._rival_y,
+                    last_seen_time=round(self._rival_last_seen_t, 3),
+                    age_s=round(age_s, 3),
+                    live=self._rival_live,
+                    source=self._rival_source,
+                    marker_id=self._rival_marker_id,
+                    confidence=self._rival_conf,
+                )
         return MapSnapshot(
             car_x=self.car_x,
             car_y=self.car_y,
             car_heading=self.car_heading,
             gates=gates_copy,
             trail_xy=tuple(self._trail),
+            rival=rival_snap,
         )
 
     def write_csv(self, path: str | Path) -> Path:

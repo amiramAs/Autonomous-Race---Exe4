@@ -66,12 +66,27 @@ def test_hybrid_rival_detection_with_and_without_aruco_stickers(show_markers: bo
 
     img = world.render_car_fpv(1)
     perc = GatePerception(world.spec)
-    state = perc.process(Frame(image=img, frame_id=1, timestamp=0.04), target_gate=1)
+    mapper = GateArenaMapper(physics_config=world._base_phys_cfg, delay_steps=0)
+    frame = Frame(image=img, frame_id=1, timestamp=0.04)
+    state = perc.process(frame, target_gate=1)
+    snap = mapper.update(state)
 
     assert state.is_valid is True
     assert state.rival.detected is True, f"Rival not detected when show_markers={show_markers}"
     assert 0.08 <= state.rival.distance_m <= 0.55
     assert state.rival.bbox_px is not None
+    # Verify rival estimated 2D position is projected onto the SLAM minimap (~0.22 m ahead of Car 1!)
+    assert snap.rival is not None
+    assert snap.rival.live is True
+    assert 0.08 <= snap.rival.x_m <= 0.45
+    assert abs(snap.rival.y_m) <= 0.12
+
+    # Verify GateOverlayRenderer renders the rival marker cleanly on the bottom-right minimap
+    from src.telemetry.gate_overlay import GateOverlayRenderer
+    ovl = GateOverlayRenderer(gate_count=10).render(
+        frame, state, ControlCommand.stop(), map_snapshot=snap, target_gate=1, gates_passed=0
+    )
+    assert ovl.shape == img.shape
 
 
 def test_asymmetric_stuck_recovery_breaks_head_on_gate_jam() -> None:
