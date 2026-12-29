@@ -224,7 +224,12 @@ class AppSessionManager:
         self.project_root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[2]
         self._perception_factory = perception_factory
         self._controller_factory = controller_factory
-        self._real_source_factory = real_source_factory or (lambda cal: RtspVideoSource(rtsp_url=cal.protocol.rtsp_url))
+        self._real_source_factory = real_source_factory or (
+            lambda cal: RtspVideoSource(
+                rtsp_url=cal.protocol.rtsp_url,
+                transport="tcp" if cal.protocol.car_ip in ("127.0.0.1", "localhost") else "udp",
+            )
+        )
         self._real_actuator_factory = real_actuator_factory or (
             lambda cal, dry_run: WifiCarActuator(cal.protocol, dry_run=dry_run)
         )
