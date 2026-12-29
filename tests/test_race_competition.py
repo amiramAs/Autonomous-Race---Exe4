@@ -146,6 +146,8 @@ def test_full_two_car_head_to_head_race_completes_and_exports_summary(tmp_path: 
         ),
     }
 
+    rev_frames = {1: 0, 2: 0}
+    fwd_frames = {1: 0, 2: 0}
     for _ in range(1100):  # Up to 44 seconds
         for cid in (1, 2):
             img = world.render_car_fpv(cid)
@@ -153,6 +155,10 @@ def test_full_two_car_head_to_head_race_completes_and_exports_summary(tmp_path: 
             ps = percs[cid].process(frame, target_gate=ctrls[cid]._target_gate)
             mappers[cid].update(ps)
             dec = ctrls[cid].compute(ps, mappers[cid], world.dt)
+            if dec.command.speed < -1.0:
+                rev_frames[cid] += 1
+            elif dec.command.speed > 1.0:
+                fwd_frames[cid] += 1
             world.set_car_command(cid, dec.command)
             ctrls[cid].notify_executed_command(dec.command, world.dt)
             mappers[cid].predict_odometry(dec.command, world.dt)
@@ -167,7 +173,11 @@ def test_full_two_car_head_to_head_race_completes_and_exports_summary(tmp_path: 
     gt2 = world.get_car_ground_truth(2)
     assert gt1.false_start is False and gt2.false_start is False
     assert max(gt1.gates_passed, gt2.gates_passed) == 10
-    assert min(gt1.gates_passed, gt2.gates_passed) >= 5
+    assert min(gt1.gates_passed, gt2.gates_passed) >= 8
+    # Continuous forward driving rule: reverse must stay rare (<5% of driving frames) in normal 2-car races
+    for cid in (1, 2):
+        rev_ratio = rev_frames[cid] / max(1, fwd_frames[cid] + rev_frames[cid])
+        assert rev_ratio < 0.05, f"Car {cid} reversed too much: {rev_ratio:.1%}"
 
     summary_file = world.export_summary(tmp_path / "race_summary.json")
     assert summary_file.exists()
