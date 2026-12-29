@@ -281,7 +281,8 @@
       function renderStatus(st) {
         const tl = (st.traffic_light_state || "red").toLowerCase();
         const tlPill = $("tlPill");
-        tlPill.textContent = `LIGHT: ${tl.toUpperCase()}`;
+        const tlHint = tl === "green" ? "GO!" : "HOLD...";
+        tlPill.textContent = `LIGHT: ${tl.toUpperCase()} (${tlHint})`;
         tlPill.className = `pill ${tl}`;
 
         $("timePill").textContent = `${Number(st.elapsed_time || 0).toFixed(1)}s`;
@@ -328,6 +329,20 @@
       $("selDiff").addEventListener("change", (e) => sendControl({ difficulty: e.target.value }));
       $("selRealism").addEventListener("change", (e) => sendControl({ realism_profile: e.target.value }));
       $("chkMarkers").addEventListener("change", (e) => sendControl({ show_rival_markers: e.target.checked }));
+
+      // Auto-reconnect MJPEG streams if a browser tab drops a connection
+      for (const [imgId, path] of [
+        ["imgCar1", "/stream/car/1.mjpg"],
+        ["imgCar2", "/stream/car/2.mjpg"],
+        ["imgMini", "/stream/minimap.mjpg"],
+      ]) {
+        const el = $(imgId);
+        el.addEventListener("error", () => {
+          setTimeout(() => {
+            el.src = `${path}?t=${Date.now()}`;
+          }, 800);
+        });
+      }
 
       async function poll() {
         try {

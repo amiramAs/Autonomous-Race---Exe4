@@ -19,11 +19,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime
+import http.client
 import json
 from pathlib import Path
 import time
-import urllib.error
-import urllib.request
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -41,23 +41,44 @@ from src.telemetry.recorder import RaceRecorder
 
 
 class SimServerCarLink:
-    """HTTP link connecting one autonomous car process exclusively to its own car_id on sim_server."""
+    """Persistent keep-alive HTTP link connecting one car process exclusively to its own car_id on sim_server."""
 
     def __init__(self, server_url: str, car_id: int, *, timeout_s: float = 1.5) -> None:
-        self.base = server_url.rstrip("/")
+        parsed = urlparse(server_url)
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self.car_id = int(car_id)
         self.timeout_s = float(timeout_s)
+        self._conn: http.client.HTTPConnection | None = None
         self._last_frame_id = -1
 
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
     def read_frame(self) -> Frame | None:
-        url = f"{self.base}/api/car/{self.car_id}/frame.jpg"
+        path = f"/api/car/{self.car_id}/frame.jpg"
         try:
-            with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
-                data = resp.read()
-                fid = int(resp.headers.get("X-Frame-Id", "0"))
-                ts = float(resp.headers.get("X-Timestamp", str(time.perf_counter())))
-                fps = float(resp.headers.get("X-Fps", "25.0"))
-        except (urllib.error.URLError, TimeoutError, OSError):
+            conn = self._get_conn()
+            conn.request("GET", path, headers={"Connection": "keep-alive"})
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status != 200 or not data:
+                return None
+            fid = int(resp.getheader("X-Frame-Id", "0"))
+            ts = float(resp.getheader("X-Timestamp", str(time.perf_counter())))
+            fps = float(resp.getheader("X-Fps", "25.0"))
+        except Exception:
+            self._reset_conn()
             return None
 
         arr = np.frombuffer(data, dtype=np.uint8)
@@ -68,26 +89,38 @@ class SimServerCarLink:
         return Frame(image=img, frame_id=fid, timestamp=ts, fps=fps)
 
     def send_command(self, cmd: ControlCommand) -> None:
-        url = f"{self.base}/api/car/{self.car_id}/cmd"
+        path = f"/api/car/{self.car_id}/cmd"
         body = json.dumps({"wheel": cmd.wheel, "speed": cmd.speed}).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s):
-                pass
-        except (urllib.error.URLError, TimeoutError, OSError):
-            pass
+            conn = self._get_conn()
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+        except Exception:
+            self._reset_conn()
 
     def upload_overlay(self, img: np.ndarray) -> None:
         ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
         if not ok:
             return
-        url = f"{self.base}/api/car/{self.car_id}/overlay"
-        req = urllib.request.Request(url, data=buf.tobytes(), headers={"Content-Type": "image/jpeg"}, method="POST")
+        path = f"/api/car/{self.car_id}/overlay"
         try:
-            with urllib.request.urlopen(req, timeout=0.6):
-                pass
-        except (urllib.error.URLError, TimeoutError, OSError):
-            pass
+            conn = self._get_conn()
+            conn.request(
+                "POST",
+                path,
+                body=buf.tobytes(),
+                headers={"Content-Type": "image/jpeg", "Connection": "keep-alive"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+        except Exception:
+            self._reset_conn()
 
 
 def run_sim_car_client(
@@ -120,7 +153,7 @@ def run_sim_car_client(
         recorder.open()
         recorder.set_gates_mapper(mapper)
 
-    print(f"[Car {car_id}] Connected to {server_url} (race_mode={race_mode}, speed={cruise_speed_pct:.0f}%)")
+    print(f"[Car {car_id}] Connected to {server_url} (race_mode={race_mode}, speed={cruise_speed_pct:.0f}%)", flush=True)
     t_start = time.perf_counter()
     last_fid = -1
     last_ts: float | None = None
