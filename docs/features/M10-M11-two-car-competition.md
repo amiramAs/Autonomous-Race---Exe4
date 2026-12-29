@@ -7,7 +7,7 @@
   - `sim_server.py`: FastAPI server (`port 8090`) exposing `/api/car/{id}/frame.jpg`, `/api/car/{id}/cmd`, `/api/car/{id}/overlay` (optional client HUD feedback for spectator view), `/api/race/status`, `/race` live spectator dashboard, and `/stream/car/{1|2}.mjpg` + `/stream/minimap.mjpg`.
   - `car_client.py`: completely independent autonomous car process supporting `--source sim` (connecting ONLY to its own car endpoint) and `--source real` (`--car-ip`, `--rtsp-url`, `--udp-port`, `--car-config`), `--race-mode`, `--speed-pct`, `--record`.
   - `GatePerception`: adds `RivalObservation` (ArUco `#70/#71` bonus + markerless visual detection of black roof camera pod + colored car body in lower-center corridor) and optical-flow motion score.
-  - `GateNavigationController`: `--race-mode` adds competitive speed, proactive lateral offset inside the 21 cm gate opening when rival blocks center, and `STUCK_RECOVERY` (optical-flow / marker-stagnation trigger -> asymmetric reverse + lateral offset + randomized backoff `0.35-0.85 s`).
+  - `GateNavigationController`: `--race-mode` adds competitive speed, proactive lateral offset inside the 17 cm gate opening when rival blocks center, and `STUCK_RECOVERY` (optical-flow / marker-stagnation trigger -> asymmetric reverse + lateral offset + randomized backoff `0.35-0.85 s`).
   - `tools/android_car_relay.py`: zero-dependency Python relay for Android Termux + `adb forward` forwarding Car #2 RTSP & UDP over USB to `127.0.0.1` without `172.16.11.1` subnet conflict.
 - **Files**:
   - `src/simulator/gate_renderer.py` (realistic 3D mini-SUV + black FPV roof pod + lens barrel + curved antenna + shadow + optional `#70/#71`)
@@ -30,7 +30,7 @@
 ## 2. Result & Verification
 - **Built**:
   - `src/simulator/gate_renderer.py`: upgraded `RivalCarVisual` 3D model from real car photos (yellow/red mini-SUV hull & cabin, tinted windows, headlights/taillights, 4 tires, matte-black FPV roof camera pod, protruding lens barrel, curved wire antenna, floor shadow, and optional `#70/#71` pod tags).
-  - `src/autonomy/gate_perception.py`, `gate_controller.py`, `src/telemetry/gate_overlay.py`: hybrid rival detection (ArUco `#70/#71` + markerless dark-pod/colored-SUV visual detector), optical-flow/stagnation stuck detector, `--race-mode` competitive cruise speed + lateral overtaking inside the `21 cm` gate opening + asymmetric `STUCK_RECOVERY` with randomized backoff (`0.38–0.82 s`), and `RIVAL` / `STUCK_RECOVERY` HUD badges.
+  - `src/autonomy/gate_perception.py`, `gate_controller.py`, `src/telemetry/gate_overlay.py`: hybrid rival detection (ArUco `#70/#71` + markerless dark-pod/colored-SUV visual detector), optical-flow/stagnation stuck detector, `--race-mode` competitive cruise speed + lateral overtaking inside the `17 cm` gate opening + asymmetric `STUCK_RECOVERY` with randomized backoff (`0.38–0.82 s`), and `RIVAL` / `STUCK_RECOVERY` HUD badges.
   - `src/race/`: `TwoCarArenaWorld` (`sim_world.py`), standalone FastAPI `sim_server.py` + live 3-column `/race` spectator dashboard (`static/race.html`), decoupled `car_client.py` (`--source sim` & `--source real` with per-car recording), and 1-click 3-process OS `launch.py`.
   - `tools/android_car_relay.py` & `tools/start_android_relay.ps1`: zero-dependency Android Termux + `adb forward` RTSP/UDP USB pass-through relay for running 2 physical `172.16.11.1` cars from 1 PC.
 - **Tests**:

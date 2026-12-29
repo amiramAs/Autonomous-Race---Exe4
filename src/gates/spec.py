@@ -47,8 +47,8 @@ DEFAULT_GATE_SPEC_PATH = Path("configs/gate_spec.yaml")
 class GateGeometry:
     """Physical 1:1 dimensions of a single cardboard/foamboard slot-fit racing gate."""
 
-    inner_width_mm: float = 210.0
-    inner_height_mm: float = 145.0
+    inner_width_mm: float = 170.0
+    inner_height_mm: float = 100.0
     pillar_width_mm: float = 34.0
     lintel_height_mm: float = 38.0
     chamfer_mm: float = 24.0
@@ -336,8 +336,8 @@ def load_gate_spec(path: str | Path = DEFAULT_GATE_SPEC_PATH) -> GateArenaSpec:
     special = data.get("special_gates", {})
 
     geometry = GateGeometry(
-        inner_width_mm=float(geom_raw.get("inner_width_mm", 210.0)),
-        inner_height_mm=float(geom_raw.get("inner_height_mm", 145.0)),
+        inner_width_mm=float(geom_raw.get("inner_width_mm", 170.0)),
+        inner_height_mm=float(geom_raw.get("inner_height_mm", 100.0)),
         pillar_width_mm=float(geom_raw.get("pillar_width_mm", 34.0)),
         lintel_height_mm=float(geom_raw.get("lintel_height_mm", 38.0)),
         chamfer_mm=float(geom_raw.get("chamfer_mm", 24.0)),

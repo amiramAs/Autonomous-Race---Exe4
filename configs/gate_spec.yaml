@@ -13,10 +13,10 @@ arena:
 
 geometry:
   # All gate arch dimensions fit 1:1 on a single A4 Landscape page (297 x 210 mm)
-  # Total outer width  = 210 + 2 * 34 = 278 mm (9.5 mm margin per side)
-  # Total outer height = 145 + 38     = 183 mm (13.5 mm margin top/bottom)
-  inner_width_mm: 210.0
-  inner_height_mm: 145.0
+  # Total outer width  = 170 + 2 * 34 = 238 mm (29.5 mm margin per side)
+  # Total outer height = 100 + 38     = 138 mm (generous margin for compact stable gates)
+  inner_width_mm: 170.0
+  inner_height_mm: 100.0
   pillar_width_mm: 34.0
   lintel_height_mm: 38.0
   chamfer_mm: 24.0

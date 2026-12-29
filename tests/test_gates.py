@@ -34,8 +34,8 @@ def test_default_gate_spec_yaml_loads_and_fits_a4_landscape() -> None:
     # Physical gate outer silhouette must fit comfortably inside A4 Landscape (297 x 210 mm)
     assert spec.geometry.outer_width_mm <= A4_LANDSCAPE_MM[0] - 10.0
     assert spec.geometry.outer_height_mm <= A4_LANDSCAPE_MM[1] - 15.0
-    assert 200.0 <= spec.geometry.inner_width_mm <= 240.0
-    assert 140.0 <= spec.geometry.inner_height_mm <= 165.0
+    assert 160.0 <= spec.geometry.inner_width_mm <= 220.0
+    assert 95.0 <= spec.geometry.inner_height_mm <= 150.0
 
 
 def test_all_50_gate_markers_unique_and_3d_corners_accurate() -> None:

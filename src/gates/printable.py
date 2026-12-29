@@ -208,15 +208,16 @@ def render_gate_cutout_sheet(spec: GateArenaSpec, dpi: int = 300) -> np.ndarray:
     cut_thick = max(2, int(round(dpi / 110.0)))
     dash_px = max(4, mm_to_px(2.2, dpi))
 
-    # Center the gate arch horizontally on A4 landscape; place bottom edge near y = 197 mm
+    # Center the gate arch horizontally on A4 landscape; place bottom edge near y = 196 mm
     cx_mm = 0.5 * page_w_mm
-    bottom_y_mm = page_h_mm - 12.0
+    bottom_y_mm = page_h_mm - 14.0
     top_y_mm = bottom_y_mm - g.outer_height_mm
     left_x_mm = cx_mm - 0.5 * g.outer_width_mm
     right_x_mm = cx_mm + 0.5 * g.outer_width_mm
     inner_left_mm = cx_mm - 0.5 * g.inner_width_mm
     inner_right_mm = cx_mm + 0.5 * g.inner_width_mm
     inner_top_y_mm = bottom_y_mm - g.inner_height_mm
+    notes_above_arch = top_y_mm >= 46.0
 
     def pt(x_mm: float, y_mm: float) -> tuple[int, int]:
         return (mm_to_px(x_mm, dpi), mm_to_px(y_mm, dpi))
@@ -303,9 +304,9 @@ def render_gate_cutout_sheet(spec: GateArenaSpec, dpi: int = 300) -> np.ndarray:
         )
 
     # Two interlocking slot-fit stabilizer base feet inside the arch opening (zero wasted paper!)
-    foot_y_top_mm = inner_top_y_mm + 52.0
+    foot_y_top_mm = (inner_top_y_mm + 16.0) if notes_above_arch else (inner_top_y_mm + 52.0)
     foot_y_bot_mm = foot_y_top_mm + g.foot_height_mm
-    foot_gap_mm = 18.0
+    foot_gap_mm = min(18.0, max(8.0, g.inner_width_mm - 2.0 * g.foot_width_mm - 16.0))
     for idx, f_sign in enumerate((-1.0, 1.0), start=1):
         fcx_mm = cx_mm + f_sign * (0.5 * g.foot_width_mm + 0.5 * foot_gap_mm)
         fx1_mm = fcx_mm - 0.5 * g.foot_width_mm
@@ -340,14 +341,25 @@ def render_gate_cutout_sheet(spec: GateArenaSpec, dpi: int = 300) -> np.ndarray:
             cv2.LINE_AA,
         )
 
-    # Title & specs inside the upper empty arch window
-    info_x_mm = inner_left_mm + 16.0
+    # Title & specs: place cleanly above the arch when vertical margin allows (e.g. compact 170x100 mm gates),
+    # otherwise fall back to the upper arch window for taller gates.
     title_fs = dpi / 420.0
     body_fs = dpi / 600.0
+    if notes_above_arch:
+        info_x_mm = max(14.0, left_x_mm)
+        title_y_mm = 19.0
+        notes_start_y_mm = 26.0
+        line_step_mm = 6.0
+    else:
+        info_x_mm = inner_left_mm + 16.0
+        title_y_mm = inner_top_y_mm + 16.0
+        notes_start_y_mm = inner_top_y_mm + 24.5
+        line_step_mm = 6.5
+
     cv2.putText(
         canvas,
         "1:1 RACING GATE CUTOUT TEMPLATE (CUT 10x)",
-        pt(info_x_mm, inner_top_y_mm + 16.0),
+        pt(info_x_mm, title_y_mm),
         cv2.FONT_HERSHEY_SIMPLEX,
         title_fs,
         (20, 24, 34),
@@ -364,7 +376,7 @@ def render_gate_cutout_sheet(spec: GateArenaSpec, dpi: int = 300) -> np.ndarray:
         cv2.putText(
             canvas,
             line,
-            pt(info_x_mm, inner_top_y_mm + 24.5 + i * 6.5),
+            pt(info_x_mm, notes_start_y_mm + i * line_step_mm),
             cv2.FONT_HERSHEY_SIMPLEX,
             body_fs,
             (55, 60, 70),
@@ -373,7 +385,8 @@ def render_gate_cutout_sheet(spec: GateArenaSpec, dpi: int = 300) -> np.ndarray:
         )
 
     # 100 mm calibration ruler centered below the feet inside the arch opening
-    _draw_calibration_ruler(canvas, cx_mm - 50.0, bottom_y_mm - 16.0, dpi)
+    ruler_y_mm = bottom_y_mm - 18.0 if notes_above_arch else bottom_y_mm - 16.0
+    _draw_calibration_ruler(canvas, cx_mm - 50.0, ruler_y_mm, dpi)
 
     # Top header margin note
     cv2.putText(

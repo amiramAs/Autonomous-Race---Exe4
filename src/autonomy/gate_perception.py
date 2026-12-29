@@ -433,7 +433,7 @@ class GatePerception:
 
         r_gc, t_gc = init_pose
 
-        # Refine with multi-marker solvePnP across the wide 24.4 cm pillar baseline when 2+ markers are visible!
+        # Refine with multi-marker solvePnP across the wide pillar baseline when 2+ markers are visible!
         if len(detections_sorted) >= 2:
             obj_all = np.vstack(
                 [np.asarray(p.corners_3d_local_m(), dtype=np.float64) for p, _ in detections_sorted]

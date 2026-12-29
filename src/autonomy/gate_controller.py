@@ -3,7 +3,7 @@
 Driving philosophy:
   - Strongly biased to drive smoothly FORWARD using live camera ArUco detections.
   - Uses delay-compensated alignment (Smith Predictor) toward a pre-gate standoff point
-    so the car enters straight through each 21 cm opening without clipping pillars.
+    so the car enters straight through each 17 cm opening without clipping pillars.
   - Reverse (`SEARCH_REVERSE`) is strictly reserved for exceptional cases: lost line-of-sight
     for >0.40s, approaching a gate from behind (`side == 'back'`), or an unmakeable close offset.
 """
@@ -51,7 +51,7 @@ class GateControllerConfig:
 
     # Pass confirmation & reverse fallback thresholds
     pass_trigger_fwd_m: float = 0.21        # Front distance where arch entry triggers COMMIT_PASS
-    pass_trigger_lat_m: float = 0.115       # Max lateral offset allowed for clean arch pass
+    pass_trigger_lat_m: float = 0.095       # Max lateral offset allowed for clean arch pass (17 cm opening)
     close_exit_dist_m: float = 0.30         # If closer than this and gate exits FOV -> COMMIT_PASS
     commit_duration_s: float = 0.44         # Straight drive-through duration to clear gate opening
     finish_commit_duration_s: float = 0.85  # Extra follow-through on Gate 10 so car crosses finish plane before braking
@@ -60,13 +60,13 @@ class GateControllerConfig:
     # Pre-gate standoff alignment
     pre_gate_standoff_m: float = 0.22       # Alignment point ahead of gate center for straight entry
     unmakeable_close_m: float = 0.14        # Strictly too close + far off-center to fit -> reverse & re-align
-    unmakeable_lat_m: float = 0.145
+    unmakeable_lat_m: float = 0.125
 
     # Phase 2B competitive 2-car race & stuck-recovery parameters (M11.1)
     race_mode: bool = False                 # Enables competitive speed, lateral overtaking & rival-aware recovery
     car_id: int = 1                         # Used to seed asymmetric random backoff uniquely per car
     race_cruise_speed_pct: float = 52.0     # Higher competitive speed when race_mode=True
-    overtake_lateral_offset_m: float = 0.062  # Safe side-by-side lane inside 21 cm gate opening
+    overtake_lateral_offset_m: float = 0.052  # Safe side-by-side lane inside 17 cm gate opening
     overtake_open_offset_m: float = 0.115   # Wider passing swing in open arena space before gate entry
     stuck_detect_s: float = 0.72            # True physical stall duration under throttle before STUCK_RECOVERY
     stuck_motion_thresh: float = 1.35       # Low frame-motion threshold indicating physical stall

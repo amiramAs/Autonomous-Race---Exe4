@@ -47,6 +47,7 @@ class MappedGate:
     observations: int = 1
     weight_sum: float = 1.0
     passed_time: float | None = None
+    trusted_anchor_obs: int = 0
 
     @property
     def yaw_deg(self) -> float:
@@ -189,12 +190,13 @@ class GateArenaMapper:
 
     @staticmethod
     def _obs_quality_weight(obs: GateObservation) -> float:
-        """Strongly favor close multi-marker observations so nearby views refine earlier far sightings."""
+        """Strongly favor close, straight-on multi-marker observations over far or oblique glimpses."""
         n_m = len(obs.marker_ids)
         base = 4.0 if n_m >= 3 else 2.2 if n_m == 2 else 0.5
         d = max(0.22, obs.distance_m)
         inv_dist3 = 1.0 / (d * d * d)
-        return max(0.04, min(30.0, base * inv_dist3))
+        cos_view = max(0.15, math.cos(min(math.pi * 0.49, abs(obs.rel_gate_yaw_rad))))
+        return max(0.02, min(30.0, base * inv_dist3 * (cos_view * cos_view)))
 
     def update(self, perception: GatePerceptionState) -> MapSnapshot:
         """Fuse all detected gates in `perception`: localize car against anchored gates, then add/refine gates."""
@@ -206,18 +208,19 @@ class GateArenaMapper:
         rel_time = max(0.0, perception.timestamp - self._start_timestamp)
         self._last_rel_time = rel_time
 
-        # Phase 1: Correct car pose drift using well-established anchored gates (observations >= 3)
+        # Phase 1: Correct car pose drift using well-established multi-marker anchored gates
         corr_w_sum = 0.0
         corr_dx = 0.0
         corr_dy = 0.0
         corr_dh_sin = 0.0
         corr_dh_cos = 0.0
+        anchor_ids_used: set[int] = set()
 
         for obs in perception.observations:
             existing = self._gates.get(obs.gate_number)
-            if existing is None or existing.observations < 3 or existing.weight_sum < 8.0:
+            if existing is None or existing.trusted_anchor_obs < 2 or existing.weight_sum < 3.0:
                 continue
-            if obs.distance_m > 1.05:
+            if obs.distance_m > 1.05 or len(obs.marker_ids) < 2 or abs(obs.rel_gate_yaw_rad) > math.radians(55.0):
                 continue
             # Compute implied car pose from anchored gate + current solvePnP observation
             implied_h = wrap_angle(existing.yaw_rad - obs.rel_gate_yaw_rad)
@@ -231,18 +234,19 @@ class GateArenaMapper:
             if pos_err > 0.35 or ang_err > math.radians(35.0):
                 continue
 
-            w = self._obs_quality_weight(obs) * (1.5 if len(obs.marker_ids) >= 2 else 0.7)
+            w = self._obs_quality_weight(obs) * 1.5
             corr_w_sum += w
             corr_dx += w * (implied_x - self.car_x)
             corr_dy += w * (implied_y - self.car_y)
             dh = wrap_angle(implied_h - self.car_heading)
             corr_dh_sin += w * math.sin(dh)
             corr_dh_cos += w * math.cos(dh)
+            anchor_ids_used.add(obs.gate_number)
 
         if corr_w_sum > 0.0:
-            # Smooth complementary correction gain (avoids jitter while eliminating dead-reckoning drift)
-            gain_pos = min(0.45, 0.25 + 0.04 * corr_w_sum)
-            gain_ang = min(0.40, 0.20 + 0.03 * corr_w_sum)
+            # Crisp complementary correction locks car pose to anchored multi-marker gates
+            gain_pos = min(0.75, 0.45 + 0.04 * corr_w_sum)
+            gain_ang = min(0.70, 0.40 + 0.04 * corr_w_sum)
             self.car_x += gain_pos * (corr_dx / corr_w_sum)
             self.car_y += gain_pos * (corr_dy / corr_w_sum)
             avg_dh = math.atan2(corr_dh_sin, corr_dh_cos)
@@ -254,6 +258,11 @@ class GateArenaMapper:
                 continue
             gx, gy, gyaw = self._obs_to_world_gate_pose(obs)
             w = self._obs_quality_weight(obs)
+            is_trusted = (
+                len(obs.marker_ids) >= 2
+                and obs.distance_m <= 0.90
+                and abs(obs.rel_gate_yaw_rad) <= math.radians(48.0)
+            )
             existing = self._gates.get(obs.gate_number)
 
             if existing is None:
@@ -265,21 +274,48 @@ class GateArenaMapper:
                     y_m=gy,
                     yaw_rad=gyaw,
                     observations=1,
-                    weight_sum=w,
+                    weight_sum=w if is_trusted else min(w, 0.5),
+                    trusted_anchor_obs=1 if is_trusted else 0,
                 )
             else:
+                # Never let single-marker IPPE planar mirror flips corrupt a gate that already has multi-marker views
+                if existing.trusted_anchor_obs > 0 and len(obs.marker_ids) < 2:
+                    existing.observations += 1
+                    existing.last_updated_time = round(rel_time, 3)
+                    continue
+                if existing.trusted_anchor_obs == 0 and is_trusted:
+                    # First multi-marker observation cleanly replaces prior far/single-marker guesses
+                    existing.x_m = gx
+                    existing.y_m = gy
+                    existing.yaw_rad = gyaw
+                    existing.weight_sum = w
+                    existing.observations += 1
+                    existing.trusted_anchor_obs = 1
+                    existing.last_updated_time = round(rel_time, 3)
+                    continue
                 # Reject obvious far single-marker outliers once a gate has strong close observations
                 jump = math.hypot(gx - existing.x_m, gy - existing.y_m)
                 if existing.weight_sum > 12.0 and jump > 0.30 and len(obs.marker_ids) < 2:
                     continue
-                new_w_sum = min(150.0, existing.weight_sum + w)
-                alpha = w / max(new_w_sum, 1e-6)
+                if existing.trusted_anchor_obs == 0 and not is_trusted:
+                    # Cap accumulated weight of far/single-marker sightings so a close multi-marker view dominates
+                    new_w_sum = min(1.5, existing.weight_sum + min(w, 0.25))
+                    alpha = min(1.0, w / max(new_w_sum, 1e-6))
+                elif obs.gate_number in anchor_ids_used and len(anchor_ids_used) == 1:
+                    # Do not drag a sole active anchor gate with un-corrected odometry drift
+                    new_w_sum = min(150.0, existing.weight_sum + 0.1 * w)
+                    alpha = min(0.05, (0.1 * w) / max(new_w_sum, 1e-6))
+                else:
+                    new_w_sum = min(150.0, existing.weight_sum + w)
+                    alpha = min(1.0, w / max(new_w_sum, 1e-6))
                 existing.x_m = (1.0 - alpha) * existing.x_m + alpha * gx
                 existing.y_m = (1.0 - alpha) * existing.y_m + alpha * gy
                 dyaw = wrap_angle(gyaw - existing.yaw_rad)
                 existing.yaw_rad = wrap_angle(existing.yaw_rad + alpha * dyaw)
                 existing.weight_sum = new_w_sum
                 existing.observations += 1
+                if is_trusted:
+                    existing.trusted_anchor_obs += 1
                 existing.last_updated_time = round(rel_time, 3)
 
         # Phase 3: Project visually detected rival car into the ego-start 2D map frame
@@ -341,6 +377,7 @@ class GateArenaMapper:
                 observations=g.observations,
                 weight_sum=g.weight_sum,
                 passed_time=g.passed_time,
+                trusted_anchor_obs=g.trusted_anchor_obs,
             )
             for gid, g in self._gates.items()
         }
