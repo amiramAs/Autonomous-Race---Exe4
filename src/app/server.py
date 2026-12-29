@@ -34,6 +34,8 @@ class SettingsPayload(BaseModel):
     gate_realism_profile: str | None = None
     gate_traffic_light_mode: str | None = None
     gate_seed: int | None = None
+    gate_race_mode: bool | None = None
+    gate_car_id: int | None = None
     video_path: str | None = None
     loop_video: bool | None = None
     record_enabled: bool | None = None

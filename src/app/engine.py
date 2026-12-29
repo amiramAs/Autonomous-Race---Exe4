@@ -95,6 +95,8 @@ class SessionConfig:
     gate_realism_profile: RealismProfile = "realistic"
     gate_traffic_light_mode: TrafficLightMode = "auto"
     gate_seed: int = 42
+    gate_race_mode: bool = False
+    gate_car_id: int = 1
     video_path: str = ""
     loop_video: bool = True
     record_enabled: bool = False
@@ -355,7 +357,7 @@ class AppSessionManager:
         return CarCalibration(protocol=CarProtocolConfig())
 
     def _discover_car_presets(self) -> list[dict[str, str]]:
-        """Discover default car calibration plus named presets in configs/cars/*.yaml."""
+        """Discover default car calibration, optional USB relay preset, plus named presets in configs/cars/*.yaml."""
         presets: list[dict[str, str]] = [
             {
                 "id": "default",
@@ -363,6 +365,15 @@ class AppSessionManager:
                 "path": "configs/car_calibration.yaml",
             }
         ]
+        usb_relay_cfg = self.project_root / "configs" / "car2_usb_relay.yaml"
+        if usb_relay_cfg.exists():
+            presets.append(
+                {
+                    "id": "car2_usb_relay",
+                    "name": "Car 2 (Android USB Relay — 127.0.0.1)",
+                    "path": "configs/car2_usb_relay.yaml",
+                }
+            )
         cars_dir = self.project_root / "configs" / "cars"
         if cars_dir.exists():
             for p in sorted(cars_dir.glob("*.yaml")):
@@ -1057,6 +1068,15 @@ class AppSessionManager:
                     if running and cfg.source_mode == "sim" and cfg.arena_mode == "gates":
                         self._pending_gate_reload = True
 
+            if "gate_race_mode" in updates and updates["gate_race_mode"] is not None:
+                cfg.gate_race_mode = bool(updates["gate_race_mode"])
+
+            if "gate_car_id" in updates and updates["gate_car_id"] is not None:
+                cid = int(updates["gate_car_id"])
+                if cid not in (1, 2):
+                    raise ValueError(f"Unsupported gate_car_id: {cid!r} (expected 1 or 2)")
+                cfg.gate_car_id = cid
+
             if "video_path" in updates and updates["video_path"] is not None:
                 vpath = str(updates["video_path"]).strip()
                 if vpath != cfg.video_path:
@@ -1644,6 +1664,8 @@ class AppSessionManager:
         wifi_ssid, _matched, active_cal_path = self._apply_wifi_auto_detect(force=False)
         with self._lock:
             dry_run = self._config.car_dry_run
+            init_race_mode = self._config.gate_race_mode
+            init_car_id = self._config.gate_car_id
         cal = self._load_calibration(active_cal_path)
         car_label = car_preset_display_name(active_cal_path)
         with self._lock:
@@ -1654,7 +1676,13 @@ class AppSessionManager:
         perception = GatePerception()
         mapper = GateArenaMapper(delay_steps=6)
         controller = GateNavigationController(
-            GateControllerConfig(gate_count=perception.spec.gate_count, wait_for_traffic_light=True)
+            GateControllerConfig(
+                gate_count=perception.spec.gate_count,
+                wait_for_traffic_light=True,
+                race_mode=init_race_mode,
+                car_id=init_car_id,
+                race_cruise_speed_pct=75.0,
+            )
         )
         overlay = GateOverlayRenderer(gate_count=perception.spec.gate_count)
         recorder: RaceRecorder | None = None
@@ -1681,10 +1709,22 @@ class AppSessionManager:
                         rec_name = self._config.record_name
                         auto_speed_pct = self._config.auto_speed_pct
                         target_speed = self._config.manual_target_speed
+                        gate_race_mode = self._config.gate_race_mode
+                        gate_car_id = self._config.gate_car_id
                         do_reset = self._pending_reset
                         do_dmode = self._pending_drive_mode_change
                         self._pending_reset = False
                         self._pending_drive_mode_change = False
+
+                    if (
+                        controller.config.race_mode != gate_race_mode
+                        or controller.config.car_id != gate_car_id
+                    ):
+                        controller.config = replace(
+                            controller.config,
+                            race_mode=gate_race_mode,
+                            car_id=gate_car_id,
+                        )
 
                     if do_reset:
                         perception.reset()
@@ -1750,7 +1790,11 @@ class AppSessionManager:
                             gates_passed=controller._gates_passed,
                             ctrl_mode=ctrl_mode_lbl,
                             measured_fps=ema_fps,
-                            mode=f"REAL GATES:{drive_mode.upper()}",
+                            mode=(
+                                f"CAR {gate_car_id} RACE:{drive_mode.upper()}"
+                                if gate_race_mode
+                                else f"REAL GATES:{drive_mode.upper()}"
+                            ),
                             elapsed_time=elapsed,
                         )
                     if recorder is not None and ovl_img is not None:

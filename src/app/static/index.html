@@ -338,6 +338,26 @@
           Loading calibration...
         </div>
 
+        <div class="cal-box mt-sm hidden" id="realGateRaceBox">
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">2-Car Competition Mode</div>
+              <div class="hint">Enables side-by-side overtaking &amp; asymmetric jam recovery</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggleGateRaceMode" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="segmented mt-sm" id="gateCarIdGroup">
+            <button class="seg-btn active" data-car-id="1" type="button">Car 1</button>
+            <button class="seg-btn" data-car-id="2" type="button">Car 2</button>
+          </div>
+          <a class="btn btn-secondary mt-sm" href="/traffic-light" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;">
+            Open Phone Traffic Light (/traffic-light)
+          </a>
+        </div>
+
         <div class="toggle-row mt-sm">
           <div>
             <div class="toggle-title">Auto-Measure Delay on Start</div>

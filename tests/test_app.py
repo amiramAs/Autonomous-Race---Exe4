@@ -935,6 +935,7 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
         assert "lab_tiles" in opts["gate_floor_themes"]
         assert "dark_parquet" in opts["gate_floor_themes"]
         assert "white_surface" in opts["gate_floor_themes"]
+        assert any(p["id"] == "car2_usb_relay" for p in opts["car_presets"])
 
         # Smartphone /traffic-light page and scannable ArUco #60 PNG endpoint
         tl_html = client.get("/traffic-light")
@@ -964,11 +965,15 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
                 "gate_realism_profile": "realistic",
                 "gate_traffic_light_mode": "green",
                 "gate_seed": 42,
+                "gate_race_mode": True,
+                "gate_car_id": 2,
             },
         ).json()
         assert st["config"]["arena_mode"] == "gates"
         assert st["config"]["drive_mode"] == "autonomous"
         assert st["config"]["gate_floor_theme"] == "dark_parquet"
+        assert st["config"]["gate_race_mode"] is True
+        assert st["config"]["gate_car_id"] == 2
 
         # Start Gate Arena autonomous session and verify live mapping & telemetry
         start_res = client.post("/api/start")

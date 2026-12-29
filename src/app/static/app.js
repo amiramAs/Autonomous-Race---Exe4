@@ -293,7 +293,14 @@
     $("panelSim").classList.toggle("hidden", isGateArena || cfg.source_mode !== "sim");
     $("panelGates").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "sim");
     $("panelReal").classList.toggle("hidden", cfg.source_mode !== "real");
+    $("realGateRaceBox").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "real");
     $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
+
+    // Sync Real-Car 2-Car Competition Mode controls
+    $("toggleGateRaceMode").checked = Boolean(cfg.gate_race_mode);
+    document.querySelectorAll("#gateCarIdGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.carId) === Number(cfg.gate_car_id || 1));
+    });
 
     // Manual pad & Autonomous speed box visibility
     const showManual = cfg.drive_mode === "manual" && !isRecording;
@@ -845,6 +852,14 @@
 
     $("gateDelayRange").addEventListener("change", (e) => {
       applySettings({ sim_delay_ms: Number(e.target.value) });
+    });
+
+    $("toggleGateRaceMode").addEventListener("change", (e) => {
+      applySettings({ gate_race_mode: e.target.checked });
+    });
+
+    document.querySelectorAll("#gateCarIdGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applySettings({ gate_car_id: Number(btn.dataset.carId) }));
     });
 
     document.querySelectorAll("#sourceModeGroup .seg-btn").forEach((btn) => {
