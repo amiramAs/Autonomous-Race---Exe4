@@ -252,9 +252,27 @@ def test_gate_overlay_deduplicates_duplicate_pass_banner_triggers() -> None:
     img_clean = ovl_clean.render(_frame(102, 4.1), _perc(102, 4.1), cmd, decision=dec_steady, elapsed_time=4.1)
     assert np.array_equal(img_after, img_clean)
 
-    # 4. Gate 2 triggers cleanly once; reset() allows Gate 1 again on a new run
+    # 4. Gate 2 triggers cleanly once; green full-screen flash appears immediately on pass
     assert ovl.trigger_pass_animation(2, 6.0, split_time=6.0) is True
     assert ovl.trigger_pass_animation(2, 6.45, split_time=6.45) is False
+    img_flash = ovl.render(_frame(150, 6.04), _perc(150, 6.04), cmd, decision=dec_steady, elapsed_time=6.04)
+    # Bottom-left corner border flashes green (G channel strongly exceeds R & B)
+    corner_px = img_flash[358, 2]
+    assert int(corner_px[1]) > int(corner_px[0]) + 40 and int(corner_px[1]) > int(corner_px[2]) + 40
+
+    # 5. FINISH (gate 10) stays visible indefinitely past pass_anim_duration_s until reset()
+    assert ovl.trigger_pass_animation(10, 15.0, split_time=15.0) is True
+    dec_fin = GateControlDecision(
+        command=ControlCommand.stop(), mode="FINISH", target_gate=None, gates_passed=10,
+        just_passed_gate=None, last_split_time_s=15.0, split_times=(15.0,),
+    )
+    img_fin_late = ovl.render(_frame(500, 22.0), _perc(500, 22.0), ControlCommand.stop(), decision=dec_fin, elapsed_time=22.0)
+    ovl_no_banner = GateOverlayRenderer(gate_count=10, pass_anim_duration_s=0.95)
+    img_plain = ovl_no_banner.render(_frame(500, 22.0), _perc(500, 22.0), ControlCommand.stop(), target_gate=None, gates_passed=0, elapsed_time=22.0)
+    # Center banner area below HUD must still differ strongly from plain canvas 7 seconds after finish!
+    banner_diff = float(np.mean(np.abs(img_fin_late[120:230, 180:460].astype(np.float32) - img_plain[120:230, 180:460].astype(np.float32))))
+    assert banner_diff > 20.0
+
     ovl.reset()
     assert ovl.trigger_pass_animation(1, 1.0, split_time=1.0) is True
 

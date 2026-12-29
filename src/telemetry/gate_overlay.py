@@ -666,21 +666,47 @@ class GateOverlayRenderer:
                 cv2.putText(canvas, rlbl, (rtx + 4, rty), font, 0.37 * scale, (140, 170, 255), thick, cv2.LINE_AA)
 
     def _draw_pass_animation(self, canvas: np.ndarray, timestamp: float, scale: float, hud_h: int) -> None:
-        """Render a sleek modern PC motorsport checkpoint toast (no flashing arcade borders)."""
+        """Render green full-screen flash pulse + modern PC checkpoint toast (persistent & enlarged for FINISH)."""
         if self._last_anim_gate is None:
             return
         age = timestamp - self._anim_start_t
-        if age < 0.0 or age > self.pass_anim_duration_s:
+        is_finish = self._last_anim_gate >= self.gate_count
+        if age < 0.0:
+            return
+        if (not is_finish) and age > self.pass_anim_duration_s:
             return
 
         h, w = canvas.shape[:2]
-        t = age / self.pass_anim_duration_s  # 0.0 -> 1.0
-        # Smooth ease-in (0..0.14), steady hold (0.14..0.72), smooth ease-out (0.72..1.0)
+
+        # 1. Green full-screen flash pulse on gate pass (subtle full-frame tint + bright perimeter glow)
+        flash_dur = 0.45 * self.pass_anim_duration_s
+        if age < flash_dur:
+            ft = age / max(1e-4, flash_dur)  # 0.0 -> 1.0
+            flash_fade = (1.0 - ft) * (1.0 - ft)
+            flash_col = (65, 245, 125)
+            # Subtle full-screen green pulse tint
+            tint_alpha = 0.22 * flash_fade
+            if tint_alpha > 0.01:
+                _blend_rect(canvas, 0, 0, w, h, (35, 195, 75), alpha=tint_alpha)
+            # Crisp expanding green border glow around entire screen
+            border_t = max(2, int(round((1.0 - ft) * 12.0 * scale)))
+            edge_ov = canvas.copy()
+            cv2.rectangle(
+                edge_ov,
+                (border_t // 2, border_t // 2),
+                (w - 1 - border_t // 2, h - 1 - border_t // 2),
+                flash_col,
+                border_t,
+            )
+            cv2.addWeighted(edge_ov, 0.70 * flash_fade, canvas, 1.0 - 0.70 * flash_fade, 0.0, dst=canvas)
+
+        # 2. Banner opacity & slide envelope (FINISH stays pinned at alpha=1.0 until reset!)
+        t = min(1.0, age / self.pass_anim_duration_s)
         if t < 0.14:
             u = t / 0.14
             alpha = u * u * (3.0 - 2.0 * u)
-            slide_px = int(round((1.0 - alpha) * 8.0 * scale))
-        elif t < 0.72:
+            slide_px = int(round((1.0 - alpha) * 10.0 * scale))
+        elif is_finish or t < 0.72:
             alpha = 1.0
             slide_px = 0
         else:
@@ -691,13 +717,67 @@ class GateOverlayRenderer:
         if alpha <= 0.02:
             return
 
-        is_finish = self._last_anim_gate >= self.gate_count
-        accent = (255, 225, 65) if is_finish else (95, 240, 125)
+        accent = (95, 245, 135) if is_finish else (95, 240, 125)
+        top_trim = (255, 225, 65) if is_finish else (225, 185, 35)
         eyebrow = "RACE COMPLETE" if is_finish else "CHECKPOINT"
         headline = f"FINISH  {self.gate_count}/{self.gate_count}" if is_finish else f"GATE {self._last_anim_gate}/{self.gate_count}"
-        split_txt = f"SPLIT  {self._last_anim_split:.2f}s" if self._last_anim_split is not None else ""
+        split_txt = (
+            f"TIME  {self._last_anim_split:.2f}s" if (is_finish and self._last_anim_split is not None)
+            else f"SPLIT  {self._last_anim_split:.2f}s" if self._last_anim_split is not None
+            else ""
+        )
 
         font = cv2.FONT_HERSHEY_SIMPLEX
+        if is_finish:
+            # Enlarged prominent modern PC finish banner (stays visible until the end)
+            f_eye = 0.48 * scale
+            f_head = 0.96 * scale
+            f_spl = 0.54 * scale
+            th_eye = max(1, int(round(1.3 * scale)))
+            th_head = max(2, int(round(2.5 * scale)))
+            th_spl = max(1, int(round(1.4 * scale)))
+            (ew, eh), _ = cv2.getTextSize(eyebrow, font, f_eye, th_eye)
+            (hw, hh), _ = cv2.getTextSize(headline, font, f_head, th_head)
+            (sw, sh), _ = cv2.getTextSize(split_txt, font, f_spl, th_spl) if split_txt else ((0, 0), 0)
+
+            pad_x = int(round(24 * scale))
+            pad_y = int(round(14 * scale))
+            stripe_w = max(5, int(round(6 * scale)))
+            inner_w = max(ew, hw, sw)
+            box_w = stripe_w + pad_x + inner_w + pad_x
+            spl_extra = (int(round(10 * scale)) + sh) if split_txt else 0
+            box_h = pad_y + eh + int(round(10 * scale)) + hh + spl_extra + pad_y
+
+            bx1 = max(8, (w - box_w) // 2)
+            base_y = hud_h + max(int(round(14 * scale)), int(round((h - hud_h - box_h) * 0.28)))
+            by1 = max(hud_h + int(round(6 * scale)), base_y - slide_px)
+            bx2 = min(w - 8, bx1 + box_w)
+            by2 = min(h - 8, by1 + box_h)
+            if bx2 <= bx1 + 24 or by2 <= by1 + 24:
+                return
+
+            roi = canvas[by1:by2, bx1:bx2]
+            toast = roi.copy()
+            rw, rh = bx2 - bx1, by2 - by1
+
+            _blend_rect(toast, 0, 0, rw, rh, (12, 18, 26), alpha=0.90)
+            cv2.rectangle(toast, (0, 0), (stripe_w, rh), accent, -1)
+            cv2.line(toast, (stripe_w, 0), (rw - 1, 0), top_trim, max(2, int(round(2.2 * scale))))
+            cv2.rectangle(toast, (0, 0), (rw - 1, rh - 1), (75, 115, 95), max(1, int(round(1.2 * scale))))
+
+            center_x = stripe_w + (rw - stripe_w) // 2
+            eye_y = pad_y + eh
+            head_y = eye_y + int(round(10 * scale)) + hh
+            cv2.putText(toast, eyebrow, (center_x - ew // 2, eye_y), font, f_eye, top_trim, th_eye, cv2.LINE_AA)
+            cv2.putText(toast, headline, (center_x - hw // 2, head_y), font, f_head, (245, 252, 255), th_head, cv2.LINE_AA)
+            if split_txt:
+                spl_y = head_y + int(round(10 * scale)) + sh
+                cv2.putText(toast, split_txt, (center_x - sw // 2, spl_y), font, f_spl, (140, 250, 185), th_spl, cv2.LINE_AA)
+
+            cv2.addWeighted(toast, alpha, roi, 1.0 - alpha, 0.0, dst=roi)
+            return
+
+        # Compact sleek checkpoint toast for intermediate gates (1..N-1)
         f_eye = 0.33 * scale
         f_head = 0.56 * scale
         f_spl = 0.42 * scale
@@ -724,15 +804,13 @@ class GateOverlayRenderer:
         if bx2 <= bx1 + 20 or by2 <= by1 + 16:
             return
 
-        # Render toast onto a small ROI copy for crisp alpha fade
         roi = canvas[by1:by2, bx1:bx2]
         toast = roi.copy()
         rw, rh = bx2 - bx1, by2 - by1
 
-        # Dark carbon backing + subtle accent gradient header hairline + left accent stripe
         _blend_rect(toast, 0, 0, rw, rh, (14, 18, 26), alpha=0.88)
         cv2.rectangle(toast, (0, 0), (stripe_w, rh), accent, -1)
-        cv2.line(toast, (stripe_w, 0), (rw - 1, 0), (225, 185, 35), max(1, int(round(1.5 * scale))))
+        cv2.line(toast, (stripe_w, 0), (rw - 1, 0), top_trim, max(1, int(round(1.5 * scale))))
         cv2.rectangle(toast, (0, 0), (rw - 1, rh - 1), (58, 72, 94), 1)
 
         tx = stripe_w + pad_x
@@ -770,7 +848,7 @@ class GateOverlayRenderer:
             return
         floor_tile = _load_asset("floor_tile")
         if floor_tile is None:
-            _blend_rect(canvas, x1, y1, x2, y2, (18, 22, 30), alpha=0.84)
+            _blend_rect(canvas, x1, y1, x2, y2, (18, 22, 30), alpha=0.35)
             return
 
         # One 256x256 tile image contains a 4x4 grid of 33.3cm lab tiles -> 1.333m real-world span
@@ -792,7 +870,7 @@ class GateOverlayRenderer:
         vig = _get_vignette_mask(vp_w, vp_h)
         shaded = np.clip(warped.astype(np.float32) * vig, 0.0, 255.0).astype(np.uint8)
         roi = canvas[y1:y2, x1:x2]
-        cv2.addWeighted(shaded, 0.90, roi, 0.10, 0.0, dst=roi)
+        cv2.addWeighted(shaded, 0.35, roi, 0.65, 0.0, dst=roi)
 
     def _draw_bottom_right_live_map(
         self,
@@ -844,7 +922,7 @@ class GateOverlayRenderer:
         )
 
         if map_snap is None:
-            _blend_rect(canvas, x1, vp_y1, x2, y2, (16, 20, 28), alpha=0.84)
+            _blend_rect(canvas, x1, vp_y1, x2, y2, (16, 20, 28), alpha=0.35)
             cv2.line(canvas, (x1, vp_y1), (x2, vp_y1), (225, 185, 35), 1)
             cv2.rectangle(canvas, (x1, y1), (x2, y2), (68, 86, 108), 1)
             return
@@ -1172,6 +1250,11 @@ class GateOverlayRenderer:
                 frame.timestamp,
                 split_time=decision.last_split_time_s,
             )
+        if eff_passed >= self.gate_count and self._last_anim_gate != self.gate_count:
+            fin_split = split_time_s if split_time_s is not None else (
+                decision.last_split_time_s if decision is not None else None
+            )
+            self.trigger_pass_animation(self.gate_count, frame.timestamp, split_time=fin_split)
 
         hud_h = int(round(82 * scale))
         self._draw_ar_detections(canvas, perception, eff_target, scale, hud_h)
