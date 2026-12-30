@@ -479,3 +479,89 @@ def test_low_speed_commit_pass_and_stuck_detector_guards() -> None:
         ctrl.notify_executed_command(ControlCommand(wheel=dec.command.wheel, speed=dec.command.speed * 0.25), 0.04)
 
 
+def test_traffic_light_affine_projection_and_hue_gated_green_no_yellow_bleed() -> None:
+    """Tiny ~14px #60 with 1px corner jitter + bright green lamp bleeding upward must classify GREEN, never YELLOW."""
+    perc = GatePerception()
+    canvas = np.full((360, 640, 3), (18, 20, 24), dtype=np.uint8)
+    # Place a small 14px anchor at (300, 100) with 1px perspective corner jitter on BR corner
+    jittered_corners = np.array(
+        [[[300.0, 100.0], [314.0, 100.0], [315.0, 113.0], [300.0, 114.0]]],
+        dtype=np.float32,
+    )
+    # Draw glowing green lamp slightly shifted upward (v ~ 2.75) with bright white-green halo reaching into yellow slot!
+    # In BGR: vivid green halo (50, 235, 60) + bright near-white specular core (205, 255, 210)
+    cx = 307
+    cy_green = int(round(100 + 2.75 * 14))  # 139
+    cv2.circle(canvas, (cx, cy_green), 8, (45, 220, 55), -1, cv2.LINE_AA)
+    cv2.circle(canvas, (cx, cy_green - 4), 5, (190, 255, 200), -1, cv2.LINE_AA)  # bright halo reaching yellow slot
+
+    tl_obs = perc._detect_traffic_light(canvas, jittered_corners)
+    assert tl_obs.anchor_detected is True
+    assert tl_obs.raw_color == "green"
+    assert tl_obs.lamp_scores["green"] > tl_obs.lamp_scores["yellow"] + 0.25
+
+
+def test_commit_pass_requires_continuous_clear_of_front_obs_at_any_distance() -> None:
+    """COMMIT_PASS never advances while front_obs is visible (even <0.14m) or on 1-frame flicker; requires clear follow-through."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    ctrl = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, race_mode=False))
+    mapper = GateArenaMapper(delay_steps=0)
+
+    # Gate 1 very close (0.09m < 0.14m!) + Gate 2 already visible through Gate 1's opening
+    obs_g1_very_close = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.09, right_m=0.0, distance_m=0.09, bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0), bbox_px=(140, 100, 500, 260), marker_corners_px=(), confidence=0.9,
+    )
+    obs_g2_ahead = GateObservation(
+        gate_number=2, side="front", marker_ids=(5, 7),
+        forward_m=0.75, right_m=0.05, distance_m=0.75, bearing_rad=0.06, rel_gate_yaw_rad=0.0,
+        center_px=(330.0, 180.0), bbox_px=(290, 160, 370, 200), marker_corners_px=(), confidence=0.7,
+    )
+
+    # 1. Enter COMMIT_PASS and stay visible at 0.09m for 15 frames (0.60s > old 0.44s): MUST NOT advance!
+    for i in range(15):
+        ps = GatePerceptionState(
+            is_valid=True, frame_id=i + 1, timestamp=0.04 * (i + 1),
+            observations=(obs_g1_very_close, obs_g2_ahead), target_observation=obs_g1_very_close, motion_score=4.0,
+        )
+        dec = ctrl.compute(ps, mapper, 0.04)
+        assert dec.mode == "COMMIT_PASS"
+        assert dec.gates_passed == 0
+
+    # 2. Single-frame flicker (Gate 1 drops for 1 frame while Gate 2 is visible) then Gate 1 returns:
+    # MUST NOT trigger early_confirm on 1-frame drop, and clear timer must reset to 0!
+    ps_flicker = GatePerceptionState(
+        is_valid=True, frame_id=20, timestamp=0.80,
+        observations=(obs_g2_ahead,), target_observation=None, motion_score=4.0,
+    )
+    dec_fl = ctrl.compute(ps_flicker, mapper, 0.04)
+    assert dec_fl.mode == "COMMIT_PASS"
+    assert dec_fl.gates_passed == 0
+
+    ps_back = GatePerceptionState(
+        is_valid=True, frame_id=21, timestamp=0.84,
+        observations=(obs_g1_very_close, obs_g2_ahead), target_observation=obs_g1_very_close, motion_score=4.0,
+    )
+    dec_back = ctrl.compute(ps_back, mapper, 0.04)
+    assert dec_back.gates_passed == 0
+    assert ctrl._commit_clear_timer_s == 0.0
+
+    # 3. Now Gate 1 genuinely exits FOV continuously (front_obs=None for >= 0.36s without Gate 2) -> confirms pass!
+    passed = False
+    for i in range(12):
+        ps_clear = GatePerceptionState(
+            is_valid=True, frame_id=30 + i, timestamp=0.90 + 0.04 * i,
+            observations=(), target_observation=None, motion_score=4.0,
+        )
+        dec_cl = ctrl.compute(ps_clear, mapper, 0.04)
+        if dec_cl.just_passed_gate == 1:
+            passed = True
+            assert i >= 8  # At least ~0.35s continuous clear time before advancing!
+            break
+    assert passed is True
+    assert ctrl._gates_passed == 1
+    assert ctrl._target_gate == 2
+
+

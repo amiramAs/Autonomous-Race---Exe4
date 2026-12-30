@@ -142,7 +142,11 @@ def create_app(manager: AppSessionManager | None = None) -> FastAPI:
         ok, buf = cv2.imencode(".png", canvas)
         if not ok:
             raise HTTPException(status_code=500, detail="Failed to encode ArUco #60 PNG.")
-        return Response(content=buf.tobytes(), media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+        return Response(
+            content=buf.tobytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @app.get("/api/options")
     async def get_options() -> dict[str, Any]:

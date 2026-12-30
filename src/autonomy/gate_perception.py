@@ -341,10 +341,19 @@ class GatePerception:
         # Mask out the entire smartphone traffic-light housing down to the floor whenever #60 is detected
         if tl_anchor_corners is not None:
             pts_tl = tl_anchor_corners.reshape(4, 2).astype(np.float32)
-            src_unit = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
-            h_tl = cv2.getPerspectiveTransform(src_unit, pts_tl)
-            phone_uv = np.array([[[-0.40, -0.35]], [[1.40, -0.35]], [[1.40, 3.65]], [[-0.40, 3.65]]], dtype=np.float32)
-            phone_px = cv2.perspectiveTransform(phone_uv, h_tl).reshape(4, 2)
+            tl_c, tr_c, br_c, bl_c = pts_tl[0], pts_tl[1], pts_tl[2], pts_tl[3]
+            top_mid_tl = 0.5 * (tl_c + tr_c)
+            right_tl = 0.5 * ((tr_c - tl_c) + (br_c - bl_c))
+            down_tl = 0.5 * ((bl_c - tl_c) + (br_c - tr_c))
+            phone_px = np.array(
+                [
+                    top_mid_tl - 0.90 * right_tl - 0.35 * down_tl,
+                    top_mid_tl + 0.90 * right_tl - 0.35 * down_tl,
+                    top_mid_tl + 0.90 * right_tl + 3.65 * down_tl,
+                    top_mid_tl - 0.90 * right_tl + 3.65 * down_tl,
+                ],
+                dtype=np.float32,
+            )
             px1 = max(0, int(math.floor(float(np.min(phone_px[:, 0])))) - x_left - 6)
             py1 = max(0, int(math.floor(float(np.min(phone_px[:, 1])))) - y_top - 6)
             px2 = min(roi_w, int(math.ceil(float(np.max(phone_px[:, 0])))) - x_left + 6)
@@ -669,40 +678,59 @@ class GatePerception:
         image: np.ndarray,
         anchor_corners: np.ndarray | None,
     ) -> TrafficLightObservation:
-        """Project the 3 traffic-light lenses directly below ArUco #60 and classify active lamp color."""
+        """Scan the traffic-light lamp housing below ArUco #60 using stable affine vectors + hue-gated scoring."""
         if anchor_corners is None:
             self._green_streak = 0
             return TrafficLightObservation(anchor_detected=False, debounced_color=self._last_light_color)
 
         pts = anchor_corners.reshape(4, 2).astype(np.float32)
-        src_unit = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
-        h_mat = cv2.getPerspectiveTransform(src_unit, pts)
-
-        # Marker side length in pixels determines sampling radius
-        side_px = float(np.linalg.norm(pts[1] - pts[0]) + np.linalg.norm(pts[2] - pts[1])) * 0.5
-        sample_r = max(3, int(round(side_px * 0.20)))
-
-        # Standardized vertical positions of Red / Yellow / Green centers below enlarged top ArUco #60
-        # (75% housing width, 1.2-bit quiet zone -> inner side 85.71/160, lamp centers at y=170/223/276 in 160x320)
-        lamp_uv = np.array([[[0.5, 1.69]], [[0.5, 2.31]], [[0.5, 2.93]]], dtype=np.float32)
-        projected = cv2.perspectiveTransform(lamp_uv, h_mat).reshape(3, 2)
+        tl, tr, br, bl = pts[0], pts[1], pts[2], pts[3]
+        # Averaged affine basis is far more robust than 8-DOF homography on tiny (~13 px) #60 markers
+        top_mid = 0.5 * (tl + tr)
+        right_vec = 0.5 * ((tr - tl) + (br - bl))
+        down_vec = 0.5 * ((bl - tl) + (br - tr))
+        side_px = 0.5 * (float(np.linalg.norm(right_vec)) + float(np.linalg.norm(down_vec)))
 
         h_img, w_img = image.shape[:2]
+        # Enlarged vertical slot windows across the lamp housing (v in [1.30..3.40]) tolerate slight phone tilt,
+        # while hue-gated scoring guarantees a bright green halo can never win the yellow slot!
+        lamp_slot_specs: tuple[tuple[DetectedLightColor, float, float, float], ...] = (
+            ("red", 1.69, 1.30, 2.08),
+            ("yellow", 2.31, 1.92, 2.70),
+            ("green", 2.93, 2.48, 3.40),
+        )
         lamp_names: tuple[DetectedLightColor, ...] = ("red", "yellow", "green")
         lamp_centers: dict[str, tuple[int, int]] = {}
         lamp_scores: dict[str, float] = {}
+        lamp_color_energies: dict[str, float] = {}
+        min_half_px = max(3, int(round(side_px * 0.22)))
 
-        for name, (cx_f, cy_f) in zip(lamp_names, projected):
-            cx, cy = int(round(float(cx_f))), int(round(float(cy_f)))
+        for name, v_nom, v_start, v_end in lamp_slot_specs:
+            center_pt = top_mid + v_nom * down_vec
+            cx, cy = int(round(float(center_pt[0]))), int(round(float(center_pt[1])))
             lamp_centers[name] = (cx, cy)
-            x1, y1 = max(0, cx - sample_r), max(0, cy - sample_r)
-            x2, y2 = min(w_img, cx + sample_r + 1), min(h_img, cy + sample_r + 1)
+
+            # Build slot quad spanning horizontal lamp width (u in [0.20, 0.80]) and vertical slot [v_start, v_end]
+            slot_pts = np.array(
+                [
+                    top_mid - 0.30 * right_vec + v_start * down_vec,
+                    top_mid + 0.30 * right_vec + v_start * down_vec,
+                    top_mid + 0.30 * right_vec + v_end * down_vec,
+                    top_mid - 0.30 * right_vec + v_end * down_vec,
+                ],
+                dtype=np.float32,
+            )
+            x1 = max(0, min(cx - min_half_px, int(math.floor(float(np.min(slot_pts[:, 0]))))))
+            y1 = max(0, min(cy - min_half_px, int(math.floor(float(np.min(slot_pts[:, 1]))))))
+            x2 = min(w_img, max(cx + min_half_px + 1, int(math.ceil(float(np.max(slot_pts[:, 0])))) + 1))
+            y2 = min(h_img, max(cy + min_half_px + 1, int(math.ceil(float(np.max(slot_pts[:, 1])))) + 1))
             if x2 <= x1 + 1 or y2 <= y1 + 1:
                 lamp_scores[name] = 0.0
+                lamp_color_energies[name] = 0.0
                 continue
+
             patch = image[y1:y2, x1:x2]
             hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-            # Combine top-quartile brightness with hue-matched chromaticity so glowing specular cores score high!
             h_ch = hsv[:, :, 0].astype(np.float32)
             s_ch = hsv[:, :, 1].astype(np.float32) / 255.0
             v_ch = hsv[:, :, 2].astype(np.float32) / 255.0
@@ -714,10 +742,20 @@ class GatePerception:
             else:  # green
                 hue_match = ((h_ch >= 42.0) & (h_ch <= 95.0)).astype(np.float32)
 
-            # Brightness peak (active glowing lamp has bright core V > 0.75 + colored halo)
+            matched_energy = hue_match * s_ch * v_ch
+            color_energy = float(np.mean(matched_energy))
+            hue_peak = float(np.percentile(matched_energy, 92))
+            hue_frac = float(np.mean((hue_match > 0.5) & (s_ch > 0.20) & (v_ch > 0.25)))
             bright_peak = float(np.percentile(v_ch, 90))
-            color_energy = float(np.mean(hue_match * s_ch * v_ch))
-            lamp_scores[name] = bright_peak * 0.55 + color_energy * 1.45
+
+            # Gate bright_peak strictly by local hue overlap so an adjacent glowing lamp (e.g. green halo)
+            # can NEVER earn brightness credit in the wrong color slot (e.g. yellow)!
+            lamp_color_energies[name] = color_energy
+            if color_energy >= 0.035 and hue_frac >= 0.03:
+                hue_gate = min(1.0, hue_frac / 0.10)
+                lamp_scores[name] = (bright_peak * hue_gate) * 0.40 + color_energy * 1.45 + hue_peak * 0.35
+            else:
+                lamp_scores[name] = color_energy * 1.45
 
         best_color = max(lamp_names, key=lambda n: lamp_scores[n])
         sorted_scores = sorted(lamp_scores.values(), reverse=True)
@@ -725,7 +763,7 @@ class GatePerception:
         second_score = sorted_scores[1] if len(sorted_scores) > 1 else 0.0
 
         raw_color: DetectedLightColor
-        if best_score > 0.42 and (best_score - second_score) > 0.10:
+        if best_score > 0.30 and (best_score - second_score) > 0.10 and lamp_color_energies[best_color] >= 0.035:
             raw_color = best_color
         else:
             raw_color = "unknown"

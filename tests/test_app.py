@@ -1029,7 +1029,10 @@ def test_traffic_light_page_timing_and_cv_alignment() -> None:
 
         # Verify server-generated anti-bloom ArUco #60 anchor placed at the exact HTML CSS percentages
         # aligns cleanly with GatePerception._detect_traffic_light() for Red, Orange, and Green.
-        anchor_png = client.get("/api/traffic-light/anchor.png").content
+        assert "/api/traffic-light/anchor.png?v=2&white=192" in html
+        anchor_res = client.get("/api/traffic-light/anchor.png")
+        assert "no-cache" in anchor_res.headers.get("cache-control", "").lower()
+        anchor_png = anchor_res.content
         marker = cv2.imdecode(np.frombuffer(anchor_png, dtype=np.uint8), cv2.IMREAD_COLOR)
         assert marker is not None
         # Default anti-bloom white level is light gray (#c0c0c0 = 192), not blinding 255

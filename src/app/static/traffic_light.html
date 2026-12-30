@@ -236,7 +236,7 @@
   <div class="phone-stage" id="phoneStage">
     <div class="housing" id="housing" title="Tap to start random 2–8s countdown">
       <div class="anchor-card">
-        <img id="anchorImg" src="/api/traffic-light/anchor.png" alt="ArUco #60 Traffic Light Anchor" />
+        <img id="anchorImg" src="/api/traffic-light/anchor.png?v=2&white=192" alt="ArUco #60 Traffic Light Anchor" />
       </div>
       <div class="lamps-box"></div>
       <div class="lamp lamp-red lit" id="lampRed" aria-label="Red light"></div>
@@ -293,7 +293,7 @@
         if (window.location.protocol === "file:" || anchorImg.dataset.fallbackApplied === "1") {
           anchorImg.src = buildOfflineAruco60Svg(whiteHex);
         } else {
-          anchorImg.src = `/api/traffic-light/anchor.png?white=${whiteLevel}`;
+          anchorImg.src = `/api/traffic-light/anchor.png?v=2&white=${whiteLevel}`;
         }
       }
 

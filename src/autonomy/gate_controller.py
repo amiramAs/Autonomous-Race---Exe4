@@ -53,7 +53,8 @@ class GateControllerConfig:
     pass_trigger_fwd_m: float = 0.21        # Front distance where arch entry triggers COMMIT_PASS
     pass_trigger_lat_m: float = 0.095       # Max lateral offset allowed for clean arch pass (17 cm opening)
     close_exit_dist_m: float = 0.30         # If closer than this and gate exits FOV -> COMMIT_PASS
-    commit_duration_s: float = 0.44         # Straight drive-through duration to clear gate opening
+    commit_duration_s: float = 0.44         # Reference pass-through duration (used for safety timeout scaling)
+    commit_clear_duration_s: float = 0.35   # Required continuous clear-of-FOV follow-through after gate disappears
     finish_commit_duration_s: float = 0.85  # Extra follow-through on Gate 10 so car crosses finish plane before braking
     lost_grace_s: float = 0.55              # Keep driving forward smoothly on momentary ArUco drops
 
@@ -111,6 +112,7 @@ class GateNavigationController:
         # Approach & pass tracking
         self._lost_timer_s: float = 0.0
         self._commit_timer_s: float = 0.0
+        self._commit_clear_timer_s: float = 0.0
         self._commit_wheel: float = WHEEL_CENTER
         self._min_seen_dist_m: float = 99.0
         self._last_front_bearing_rad: float = 0.0
@@ -164,6 +166,7 @@ class GateNavigationController:
     def _reset_gate_trackers(self) -> None:
         self._lost_timer_s = 0.0
         self._commit_timer_s = 0.0
+        self._commit_clear_timer_s = 0.0
         self._commit_wheel = WHEEL_CENTER
         self._min_seen_dist_m = 99.0
         self._last_front_bearing_rad = 0.0
@@ -607,52 +610,76 @@ class GateNavigationController:
                 rival_alert=True,
             )
 
-        # 3. COMMIT_PASS state (short straight push through gate opening after close entry)
+        # 3. COMMIT_PASS state (straight push through gate opening; only confirm pass AFTER front exits FOV!)
         if self._mode == "COMMIT_PASS":
             self._commit_timer_s += dt
             is_finish_gate = self._target_gate >= self.config.gate_count
-            base_req_dur = self.config.finish_commit_duration_s if is_finish_gate else self.config.commit_duration_s
 
-            # Scale commit duration inversely with effective speed so low-speed runs never advance prematurely
+            # Scale clear follow-through duration inversely with effective speed so low-speed runs clear the gate fully
             speed_factor = max(0.20, min(1.0, self._effective_speed_scale))
             if self._cmd_history and self._last_executed_speed > 1.0 and self.config.commit_speed_pct > 1.0:
                 exec_ratio = self._last_executed_speed / self.config.commit_speed_pct
                 speed_factor = max(0.20, min(1.0, min(speed_factor, exec_ratio)))
-            req_dur = min(base_req_dur * 4.5, base_req_dur / speed_factor)
 
-            # Abort COMMIT_PASS back to APPROACH_GATE if the same target gate is still clearly far ahead
-            if front_obs is not None and front_obs.forward_m > (self.config.pass_trigger_fwd_m + 0.07):
-                self._mode = "APPROACH_GATE"
-                self._commit_timer_s = 0.0
-                aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
-                aim_right, overtaking = self._apply_rival_overtake_offset(aim_fwd, aim_right, rival, front_obs)
-                wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
-                self._last_wheel = wheel
-                self._last_speed = speed
+            base_clear_s = self.config.finish_commit_duration_s if is_finish_gate else self.config.commit_clear_duration_s
+            clear_dur_s = min(base_clear_s * 4.5, base_clear_s / speed_factor)
+            safety_timeout_s = min(6.0, max(2.2, (self.config.commit_duration_s * 4.5) / speed_factor))
+
+            # Golden rule: while front_obs is visible at ANY distance, the car is physically BEFORE the gate!
+            if front_obs is not None:
+                self._commit_clear_timer_s = 0.0
+                # Abort back to APPROACH_GATE if too far, drifted off-center, or safety timeout elapsed (never fake pass!)
+                if (
+                    front_obs.forward_m > (self.config.pass_trigger_fwd_m + 0.07)
+                    or abs(front_obs.right_m) > (self.config.pass_trigger_lat_m * 1.25)
+                    or self._commit_timer_s >= safety_timeout_s
+                ):
+                    self._mode = "APPROACH_GATE"
+                    self._commit_timer_s = 0.0
+                    aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
+                    aim_right, overtaking = self._apply_rival_overtake_offset(aim_fwd, aim_right, rival, front_obs)
+                    wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
+                    self._last_wheel = wheel
+                    self._last_speed = speed
+                    return GateControlDecision(
+                        command=ControlCommand(wheel=wheel, speed=speed),
+                        mode="APPROACH_GATE",
+                        target_gate=self._target_gate,
+                        gates_passed=self._gates_passed,
+                        just_passed_gate=None,
+                        last_split_time_s=self._split_times[-1] if self._split_times else None,
+                        split_times=tuple(self._split_times),
+                        rival_alert=overtaking or rival_ahead,
+                    )
+
+                # Still approaching straight into the opening: keep gently centering toward gate middle
+                trim = max(-12.0, min(12.0, front_obs.right_m * 85.0))
+                self._commit_wheel = 0.7 * self._commit_wheel + 0.3 * (WHEEL_CENTER + trim)
+                cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
+                self._last_wheel = cmd.wheel
+                self._last_speed = cmd.speed
                 return GateControlDecision(
-                    command=ControlCommand(wheel=wheel, speed=speed),
-                    mode="APPROACH_GATE",
+                    command=cmd,
+                    mode=self._mode,
                     target_gate=self._target_gate,
                     gates_passed=self._gates_passed,
                     just_passed_gate=None,
                     last_split_time_s=self._split_times[-1] if self._split_times else None,
                     split_times=tuple(self._split_times),
-                    rival_alert=overtaking or rival_ahead,
                 )
 
-            still_in_front = front_obs is not None and front_obs.forward_m > 0.14
-            # If we already spot Gate k+1 clearly ahead after partial commit, finish pass early!
+            # Target gate front has exited FOV -> accumulate continuous disappearance + follow-through timer!
+            self._commit_clear_timer_s += dt
             next_obs = perception.observation_for(self._target_gate + 1) if not is_finish_gate else None
-            early_min_s = 0.24 / max(0.25, speed_factor)
+            early_clear_min_s = min(1.0, 0.25 / max(0.25, speed_factor))
             early_confirm = (
                 (not is_finish_gate)
-                and self._commit_timer_s >= early_min_s
+                and self._commit_clear_timer_s >= early_clear_min_s
                 and next_obs is not None
                 and next_obs.side == "front"
                 and next_obs.distance_m < 1.15
-                and front_obs is None
             )
-            if (self._commit_timer_s >= req_dur and not still_in_front) or early_confirm:
+            if self._commit_clear_timer_s >= clear_dur_s or early_confirm:
                 just_passed = self._advance_passed_gate(mapper, perception.timestamp)
                 # Fall through cleanly to next gate on the following frame (or stop if FINISH)
                 if self._mode == "FINISH":
@@ -666,24 +693,7 @@ class GateNavigationController:
                         split_times=tuple(self._split_times),
                     )
                 cmd = ControlCommand(wheel=WHEEL_CENTER, speed=self.config.align_speed_pct)
-            elif self._commit_timer_s >= req_dur and still_in_front:
-                # Never mark gate passed while it is still clearly ahead! Re-align or keep pushing cleanly.
-                assert front_obs is not None
-                if abs(front_obs.right_m) > self.config.pass_trigger_lat_m or front_obs.forward_m > self.config.pass_trigger_fwd_m:
-                    self._mode = "APPROACH_GATE"
-                    self._commit_timer_s = 0.0
-                    aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
-                    wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
-                    cmd = ControlCommand(wheel=wheel, speed=speed)
-                else:
-                    trim = max(-12.0, min(12.0, front_obs.right_m * 85.0))
-                    self._commit_wheel = WHEEL_CENTER + trim
-                    cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
             else:
-                # Keep gentle straight alignment through the arch (refine gently if front still visible)
-                if front_obs is not None:
-                    trim = max(-12.0, min(12.0, front_obs.right_m * 85.0))
-                    self._commit_wheel = 0.7 * self._commit_wheel + 0.3 * (WHEEL_CENTER + trim)
                 cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
 
             self._last_wheel = cmd.wheel
@@ -814,6 +824,7 @@ class GateNavigationController:
             ):
                 self._mode = "COMMIT_PASS"
                 self._commit_timer_s = 0.0
+                self._commit_clear_timer_s = 0.0
                 commit_right = front_obs.right_m
                 if self.config.race_mode and rival.detected and rival.distance_m < 0.32:
                     rival_rel_gate = rival.right_m - front_obs.right_m
@@ -866,6 +877,7 @@ class GateNavigationController:
         ):
             self._mode = "COMMIT_PASS"
             self._commit_timer_s = 0.0
+            self._commit_clear_timer_s = 0.0
             self._commit_wheel = WHEEL_CENTER + max(-8.0, min(8.0, self._last_front_right_m * 60.0))
             cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
             self._last_wheel = cmd.wheel
