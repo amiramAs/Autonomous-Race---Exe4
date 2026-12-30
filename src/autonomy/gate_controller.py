@@ -354,9 +354,9 @@ class GateNavigationController:
             and abs(perception.rival.right_m) < 0.075
         )
         # Golden rule: if the camera clearly sees scene motion consistent with current speed, the car is NOT stuck.
-        # In textured rooms, nose-to-nose bumper wiggle against a close blocking rival can still create
-        # modest pixel motion (2.2..5.5), so allow a higher motion ceiling when a rival is directly in front.
-        motion_cancel_thresh = 6.0 if (close_rival and front_obs is not None) else max(0.85, 2.2 * speed_ratio)
+        # In high-contrast neon/textured arenas, nose-to-nose bumper wiggle against a close blocking rival
+        # creates sharp pixel motion (2.5..8.5) while marker distance stalls; use marker progress + higher ceiling.
+        motion_cancel_thresh = 9.5 if (close_rival and front_obs is not None) else max(0.85, 2.2 * speed_ratio)
         if perception.motion_score >= motion_cancel_thresh:
             self._stuck_timer_s = max(0.0, self._stuck_timer_s - dt * 2.0)
             if front_obs is not None:

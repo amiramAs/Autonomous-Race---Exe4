@@ -47,20 +47,18 @@ TrafficLightSide = Literal["right", "left", "random"]
 ROOM_HALF_SIZE_M: float = 2.0       # 4.0 x 4.0 m indoor room
 SAFE_PROP_HALF_SIZE_M: float = 1.25 # 2.5 x 2.5 m prop-free core around the 2x2 m gate zone
 
-# Distinct vivid/natural cardboard & foamboard colors (BGR) so CV cannot cheat by color
+# Vibrant futuristic neon-blue / electric-cyan racing palette (BGR) with >=5 distinct shades
 _GATE_COLOR_PALETTE_BGR: tuple[tuple[int, int, int], ...] = (
-    (210, 145, 55),   # Racing blue
-    (68, 76, 205),    # Crimson red
-    (64, 168, 86),    # Emerald green
-    (52, 168, 224),   # Amber orange
-    (178, 92, 162),   # Violet
-    (168, 178, 56),   # Teal
-    (130, 162, 198),  # Kraft cardboard tan
-    (222, 226, 232),  # Matte off-white
-    (82, 198, 228),   # Mustard yellow
-    (128, 108, 188),  # Dusty rose
-    (195, 165, 115),  # Sky slate
-    (88, 138, 108),   # Olive cardboard
+    (255, 220, 45),   # Electric neon cyan-blue
+    (255, 190, 30),   # Cyber azure
+    (245, 235, 70),   # Ice neon aqua
+    (255, 165, 25),   # Deep laser blue
+    (240, 210, 55),   # Neon sky blue
+    (255, 200, 65),   # Plasma blue
+    (230, 240, 85),   # Arctic cyan
+    (255, 175, 45),   # Cobalt neon
+    (250, 215, 35),   # Hyper cyan
+    (235, 195, 60),   # Glacier blue
 )
 
 
