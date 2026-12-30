@@ -48,6 +48,7 @@ class MappedGate:
     weight_sum: float = 1.0
     passed_time: float | None = None
     trusted_anchor_obs: int = 0
+    min_obs_dist_m: float = 99.0
 
     @property
     def yaw_deg(self) -> float:
@@ -59,6 +60,22 @@ class MappedGate:
             self.x_m - standoff_m * math.cos(self.yaw_rad),
             self.y_m - standoff_m * math.sin(self.yaw_rad),
         )
+
+
+@dataclass
+class _PendingGateCandidate:
+    """Unconfirmed single-marker gate buffer requiring consistent multi-frame sightings before mapping."""
+
+    gate_id: int
+    first_seen_time: float
+    last_seen_time: float
+    x_sum: float
+    y_sum: float
+    sin_yaw_sum: float
+    cos_yaw_sum: float
+    w_sum: float
+    min_dist_m: float
+    timestamps: list[float]
 
 
 @dataclass(frozen=True)
@@ -96,18 +113,33 @@ class GateArenaMapper:
         physics_config: CarPhysicsConfig | None = None,
         delay_steps: int = 6,
         max_trail_points: int = 300,
+        single_marker_confirm_obs: int = 4,
+        single_marker_confirm_window_s: float = 1.5,
+        odom_steer_deadband: float = 0.0,
+        odom_steer_expo: float = 1.0,
+        odom_yaw_scale: float = 1.0,
     ) -> None:
         self.physics_config = physics_config or CarPhysicsConfig()
         self.delay_steps = max(0, int(delay_steps))
         self.max_trail_points = max(20, int(max_trail_points))
+        self.single_marker_confirm_obs = max(1, int(single_marker_confirm_obs))
+        self.single_marker_confirm_window_s = max(0.2, float(single_marker_confirm_window_s))
+        self.odom_steer_deadband = max(0.0, min(0.35, float(odom_steer_deadband)))
+        self.odom_steer_expo = max(0.5, min(3.0, float(odom_steer_expo)))
+        self.odom_yaw_scale = max(0.1, min(2.0, float(odom_yaw_scale)))
 
         self.car_x: float = 0.0
         self.car_y: float = 0.0
         self.car_heading: float = 0.0
         self._speed_mps: float = 0.0
         self._steer_rad: float = 0.0
+        self._odom_motion_scale: float = 1.0
+        self._last_target_gate_id: int | None = None
+        self._last_target_dist_m: float | None = None
+        self._pnp_stall_frames: int = 0
         self._cmd_queue: deque[ControlCommand] = deque()
         self._gates: dict[int, MappedGate] = {}
+        self._pending_gates: dict[int, _PendingGateCandidate] = {}
         self._trail: deque[tuple[float, float]] = deque(maxlen=self.max_trail_points)
         self._start_timestamp: float | None = None
         self._last_rel_time: float = 0.0
@@ -126,10 +158,15 @@ class GateArenaMapper:
         self.car_heading = 0.0
         self._speed_mps = 0.0
         self._steer_rad = 0.0
+        self._odom_motion_scale = 1.0
+        self._last_target_gate_id = None
+        self._last_target_dist_m = None
+        self._pnp_stall_frames = 0
         self._cmd_queue.clear()
         for _ in range(self.delay_steps):
             self._cmd_queue.append(ControlCommand.stop())
         self._gates.clear()
+        self._pending_gates.clear()
         self._trail.clear()
         self._trail.append((0.0, 0.0))
         self._start_timestamp = None
@@ -152,7 +189,7 @@ class GateArenaMapper:
             self._cmd_queue.appendleft(pad)
 
     def predict_odometry(self, executed_cmd: ControlCommand, dt: float) -> None:
-        """Advance car dead-reckoning pose using delay-aware kinematic bicycle odometry."""
+        """Advance car dead-reckoning pose using delay-aware, deadband-calibrated, stall-guarded bicycle odometry."""
         if dt <= 0.0:
             return
         self._cmd_queue.append(executed_cmd)
@@ -164,39 +201,96 @@ class GateArenaMapper:
         else:
             target_v = (delayed.speed / 100.0) * cfg.max_reverse_speed_mps
 
-        steer_norm = (delayed.wheel - WHEEL_CENTER) / 50.0
-        target_steer = steer_norm * math.radians(cfg.max_steer_deg)
+        raw_sn = (delayed.wheel - WHEEL_CENTER) / 50.0
+        abs_sn = abs(raw_sn)
+        if abs_sn <= self.odom_steer_deadband:
+            eff_sn = 0.0
+        else:
+            norm_after_db = (abs_sn - self.odom_steer_deadband) / max(1e-4, 1.0 - self.odom_steer_deadband)
+            eff_sn = math.copysign(norm_after_db ** self.odom_steer_expo, raw_sn)
+        target_steer = eff_sn * math.radians(cfg.max_steer_deg)
 
         alpha_v = 1.0 - math.exp(-dt / max(cfg.throttle_tau_s, 1e-4))
         alpha_s = 1.0 - math.exp(-dt / max(cfg.steer_tau_s, 1e-4))
         self._speed_mps += alpha_v * (target_v - self._speed_mps)
         self._steer_rad += alpha_s * (target_steer - self._steer_rad)
 
-        yaw_rate = (self._speed_mps / cfg.wheelbase_m) * math.tan(self._steer_rad)
+        # Pause/attenuate integration when camera detects a physical stall (e.g. scraping against a cup)
+        v_eff = self._speed_mps * self._odom_motion_scale
+        yaw_rate = (v_eff / cfg.wheelbase_m) * math.tan(self._steer_rad) * self.odom_yaw_scale
         mid_h = self.car_heading + 0.5 * yaw_rate * dt
-        self.car_x += self._speed_mps * math.cos(mid_h) * dt
-        self.car_y += self._speed_mps * math.sin(mid_h) * dt
+        self.car_x += v_eff * math.cos(mid_h) * dt
+        self.car_y += v_eff * math.sin(mid_h) * dt
         self.car_heading = wrap_angle(self.car_heading + yaw_rate * dt)
 
         if not self._trail or math.hypot(self.car_x - self._trail[-1][0], self.car_y - self._trail[-1][1]) >= 0.025:
             self._trail.append((self.car_x, self.car_y))
 
-    def _obs_to_world_gate_pose(self, obs: GateObservation) -> tuple[float, float, float]:
-        c, s = math.cos(self.car_heading), math.sin(self.car_heading)
-        gx = self.car_x + obs.forward_m * c - obs.right_m * s
-        gy = self.car_y + obs.forward_m * s + obs.right_m * c
-        gyaw = wrap_angle(self.car_heading + obs.rel_gate_yaw_rad)
+    @staticmethod
+    def _obs_to_world_from_pose(
+        obs: GateObservation,
+        car_x: float,
+        car_y: float,
+        car_heading: float,
+    ) -> tuple[float, float, float]:
+        c, s = math.cos(car_heading), math.sin(car_heading)
+        gx = car_x + obs.forward_m * c - obs.right_m * s
+        gy = car_y + obs.forward_m * s + obs.right_m * c
+        gyaw = wrap_angle(car_heading + obs.rel_gate_yaw_rad)
         return gx, gy, gyaw
+
+    def _obs_to_world_gate_pose(self, obs: GateObservation) -> tuple[float, float, float]:
+        return self._obs_to_world_from_pose(obs, self.car_x, self.car_y, self.car_heading)
 
     @staticmethod
     def _obs_quality_weight(obs: GateObservation) -> float:
-        """Strongly favor close, straight-on multi-marker observations over far or oblique glimpses."""
+        """Strongly favor close (0.25-0.55m), straight-on multi-marker observations over far or oblique glimpses."""
         n_m = len(obs.marker_ids)
         base = 4.0 if n_m >= 3 else 2.2 if n_m == 2 else 0.5
         d = max(0.22, obs.distance_m)
         inv_dist3 = 1.0 / (d * d * d)
+        far_penalty = 0.35 if obs.distance_m > 0.65 else 1.0
         cos_view = max(0.15, math.cos(min(math.pi * 0.49, abs(obs.rel_gate_yaw_rad))))
-        return max(0.02, min(30.0, base * inv_dist3 * (cos_view * cos_view)))
+        return max(0.02, min(40.0, base * inv_dist3 * far_penalty * (cos_view * cos_view)))
+
+    def _update_stall_motion_scale(self, perception: GatePerceptionState) -> None:
+        """Attenuate odometry integration when optical motion and PnP depth show the car is physically stalled."""
+        m_score = float(perception.motion_score)
+        if m_score < 0.55:
+            scale = 0.0
+        elif m_score < 1.35:
+            scale = (m_score - 0.55) / 0.80
+        else:
+            scale = 1.0
+
+        t_obs = perception.target_observation
+        if (
+            self._speed_mps > 0.06
+            and t_obs is not None
+            and t_obs.side == "front"
+        ):
+            if (
+                self._last_target_gate_id == t_obs.gate_number
+                and self._last_target_dist_m is not None
+                and (self._last_target_dist_m - t_obs.distance_m) < 0.0025
+            ):
+                self._pnp_stall_frames += 1
+            else:
+                self._pnp_stall_frames = 0
+            self._last_target_gate_id = t_obs.gate_number
+            self._last_target_dist_m = t_obs.distance_m
+            if self._pnp_stall_frames >= 4 and m_score < 2.2:
+                scale = min(scale, 0.15)
+        else:
+            self._pnp_stall_frames = 0
+            if t_obs is not None and t_obs.side == "front":
+                self._last_target_gate_id = t_obs.gate_number
+                self._last_target_dist_m = t_obs.distance_m
+            else:
+                self._last_target_gate_id = None
+                self._last_target_dist_m = None
+
+        self._odom_motion_scale = max(0.0, min(1.0, scale))
 
     def update(self, perception: GatePerceptionState) -> MapSnapshot:
         """Fuse all detected gates in `perception`: localize car against anchored gates, then add/refine gates."""
@@ -208,12 +302,19 @@ class GateArenaMapper:
         rel_time = max(0.0, perception.timestamp - self._start_timestamp)
         self._last_rel_time = rel_time
 
+        self._update_stall_motion_scale(perception)
+
         # Phase 1: Correct car pose drift using well-established multi-marker anchored gates
+        # and compute direct drift-free co-visibility anchor pose for G_a -> G_b relative mapping!
         corr_w_sum = 0.0
         corr_dx = 0.0
         corr_dy = 0.0
         corr_dh_sin = 0.0
         corr_dh_cos = 0.0
+        anchor_x_sum = 0.0
+        anchor_y_sum = 0.0
+        anchor_h_sin = 0.0
+        anchor_h_cos = 0.0
         anchor_ids_used: set[int] = set()
 
         for obs in perception.observations:
@@ -241,9 +342,20 @@ class GateArenaMapper:
             dh = wrap_angle(implied_h - self.car_heading)
             corr_dh_sin += w * math.sin(dh)
             corr_dh_cos += w * math.cos(dh)
+            anchor_x_sum += w * implied_x
+            anchor_y_sum += w * implied_y
+            anchor_h_sin += w * math.sin(implied_h)
+            anchor_h_cos += w * math.cos(implied_h)
             anchor_ids_used.add(obs.gate_number)
 
+        co_vis_pose: tuple[float, float, float] | None = None
         if corr_w_sum > 0.0:
+            # Exact instantaneous car pose implied directly by co-visible anchored gate(s) (zero odometry drift)
+            co_vis_pose = (
+                anchor_x_sum / corr_w_sum,
+                anchor_y_sum / corr_w_sum,
+                math.atan2(anchor_h_sin, anchor_h_cos),
+            )
             # Crisp complementary correction locks car pose to anchored multi-marker gates
             gain_pos = min(0.75, 0.45 + 0.04 * corr_w_sum)
             gain_ang = min(0.70, 0.40 + 0.04 * corr_w_sum)
@@ -251,32 +363,120 @@ class GateArenaMapper:
             self.car_y += gain_pos * (corr_dy / corr_w_sum)
             avg_dh = math.atan2(corr_dh_sin, corr_dh_cos)
             self.car_heading = wrap_angle(self.car_heading + gain_ang * avg_dh)
+        else:
+            # Bearing-only heading anchor from single-marker sightings of already-anchored gates
+            # (bearing_rad is immune to single-marker planar yaw flips and prevents heading lag during motion!)
+            b_w_sum = 0.0
+            b_dh_sin = 0.0
+            b_dh_cos = 0.0
+            for obs in perception.observations:
+                existing = self._gates.get(obs.gate_number)
+                if existing is None or existing.trusted_anchor_obs < 2 or obs.distance_m > 1.25:
+                    continue
+                dx_g = existing.x_m - self.car_x
+                dy_g = existing.y_m - self.car_y
+                if math.hypot(dx_g, dy_g) < 0.18:
+                    continue
+                world_angle = math.atan2(dy_g, dx_g)
+                implied_h = wrap_angle(world_angle - obs.bearing_rad)
+                dh = wrap_angle(implied_h - self.car_heading)
+                if abs(dh) > math.radians(32.0):
+                    continue
+                bw = 1.0 / max(0.25, obs.distance_m)
+                b_w_sum += bw
+                b_dh_sin += bw * math.sin(dh)
+                b_dh_cos += bw * math.cos(dh)
+            if b_w_sum > 0.0:
+                avg_bdh = math.atan2(b_dh_sin, b_dh_cos)
+                self.car_heading = wrap_angle(self.car_heading + 0.40 * avg_bdh)
 
-        # Phase 2: Add newly discovered gates (including distant background gates!) and refine existing ones
+        # Phase 2: Add newly discovered gates (with multi-frame candidate confirmation for single-marker sightings)
+        # and refine existing gates (using direct co-visibility G_a -> G_b when an anchored gate is visible!)
         for obs in perception.observations:
             if obs.distance_m > 2.6:
                 continue
-            gx, gy, gyaw = self._obs_to_world_gate_pose(obs)
-            w = self._obs_quality_weight(obs)
+
+            co_visible_anchored = (co_vis_pose is not None) and (obs.gate_number not in anchor_ids_used)
+            if co_visible_anchored and co_vis_pose is not None:
+                gx, gy, gyaw = self._obs_to_world_from_pose(obs, co_vis_pose[0], co_vis_pose[1], co_vis_pose[2])
+            else:
+                gx, gy, gyaw = self._obs_to_world_gate_pose(obs)
+
+            w = self._obs_quality_weight(obs) * (1.5 if co_visible_anchored else 1.0)
+            # Stricter trust range (<=0.65m multi-marker, or <=0.80m when directly co-visible with an anchored gate)
+            max_trust_dist = 0.80 if co_visible_anchored else 0.65
             is_trusted = (
                 len(obs.marker_ids) >= 2
-                and obs.distance_m <= 0.90
-                and abs(obs.rel_gate_yaw_rad) <= math.radians(48.0)
+                and obs.distance_m <= max_trust_dist
+                and abs(obs.rel_gate_yaw_rad) <= math.radians(42.0)
             )
             existing = self._gates.get(obs.gate_number)
 
             if existing is None:
-                self._gates[obs.gate_number] = MappedGate(
-                    gate_id=obs.gate_number,
-                    first_seen_time=round(rel_time, 3),
-                    last_updated_time=round(rel_time, 3),
-                    x_m=gx,
-                    y_m=gy,
-                    yaw_rad=gyaw,
-                    observations=1,
-                    weight_sum=w if is_trusted else min(w, 0.5),
-                    trusted_anchor_obs=1 if is_trusted else 0,
-                )
+                # Multi-marker detections promote immediately; single-marker detections must pass
+                # multi-frame candidate confirmation (>=4 consistent sightings within 1.5s) to block hallucinations!
+                if len(obs.marker_ids) >= 2 or self.single_marker_confirm_obs <= 1:
+                    pend = self._pending_gates.pop(obs.gate_number, None)
+                    first_t = pend.first_seen_time if (pend is not None and (rel_time - pend.last_seen_time) <= self.single_marker_confirm_window_s) else round(rel_time, 3)
+                    self._gates[obs.gate_number] = MappedGate(
+                        gate_id=obs.gate_number,
+                        first_seen_time=first_t,
+                        last_updated_time=round(rel_time, 3),
+                        x_m=gx,
+                        y_m=gy,
+                        yaw_rad=gyaw,
+                        observations=1,
+                        weight_sum=w if is_trusted else min(w, 0.5),
+                        trusted_anchor_obs=1 if is_trusted else 0,
+                        min_obs_dist_m=obs.distance_m,
+                    )
+                else:
+                    pend = self._pending_gates.get(obs.gate_number)
+                    if pend is not None:
+                        # Prune timestamps outside the sliding confirmation window
+                        fresh_ts = [t for t in pend.timestamps if (rel_time - t) <= self.single_marker_confirm_window_s]
+                        cand_x = pend.x_sum / max(pend.w_sum, 1e-6)
+                        cand_y = pend.y_sum / max(pend.w_sum, 1e-6)
+                        if (not fresh_ts) or math.hypot(gx - cand_x, gy - cand_y) > 0.45:
+                            pend = None
+                        else:
+                            pend.timestamps = fresh_ts
+                    if pend is None:
+                        self._pending_gates[obs.gate_number] = _PendingGateCandidate(
+                            gate_id=obs.gate_number,
+                            first_seen_time=round(rel_time, 3),
+                            last_seen_time=round(rel_time, 3),
+                            x_sum=gx * w,
+                            y_sum=gy * w,
+                            sin_yaw_sum=math.sin(gyaw) * w,
+                            cos_yaw_sum=math.cos(gyaw) * w,
+                            w_sum=w,
+                            min_dist_m=obs.distance_m,
+                            timestamps=[rel_time],
+                        )
+                    else:
+                        pend.last_seen_time = round(rel_time, 3)
+                        pend.x_sum += gx * w
+                        pend.y_sum += gy * w
+                        pend.sin_yaw_sum += math.sin(gyaw) * w
+                        pend.cos_yaw_sum += math.cos(gyaw) * w
+                        pend.w_sum += w
+                        pend.min_dist_m = min(pend.min_dist_m, obs.distance_m)
+                        pend.timestamps.append(rel_time)
+                        if len(pend.timestamps) >= self.single_marker_confirm_obs:
+                            self._pending_gates.pop(obs.gate_number, None)
+                            self._gates[obs.gate_number] = MappedGate(
+                                gate_id=obs.gate_number,
+                                first_seen_time=pend.first_seen_time,
+                                last_updated_time=round(rel_time, 3),
+                                x_m=pend.x_sum / max(pend.w_sum, 1e-6),
+                                y_m=pend.y_sum / max(pend.w_sum, 1e-6),
+                                yaw_rad=math.atan2(pend.sin_yaw_sum, pend.cos_yaw_sum),
+                                observations=len(pend.timestamps),
+                                weight_sum=min(pend.w_sum, 0.8),
+                                trusted_anchor_obs=0,
+                                min_obs_dist_m=pend.min_dist_m,
+                            )
             else:
                 # Never let single-marker IPPE planar mirror flips corrupt a gate that already has multi-marker views
                 if existing.trusted_anchor_obs > 0 and len(obs.marker_ids) < 2:
@@ -284,13 +484,14 @@ class GateArenaMapper:
                     existing.last_updated_time = round(rel_time, 3)
                     continue
                 if existing.trusted_anchor_obs == 0 and is_trusted:
-                    # First multi-marker observation cleanly replaces prior far/single-marker guesses
+                    # First close/co-visible multi-marker observation cleanly replaces prior far/single-marker guesses
                     existing.x_m = gx
                     existing.y_m = gy
                     existing.yaw_rad = gyaw
                     existing.weight_sum = w
                     existing.observations += 1
                     existing.trusted_anchor_obs = 1
+                    existing.min_obs_dist_m = min(existing.min_obs_dist_m, obs.distance_m)
                     existing.last_updated_time = round(rel_time, 3)
                     continue
                 # Reject obvious far single-marker outliers once a gate has strong close observations
@@ -301,8 +502,12 @@ class GateArenaMapper:
                     # Cap accumulated weight of far/single-marker sightings so a close multi-marker view dominates
                     new_w_sum = min(1.5, existing.weight_sum + min(w, 0.25))
                     alpha = min(1.0, w / max(new_w_sum, 1e-6))
-                elif obs.gate_number in anchor_ids_used and len(anchor_ids_used) == 1:
-                    # Do not drag a sole active anchor gate with un-corrected odometry drift
+                elif (
+                    obs.gate_number in anchor_ids_used
+                    and len(anchor_ids_used) == 1
+                    and existing.min_obs_dist_m <= 0.65
+                ):
+                    # Do not drag a sole close-anchored gate with un-corrected odometry drift
                     new_w_sum = min(150.0, existing.weight_sum + 0.1 * w)
                     alpha = min(0.05, (0.1 * w) / max(new_w_sum, 1e-6))
                 else:
@@ -314,6 +519,7 @@ class GateArenaMapper:
                 existing.yaw_rad = wrap_angle(existing.yaw_rad + alpha * dyaw)
                 existing.weight_sum = new_w_sum
                 existing.observations += 1
+                existing.min_obs_dist_m = min(existing.min_obs_dist_m, obs.distance_m)
                 if is_trusted:
                     existing.trusted_anchor_obs += 1
                 existing.last_updated_time = round(rel_time, 3)
@@ -378,6 +584,7 @@ class GateArenaMapper:
                 weight_sum=g.weight_sum,
                 passed_time=g.passed_time,
                 trusted_anchor_obs=g.trusted_anchor_obs,
+                min_obs_dist_m=g.min_obs_dist_m,
             )
             for gid, g in self._gates.items()
         }

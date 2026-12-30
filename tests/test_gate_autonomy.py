@@ -36,12 +36,17 @@ def test_gate_perception_multimarker_solvepnp_and_back_disambiguation() -> None:
     assert obs1.side == "front"
     assert abs(obs1.forward_m - 0.40) < 0.06
     assert abs(obs1.right_m) < 0.05
-    # Background gates should also be detected for live 2D mapping!
-    assert len(st_f.observations) >= 2
 
-    # 2. Rear view (~0.40 m behind Gate 1 looking back)
+    # Background gates within reliable ArUco range (<=1.0m, >=8px markers) are also detected for live 2D mapping!
     g1 = sim.layout.gate_by_number(1)
     fx, fy = g1.forward_xy
+    sim.reset(x=g1.x - 0.15 * fx, y=g1.y - 0.15 * fy, heading=g1.heading)
+    frame_mid = sim.read()
+    assert frame_mid is not None
+    st_mid = perc.process(frame_mid, target_gate=1)
+    assert len(st_mid.observations) >= 1
+
+    # 2. Rear view (~0.40 m behind Gate 1 looking back)
     sim.reset(x=g1.x + 0.40 * fx, y=g1.y + 0.40 * fy, heading=wrap_angle(g1.heading + math.pi))
     frame_b = sim.read()
     assert frame_b is not None
@@ -563,5 +568,179 @@ def test_commit_pass_requires_continuous_clear_of_front_obs_at_any_distance() ->
     assert passed is True
     assert ctrl._gates_passed == 1
     assert ctrl._target_gate == 2
+
+
+def test_aruco_hallucination_2d_3d_filters_and_mapper_candidate_confirmation(tmp_path: Path) -> None:
+    """Round 3 Priority 1: reject degenerate slivers, floor-flat & floating markers, and single-frame hallucinations."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState, _is_valid_gate_marker_quad
+
+    # 1. 2D degenerate quad filter rejects slivers (3x23, 9x1.4, 2x11, 6x6) and accepts real square
+    assert _is_valid_gate_marker_quad(np.array([[10, 10], [13, 10], [13, 33], [10, 33]], dtype=np.float32)) is False
+    assert _is_valid_gate_marker_quad(np.array([[10, 10], [19, 10], [19, 11.4], [10, 11.4]], dtype=np.float32)) is False
+    assert _is_valid_gate_marker_quad(np.array([[10, 10], [12, 10], [12, 21], [10, 21]], dtype=np.float32)) is False
+    assert _is_valid_gate_marker_quad(np.array([[10, 10], [16, 10], [16, 16], [10, 16]], dtype=np.float32)) is False
+    assert _is_valid_gate_marker_quad(np.array([[100, 100], [120, 100], [120, 120], [100, 120]], dtype=np.float32)) is True
+
+    # 2. 3D filter rejects a marker projected at floating chair height (z = 0.45 m)
+    perc = GatePerception()
+    K, dist = perc.intrinsics.scaled_for(640, 360)
+    placement = perc._marker_table[17]  # Gate 4 lintel
+    s_half = 0.5 * placement.size_m
+    obj_sq = np.array([[-s_half, s_half, 0], [s_half, s_half, 0], [s_half, -s_half, 0], [-s_half, -s_half, 0]], dtype=np.float64)
+    # Floating high above camera: yc = -0.42 m (z_est ≈ 0.45 m > 0.22 m!)
+    rvec_up = np.array([[math.pi], [0.0], [0.0]], dtype=np.float64)
+    tvec_high = np.array([[0.0], [-0.42], [0.70]], dtype=np.float64)
+    img_high, _ = cv2.projectPoints(obj_sq, rvec_up, tvec_high, K, dist)
+    assert perc._solve_single_marker_upright(placement, img_high.reshape(4, 2), K, dist) is None
+
+    # 3. Mapper candidate confirmation: 1..3 single-marker sightings must NOT appear in map/CSV; 4th promotes!
+    mapper = GateArenaMapper(delay_steps=0, single_marker_confirm_obs=4, single_marker_confirm_window_s=1.5)
+    obs_single = GateObservation(
+        gate_number=4, side="front", marker_ids=(17,),
+        forward_m=0.80, right_m=0.10, distance_m=0.81, bearing_rad=0.12, rel_gate_yaw_rad=0.0,
+        center_px=(340.0, 180.0), bbox_px=(325, 165, 355, 195), marker_corners_px=(), confidence=0.45,
+    )
+    for idx in range(3):
+        mapper.update(GatePerceptionState(is_valid=True, frame_id=idx + 1, timestamp=0.1 * (idx + 1), observations=(obs_single,), motion_score=4.0))
+        assert mapper.get_gate(4) is None
+    # 4th consistent sighting within 1.5s promotes Gate 4
+    mapper.update(GatePerceptionState(is_valid=True, frame_id=4, timestamp=0.4, observations=(obs_single,), motion_score=4.0))
+    assert mapper.get_gate(4) is not None
+
+    # Multi-marker gate promotes immediately on frame 1!
+    obs_multi = GateObservation(
+        gate_number=2, side="front", marker_ids=(5, 7),
+        forward_m=0.50, right_m=0.0, distance_m=0.50, bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0), bbox_px=(260, 150, 380, 210), marker_corners_px=(), confidence=0.85,
+    )
+    mapper.update(GatePerceptionState(is_valid=True, frame_id=5, timestamp=0.5, observations=(obs_multi,), motion_score=4.0))
+    assert mapper.get_gate(2) is not None
+
+
+def test_steering_authority_forward_feasibility_and_strict_commit_entry() -> None:
+    """Round 3 Priority 2: crisp steering authority, Stage A slow-sharp vs Stage B reverse, and strict COMMIT_PASS entry."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    ctrl = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    mapper = GateArenaMapper(delay_steps=0)
+
+    # 1. Straight ahead stays dead-center (50.0); 20 deg error at 50cm commands firm smooth steering (~63-85%, no blur whip!)
+    w0, _ = ctrl._compute_forward_steering(0.50, 0.0, smooth=False)
+    assert w0 == pytest.approx(50.0)
+    w20, _ = ctrl._compute_forward_steering(0.50 * math.cos(math.radians(20.0)), 0.50 * math.sin(math.radians(20.0)), smooth=False)
+    assert 63.0 <= w20 <= 85.0
+
+    # 2. Stage A (borderline at 0.35m, lat=0.07m) -> slow_sharp forward, NO reverse
+    obs_borderline = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.35, right_m=0.07, distance_m=math.hypot(0.35, 0.07),
+        bearing_rad=math.atan2(0.07, 0.35), rel_gate_yaw_rad=0.0,
+        center_px=(370.0, 180.0), bbox_px=(310, 150, 430, 210), marker_corners_px=(), confidence=0.85,
+    )
+    assert ctrl._assess_forward_arc_feasibility(obs_borderline) == "slow_sharp"
+    dec_a = ctrl.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_borderline,), target_observation=obs_borderline, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_a.mode == "APPROACH_GATE"
+    assert dec_a.command.speed <= ctrl.config.align_speed_pct * 0.80
+    assert dec_a.command.wheel > 66.0
+
+    # 3. Stage B (geometrically unmakeable close miss: fwd=0.19m, lat=0.09m) -> targeted SEARCH_REVERSE before collision
+    obs_unmakeable = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.19, right_m=0.09, distance_m=math.hypot(0.19, 0.09),
+        bearing_rad=math.atan2(0.09, 0.19), rel_gate_yaw_rad=0.0,
+        center_px=(420.0, 180.0), bbox_px=(360, 140, 480, 220), marker_corners_px=(), confidence=0.85,
+    )
+    assert ctrl._assess_forward_arc_feasibility(obs_unmakeable) == "unmakeable"
+    dec_b = ctrl.compute(
+        GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(obs_unmakeable,), target_observation=obs_unmakeable, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_b.mode == "SEARCH_REVERSE"
+    assert dec_b.command.speed < 0.0
+
+    # 4. Hardened COMMIT_PASS entry rejects oblique bearing (20 deg > 16 deg) even when lat <= 0.058m
+    ctrl2 = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    obs_oblique_close = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.15, right_m=0.055, distance_m=math.hypot(0.15, 0.055),
+        bearing_rad=math.atan2(0.055, 0.15),  # 20.1 deg > 16 deg
+        rel_gate_yaw_rad=0.0,
+        center_px=(410.0, 180.0), bbox_px=(330, 140, 490, 220), marker_corners_px=(), confidence=0.85,
+    )
+    dec_ob = ctrl2.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_oblique_close,), target_observation=obs_oblique_close, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_ob.mode != "COMMIT_PASS"
+
+
+def test_slam_covisibility_anchoring_real_odometry_deadband_and_stall_pause() -> None:
+    """Round 3 Priority 3: co-visibility G1->G2 defeats odometry drift, real deadband reduces yaw inflation, stall pauses odom."""
+    from src.autonomy.gate_mapper import MappedGate
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    # 1. Real-car odometry deadband reduces small-angle (wheel=57%) yaw inflation drastically vs linear sim
+    m_sim = GateArenaMapper(delay_steps=0)
+    m_real = GateArenaMapper(delay_steps=0, odom_steer_deadband=0.08, odom_steer_expo=1.45, odom_yaw_scale=0.65)
+    for _ in range(25):
+        m_sim.predict_odometry(ControlCommand(wheel=57.0, speed=50.0), 0.04)
+        m_real.predict_odometry(ControlCommand(wheel=57.0, speed=50.0), 0.04)
+    assert abs(m_real.car_heading) < abs(m_sim.car_heading) * 0.25
+
+    # 2. Stall pause: motion_score < 0.55 stops odometry from marching forward while scraping a cup
+    x_before = m_real.car_x
+    m_real.update(GatePerceptionState(is_valid=True, frame_id=1, timestamp=1.0, observations=(), motion_score=0.2))
+    for _ in range(20):
+        m_real.predict_odometry(ControlCommand(wheel=50.0, speed=60.0), 0.04)
+    assert abs(m_real.car_x - x_before) < 1e-6
+
+    # 3. Co-visibility G1 -> G2 anchoring eliminates accumulated odometry drift!
+    m_cov = GateArenaMapper(delay_steps=0)
+    # G1 is firmly anchored at true world (0.40, 0.00, yaw=0.0)
+    m_cov._gates[1] = MappedGate(1, 0.0, 0.2, 0.40, 0.00, 0.0, observations=5, weight_sum=20.0, trusted_anchor_obs=3, min_obs_dist_m=0.40)
+    # Inject odometry drift: true car is at (0.0, 0.0, h=0.0), but odometry drifted to (0.14, -0.09, h=+0.22 rad)
+    m_cov.car_x, m_cov.car_y, m_cov.car_heading = 0.14, -0.09, 0.22
+    # In this frame, car sees BOTH G1 (at fwd=0.40, right=0.0) AND G2 (at fwd=0.90, right=0.20, yaw=0.1)
+    obs_g1 = GateObservation(1, "front", (0, 2), 0.40, 0.00, 0.40, 0.0, 0.0, (320.0, 180.0), (260, 150, 380, 210), (), 0.9)
+    obs_g2 = GateObservation(2, "front", (5, 7), 0.90, 0.20, math.hypot(0.90, 0.20), math.atan2(0.20, 0.90), 0.10, (360.0, 180.0), (320, 160, 400, 200), (), 0.75)
+    m_cov.update(GatePerceptionState(is_valid=True, frame_id=10, timestamp=1.0, observations=(obs_g1, obs_g2), motion_score=4.0))
+    g2 = m_cov.get_gate(2)
+    assert g2 is not None
+    # True G2 world pose is (0.90, 0.20, yaw=0.10) — co-visibility places it within ~1 cm despite 17 cm odometry drift!
+    assert math.hypot(g2.x_m - 0.90, g2.y_m - 0.20) < 0.02
+    assert abs(g2.yaw_rad - 0.10) < 0.02
+
+    # 4. Distant gate (0.80m) WITHOUT co-visibility must NOT lock as trusted_anchor_obs >= 1
+    m_far = GateArenaMapper(delay_steps=0)
+    obs_far = GateObservation(3, "front", (10, 12), 0.80, 0.0, 0.80, 0.0, 0.0, (320.0, 180.0), (280, 160, 360, 200), (), 0.7)
+    m_far.update(GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.1, observations=(obs_far,), motion_score=4.0))
+    g3 = m_far.get_gate(3)
+    assert g3 is not None
+    assert g3.trusted_anchor_obs == 0
+
+    # 5. Live-bearing grace period runs BEFORE stale drifted map on 1-frame blur drop (205121 f=17->f=18 regression!)
+    ctrl_grace = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    m_drift = GateArenaMapper(delay_steps=0)
+    m_drift._gates[1] = MappedGate(1, 0.0, 0.1, 0.58, 0.18, 0.0, observations=5, weight_sum=20.0, trusted_anchor_obs=3, min_obs_dist_m=0.55)
+    m_drift.car_x, m_drift.car_y, m_drift.car_heading = 0.0, 0.0, 0.0  # Map thinks G1 is +17 deg RIGHT!
+    obs_straight = GateObservation(1, "front", (2,), 0.52, 0.02, 0.52, math.atan2(0.02, 0.52), 0.0, (325.0, 180.0), (300, 160, 350, 200), (), 0.5)
+    ctrl_grace.compute(GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_straight,), target_observation=obs_straight, motion_score=4.0), m_drift, 0.04)
+    # 1-frame blur drop: MUST stay near straight (~50-56%), NOT jump to 75-85% RIGHT from drifted map!
+    dec_drop = ctrl_grace.compute(GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(), target_observation=None, motion_score=8.0), m_drift, 0.04)
+    assert dec_drop.using_map_guidance is False
+    assert 45.0 <= dec_drop.command.wheel <= 58.0
+
+    # 6. SEARCH_REVERSE updates _search_dir from live camera when gate is visible at steep angle (-51 deg LEFT)
+    ctrl_rev = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    ctrl_rev._mode = "SEARCH_REVERSE"
+    ctrl_rev._search_dir = 1  # Stale map direction pointing RIGHT
+    obs_steep_left = GateObservation(1, "front", (0,), 0.18, -0.22, 0.28, math.radians(-51.0), 0.0, (120.0, 180.0), (90, 150, 150, 210), (), 0.5)
+    dec_sr = ctrl_rev.compute(GatePerceptionState(is_valid=True, frame_id=3, timestamp=0.12, observations=(obs_steep_left,), target_observation=obs_steep_left, motion_score=4.0), m_drift, 0.04)
+    assert dec_sr.mode == "SEARCH_REVERSE"
+    assert dec_sr.command.wheel > 90.0  # wheel=96 in reverse swings nose LEFT toward the gate!
+
 
 

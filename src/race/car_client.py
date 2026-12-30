@@ -274,7 +274,12 @@ def run_real_car_client(
     source = RtspVideoSource(rtsp_url=proto.rtsp_url, rtsp_transport=rtsp_transport)
     actuator = WifiCarActuator(proto, dry_run=dry_run)
     perception = GatePerception()
-    mapper = GateArenaMapper(delay_steps=6)
+    mapper = GateArenaMapper(
+        delay_steps=6,
+        odom_steer_deadband=0.05,
+        odom_steer_expo=1.10,
+        odom_yaw_scale=0.90,
+    )
     controller = GateNavigationController(
         GateControllerConfig(
             gate_count=perception.spec.gate_count,
@@ -321,6 +326,14 @@ def run_real_car_client(
                 decision = controller.compute(p_state, mapper, dt)
                 unboosted_cmd = cal.scale_command(decision.command, apply_turn_boost=False)
                 scaled_cmd = cal.scale_command(decision.command, apply_turn_boost=True)
+                if (
+                    decision.mode in ("SEARCH_REVERSE", "STUCK_RECOVERY")
+                    and scaled_cmd.speed < 0.0
+                    and abs(scaled_cmd.wheel - WHEEL_CENTER) >= 25.0
+                ):
+                    min_rev = float(controller.config.min_reverse_turn_speed_pct)
+                    if abs(scaled_cmd.speed) < min_rev:
+                        scaled_cmd = ControlCommand(wheel=scaled_cmd.wheel, speed=-min_rev)
                 actuator.send(scaled_cmd)
                 controller.notify_executed_command(unboosted_cmd, dt)
                 mapper.predict_odometry(unboosted_cmd, dt)

@@ -1685,7 +1685,13 @@ class AppSessionManager:
         source = self._real_source_factory(cal)
         actuator = self._real_actuator_factory(cal, dry_run)
         perception = GatePerception()
-        mapper = GateArenaMapper(delay_steps=6)
+        # Real physical RC car has mechanical steering deadband/play near wheel=50%: calibrate odometry yaw profile
+        mapper = GateArenaMapper(
+            delay_steps=6,
+            odom_steer_deadband=0.05,
+            odom_steer_expo=1.10,
+            odom_yaw_scale=0.90,
+        )
         controller = GateNavigationController(
             GateControllerConfig(
                 gate_count=perception.spec.gate_count,
@@ -1798,6 +1804,17 @@ class AppSessionManager:
 
                     unboosted_cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=False)
                     cmd = active_cal.scale_command(raw_cmd, apply_turn_boost=(drive_mode == "autonomous"))
+                    # Ensure full-lock SEARCH_REVERSE / STUCK_RECOVERY never stalls under low auto_speed_pct
+                    if (
+                        drive_mode == "autonomous"
+                        and decision is not None
+                        and decision.mode in ("SEARCH_REVERSE", "STUCK_RECOVERY")
+                        and cmd.speed < 0.0
+                        and abs(cmd.wheel - WHEEL_CENTER) >= 25.0
+                    ):
+                        min_rev = float(controller.config.min_reverse_turn_speed_pct)
+                        if abs(cmd.speed) < min_rev:
+                            cmd = ControlCommand(wheel=cmd.wheel, speed=-min_rev)
                     actuator.send(cmd)
                     controller.notify_executed_command(unboosted_cmd, loop_dt)
                     mapper.predict_odometry(unboosted_cmd, loop_dt)
@@ -1887,7 +1904,13 @@ class AppSessionManager:
             self._active_track_name = f"Gate Rec: {vpath.name}"
 
         perception = GatePerception()
-        mapper = GateArenaMapper(delay_steps=6)
+        # Real physical RC car has mechanical steering deadband/play near wheel=50%: calibrate odometry yaw profile
+        mapper = GateArenaMapper(
+            delay_steps=6,
+            odom_steer_deadband=0.05,
+            odom_steer_expo=1.10,
+            odom_yaw_scale=0.90,
+        )
         controller = GateNavigationController(
             GateControllerConfig(gate_count=perception.spec.gate_count, wait_for_traffic_light=True)
         )

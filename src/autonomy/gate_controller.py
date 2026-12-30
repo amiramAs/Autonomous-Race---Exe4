@@ -45,21 +45,27 @@ class GateControllerConfig:
     align_speed_pct: float = 54.0           # Gentler speed on tight turns / final gate entry (~0.27 m/s)
     commit_speed_pct: float = 65.0          # Straight pass-through speed under arch (~0.32 m/s)
     reverse_speed_pct: float = 60.0         # Controlled reverse arc speed during SEARCH_REVERSE (~0.23 m/s)
-    steer_gain: float = 1.15                # Proportional pure-pursuit gain
-    steer_smooth_alpha: float = 0.55        # Mild command smoothing to prevent servo jitter
+    min_reverse_turn_speed_pct: float = 45.0  # Floor for full-lock physical reverse so wheel scrub never stalls
+    steer_gain: float = 1.55                # Balanced pure-pursuit gain (crisp without rotational blur)
+    steer_expo: float = 0.88                # Mild expo curve keeps gentle angles smooth & sharp angles strong
+    steer_deadband_comp: float = 0.05       # Light servo deadband compensation near wheel=50%
+    steer_smooth_alpha: float = 0.55        # Smooth command filtering to avoid jerky rotational motion blur
     delay_compensation_s: float = 0.24      # Matches ~240 ms physical/simulated loop latency
 
     # Pass confirmation & reverse fallback thresholds
     pass_trigger_fwd_m: float = 0.21        # Front distance where arch entry triggers COMMIT_PASS
-    pass_trigger_lat_m: float = 0.095       # Max lateral offset allowed for clean arch pass (17 cm opening)
+    pass_trigger_lat_m: float = 0.058       # Tight lateral margin inside 17 cm opening (8.5cm half - car half-width)
+    pass_trigger_max_bearing_deg: float = 16.0  # Require straight-ish entry angle before COMMIT_PASS
     close_exit_dist_m: float = 0.30         # If closer than this and gate exits FOV -> COMMIT_PASS
     commit_duration_s: float = 0.44         # Reference pass-through duration (used for safety timeout scaling)
     commit_clear_duration_s: float = 0.35   # Required continuous clear-of-FOV follow-through after gate disappears
     finish_commit_duration_s: float = 0.85  # Extra follow-through on Gate 10 so car crosses finish plane before braking
     lost_grace_s: float = 0.55              # Keep driving forward smoothly on momentary ArUco drops
 
-    # Pre-gate standoff alignment
-    pre_gate_standoff_m: float = 0.22       # Alignment point ahead of gate center for straight entry
+    # Pre-gate standoff alignment & forward-arc geometric feasibility
+    pre_gate_standoff_m: float = 0.26       # Early alignment point ahead of gate center (active from 60-80cm out)
+    min_turn_radius_m: float = 0.22         # Effective minimum turning radius R_min for forward feasibility check
+    safe_gate_half_lat_m: float = 0.055     # Safe lateral half-corridor inside gate opening
     unmakeable_close_m: float = 0.14        # Strictly too close + far off-center to fit -> reverse & re-align
     unmakeable_lat_m: float = 0.125
 
@@ -221,8 +227,15 @@ class GateNavigationController:
                 break
         return pred_yaw, pred_dist
 
-    def _compute_forward_steering(self, fwd_m: float, right_m: float, *, smooth: bool = True) -> tuple[float, float]:
-        """Compute delay-compensated Pure Pursuit wheel % and target forward speed %."""
+    def _compute_forward_steering(
+        self,
+        fwd_m: float,
+        right_m: float,
+        *,
+        smooth: bool = True,
+        slow_sharp: bool = False,
+    ) -> tuple[float, float]:
+        """Compute delay-compensated Pure Pursuit wheel % (with deadband/expo shaping) and target forward speed %."""
         pred_yaw, pred_dist = self._predict_pending_yaw_and_dist()
 
         # Transform target into predicted future car pose after command latency
@@ -236,25 +249,67 @@ class GateNavigationController:
 
         # Pure pursuit curvature kappa = 2*sin(alpha)/L
         kappa = (2.0 * math.sin(alpha)) / lookahead
-        steer_rad = math.atan(self.physics_config.wheelbase_m * kappa * self.config.steer_gain)
+        gain = self.config.steer_gain * (1.20 if slow_sharp else 1.0)
+        steer_rad = math.atan(self.physics_config.wheelbase_m * kappa * gain)
         max_steer = math.radians(self.physics_config.max_steer_deg)
         steer_norm = max(-1.0, min(1.0, steer_rad / max(1e-4, max_steer)))
-        raw_wheel = WHEEL_CENTER + steer_norm * 50.0
 
-        if smooth:
+        # Nonlinear expo + smooth deadband compensation near wheel=50% so 15-25 deg errors produce ~75-90% wheel
+        abs_sn = abs(steer_norm)
+        if abs_sn > 1e-4:
+            db = self.config.steer_deadband_comp * min(1.0, abs_sn / 0.04)
+            shaped = math.copysign(db + (1.0 - db) * (abs_sn ** self.config.steer_expo), steer_norm)
+        else:
+            shaped = 0.0
+        raw_wheel = WHEEL_CENTER + max(-1.0, min(1.0, shaped)) * 50.0
+
+        if smooth and not slow_sharp:
             a = self.config.steer_smooth_alpha
             wheel = a * raw_wheel + (1.0 - a) * self._last_wheel
         else:
             wheel = raw_wheel
         wheel = max(0.0, min(100.0, wheel))
 
-        # Slow smoothly for sharp turns or close gate entry
+        # Slow smoothly for sharp turns or close gate entry (extra proactive slowdown on borderline arcs)
         base_cruise = self.config.race_cruise_speed_pct if self.config.race_mode else self.config.cruise_speed_pct
         steer_effort = abs(wheel - WHEEL_CENTER) / 50.0
-        dist_slow = 1.0 if lookahead > 0.35 else max(0.72, lookahead / 0.35)
-        speed = base_cruise * (1.0 - 0.32 * steer_effort) * dist_slow
-        speed = max(self.config.align_speed_pct * 0.85, min(base_cruise, speed))
+        dist_slow = 1.0 if lookahead > 0.38 else max(0.68, lookahead / 0.38)
+        speed = base_cruise * (1.0 - 0.36 * steer_effort) * dist_slow
+        if slow_sharp:
+            speed = min(speed, self.config.align_speed_pct * 0.78)
+            speed = max(self.config.align_speed_pct * 0.65, speed)
+        else:
+            speed = max(self.config.align_speed_pct * 0.80, min(base_cruise, speed))
         return wheel, speed
+
+    def _assess_forward_arc_feasibility(self, obs: GateObservation) -> Literal["ok", "slow_sharp", "unmakeable"]:
+        """Check geometrically via R_min whether a forward arc can safely enter the gate without clipping pillars."""
+        fwd = obs.forward_m
+        lat = abs(obs.right_m)
+        bearing_deg = abs(math.degrees(obs.bearing_rad))
+        r_min = max(0.10, float(self.config.min_turn_radius_m))
+        safe_lat = float(self.config.safe_gate_half_lat_m)
+
+        # Stage B — Extreme geometric impossibility: turning circle R_min cannot reach |lat| <= safe_lat before gate!
+        req_lat_shift = max(0.0, lat - safe_lat)
+        outside_turn_circle = (
+            fwd < 0.28
+            and obs.distance_m < 0.34
+            and req_lat_shift > 0.0
+            and (fwd * fwd + lat * lat) < (2.0 * r_min * req_lat_shift)
+        )
+        if (
+            outside_turn_circle
+            or (fwd < 0.22 and lat > 0.075)
+            or (fwd < 0.26 and obs.distance_m < 0.30 and bearing_deg > 32.0)
+            or (fwd < self.config.unmakeable_close_m and lat > self.config.unmakeable_lat_m)
+        ):
+            return "unmakeable"
+
+        # Stage A — Borderline close line: proactively slow down and turn hard BEFORE reverse is ever needed!
+        if fwd < 0.45 and (bearing_deg > 15.0 or lat > 0.05):
+            return "slow_sharp"
+        return "ok"
 
     def _enter_stuck_recovery(self, rival: RivalObservation) -> None:
         """Enter short asymmetric STUCK_RECOVERY only when physically pinned/blocked."""
@@ -376,17 +431,24 @@ class GateNavigationController:
 
         return aim_right, overtaking
 
-    def _compute_aim_in_car_frame(self, obs: GateObservation) -> tuple[float, float]:
-        """Blend smoothly from pre-gate alignment standoff point into gate center for square passage.
+    def _compute_aim_in_car_frame(
+        self,
+        obs: GateObservation,
+        *,
+        next_gate_right_rel_m: float | None = None,
+    ) -> tuple[float, float]:
+        """Blend smoothly from early pre-gate centerline standoff (active from 60-80cm) into gate center.
 
         Single-marker observations have unreliable planar yaw (can flip +/-60 deg), so they always
         aim directly at the gate center with zero standoff offset.
+        When Gate k+1's direction is known, gently bias (+/-2.5 cm) entry angle so the car exits Gate k
+        already pointing toward Gate k+1.
         """
-        if len(obs.marker_ids) < 2 or obs.distance_m <= 0.28:
+        if len(obs.marker_ids) < 2 or obs.distance_m <= 0.24:
             return obs.forward_m, obs.right_m
 
-        # Blend standoff linearly from 0 at 0.28 m to pre_gate_standoff_m at 0.55 m
-        blend = min(1.0, (obs.distance_m - 0.28) / 0.27)
+        # Blend standoff smoothly from 0 at 0.24 m to full pre_gate_standoff_m by 0.65 m (early centerline alignment!)
+        blend = min(1.0, (obs.distance_m - 0.24) / 0.41)
         standoff = self.config.pre_gate_standoff_m * blend
 
         # Clamp rel_gate_yaw so noisy oblique estimates cannot swing wildly sideways
@@ -395,6 +457,12 @@ class GateNavigationController:
         # Gate forward (+gy) in car frame is (cos(rel_yaw), sin(rel_yaw))
         pre_fwd = obs.forward_m - standoff * math.cos(clamped_yaw)
         pre_right = obs.right_m - standoff * math.sin(clamped_yaw)
+
+        # Gentle Gate k -> Gate k+1 exit-angle shaping (+/-2.5 cm inside safe gate corridor)
+        if next_gate_right_rel_m is not None and abs(next_gate_right_rel_m) > 0.12 and abs(obs.right_m) < 0.08:
+            # Shift pre-gate standoff slightly opposite to k+1 so the entry arc naturally points toward k+1 on exit!
+            bias = -math.copysign(min(0.025, 0.025 * blend), next_gate_right_rel_m)
+            pre_right += bias
 
         # If pre-gate point ends up behind us, aim straight for the gate center!
         if pre_fwd < 0.08:
@@ -410,6 +478,25 @@ class GateNavigationController:
             return obs.forward_m, obs.right_m
 
         return pre_fwd, pre_right
+
+    def _next_gate_lateral_hint(
+        self,
+        front_obs: GateObservation,
+        perception: GatePerceptionState,
+        snap: MapSnapshot,
+    ) -> float | None:
+        """Return Gate k+1's lateral offset relative to Gate k (in car frame) if visible or trusted-mapped."""
+        if self._target_gate is None or self._target_gate >= self.config.gate_count:
+            return None
+        next_id = self._target_gate + 1
+        next_obs = perception.observation_for(next_id)
+        if next_obs is not None and next_obs.side == "front":
+            return next_obs.right_m - front_obs.right_m
+        mapped_next = snap.gates.get(next_id)
+        if mapped_next is not None and mapped_next.trusted_anchor_obs > 0:
+            _nf, nr = self._world_to_car_frame(mapped_next.x_m, mapped_next.y_m, snap)
+            return nr - front_obs.right_m
+        return None
 
     @staticmethod
     def _mapped_gate_aim_world(mapped: MappedGate, standoff_m: float) -> tuple[float, float]:
@@ -628,17 +715,35 @@ class GateNavigationController:
             # Golden rule: while front_obs is visible at ANY distance, the car is physically BEFORE the gate!
             if front_obs is not None:
                 self._commit_clear_timer_s = 0.0
-                # Abort back to APPROACH_GATE if too far, drifted off-center, or safety timeout elapsed (never fake pass!)
+                feas = self._assess_forward_arc_feasibility(front_obs)
+                # If drifted outside safe corridor (>6.5cm) and already unmakeable -> short targeted reverse before collision!
+                if abs(front_obs.right_m) > 0.065 and feas == "unmakeable":
+                    self._enter_search_reverse(snap)
+                    self._commit_timer_s = 0.0
+                    rev_wheel = 4.0 if front_obs.right_m >= 0.0 else 96.0
+                    self._last_wheel = rev_wheel
+                    self._last_speed = -self.config.reverse_speed_pct
+                    return GateControlDecision(
+                        command=ControlCommand(wheel=rev_wheel, speed=self._last_speed),
+                        mode="SEARCH_REVERSE",
+                        target_gate=self._target_gate,
+                        gates_passed=self._gates_passed,
+                        just_passed_gate=None,
+                        last_split_time_s=self._split_times[-1] if self._split_times else None,
+                        split_times=tuple(self._split_times),
+                    )
+                # Abort back to APPROACH_GATE if too far, drifted >6.5cm off-center, or safety timeout elapsed (never fake pass!)
                 if (
                     front_obs.forward_m > (self.config.pass_trigger_fwd_m + 0.07)
-                    or abs(front_obs.right_m) > (self.config.pass_trigger_lat_m * 1.25)
+                    or abs(front_obs.right_m) > 0.065
                     or self._commit_timer_s >= safety_timeout_s
                 ):
                     self._mode = "APPROACH_GATE"
                     self._commit_timer_s = 0.0
-                    aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
+                    next_hint = self._next_gate_lateral_hint(front_obs, perception, snap)
+                    aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs, next_gate_right_rel_m=next_hint)
                     aim_right, overtaking = self._apply_rival_overtake_offset(aim_fwd, aim_right, rival, front_obs)
-                    wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
+                    wheel, speed = self._compute_forward_steering(aim_fwd, aim_right, slow_sharp=(feas == "slow_sharp"))
                     self._last_wheel = wheel
                     self._last_speed = speed
                     return GateControlDecision(
@@ -652,9 +757,9 @@ class GateNavigationController:
                         rival_alert=overtaking or rival_ahead,
                     )
 
-                # Still approaching straight into the opening: keep gently centering toward gate middle
-                trim = max(-12.0, min(12.0, front_obs.right_m * 85.0))
-                self._commit_wheel = 0.7 * self._commit_wheel + 0.3 * (WHEEL_CENTER + trim)
+                # Still approaching straight into the opening: keep crisp centering authority (up to +/-28%)
+                trim = max(-28.0, min(28.0, front_obs.right_m * 320.0))
+                self._commit_wheel = 0.55 * self._commit_wheel + 0.45 * (WHEEL_CENTER + trim)
                 cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
                 self._last_wheel = cmd.wheel
                 self._last_speed = cmd.speed
@@ -708,30 +813,45 @@ class GateNavigationController:
                 split_times=tuple(self._split_times),
             )
 
-        # 4. SEARCH_REVERSE state (exceptional fallback ONLY when no line-of-sight or rear sighting!)
+        # 4. SEARCH_REVERSE state (exceptional fallback ONLY when no line-of-sight, rear sighting, or unmakeable arc!)
         if self._mode == "SEARCH_REVERSE":
-            # Immediately resume forward APPROACH_GATE as soon as front of target gate is cleanly drivable!
+            # Resume forward APPROACH_GATE once front of target gate is genuinely drivable (with hysteresis to avoid chatter)
             if front_obs is not None:
-                drivable_angle = abs(math.degrees(front_obs.bearing_rad)) < 40.0
-                not_unmakeable = (front_obs.forward_m > self.config.unmakeable_close_m) or (
-                    abs(front_obs.right_m) < self.config.pass_trigger_lat_m * 0.85
+                feas_sr = self._assess_forward_arc_feasibility(front_obs)
+                drivable_angle = abs(math.degrees(front_obs.bearing_rad)) < 36.0
+                cleared_margin = (front_obs.forward_m >= 0.27) or (
+                    abs(front_obs.right_m) <= self.config.safe_gate_half_lat_m
+                    and abs(math.degrees(front_obs.bearing_rad)) <= 22.0
                 )
-                if drivable_angle and not_unmakeable:
+                if feas_sr != "unmakeable" and drivable_angle and (self._search_phase_timer_s >= 0.20 or cleared_margin):
                     self._mode = "APPROACH_GATE"
                     self._lost_timer_s = 0.0
                     # Fall through directly into APPROACH_GATE below!
 
             if self._mode == "SEARCH_REVERSE":
                 self._search_phase_timer_s += dt
+                # If the target gate front IS visible on camera (just at a steep angle), ALWAYS swing nose toward it!
+                if front_obs is not None:
+                    self._search_dir = 1 if front_obs.bearing_rad >= 0.0 else -1
                 # Map-guided direction update if target gate is mapped or visible from behind
-                if mapped_target is not None:
+                elif mapped_target is not None:
                     using_map = True
                     px, py = self._mapped_gate_aim_world(mapped_target, self.config.pre_gate_standoff_m + 0.06)
                     aim_world = (px, py)
                     fwd_p, right_p = self._world_to_car_frame(px, py, snap)
                     bearing_p = math.atan2(right_p, fwd_p)
                     # If the mapped front approach point is now comfortably in front of us, drive forward toward it!
-                    if fwd_p > 0.12 and abs(math.degrees(bearing_p)) < 58.0 and back_obs is None:
+                    # Never bounce back out of SEARCH_REVERSE while live front_obs is still unmakeable (prevents chatter).
+                    live_unmakeable = (front_obs is not None) and (
+                        self._assess_forward_arc_feasibility(front_obs) == "unmakeable"
+                    )
+                    if (
+                        (not live_unmakeable)
+                        and self._search_phase_timer_s >= 0.24
+                        and fwd_p > 0.12
+                        and abs(math.degrees(bearing_p)) < 58.0
+                        and back_obs is None
+                    ):
                         self._mode = "APPROACH_GATE"
                         self._lost_timer_s = 0.0
                         adj_right, ovt = self._apply_rival_overtake_offset(fwd_p, right_p, rival, None)
@@ -798,11 +918,9 @@ class GateNavigationController:
             self._last_front_fwd_m = front_obs.forward_m
             self._last_front_right_m = front_obs.right_m
 
-            # Exceptional close miss (strictly impossible to fit through opening) -> back up!
-            if (
-                front_obs.forward_m < self.config.unmakeable_close_m
-                and abs(front_obs.right_m) > self.config.unmakeable_lat_m
-            ):
+            # Forward Arc Feasibility check (Stage B: extreme geometric impossibility -> reverse BEFORE hitting pillar!)
+            feas = self._assess_forward_arc_feasibility(front_obs)
+            if feas == "unmakeable":
                 self._enter_search_reverse(snap)
                 rev_wheel = 4.0 if front_obs.right_m >= 0.0 else 96.0
                 self._last_wheel = rev_wheel
@@ -817,10 +935,11 @@ class GateNavigationController:
                     split_times=tuple(self._split_times),
                 )
 
-            # Close centered entry into gate arch -> COMMIT_PASS straight through (with side-by-side offset if rival)!
+            # Close centered & straight entry into gate arch -> COMMIT_PASS (strict lat<=5.8cm & |bearing|<=16 deg!)
             if (
                 front_obs.forward_m <= self.config.pass_trigger_fwd_m
                 and abs(front_obs.right_m) <= self.config.pass_trigger_lat_m
+                and abs(math.degrees(front_obs.bearing_rad)) <= self.config.pass_trigger_max_bearing_deg
             ):
                 self._mode = "COMMIT_PASS"
                 self._commit_timer_s = 0.0
@@ -834,7 +953,7 @@ class GateNavigationController:
                             front_obs.right_m - 0.065,
                             min(front_obs.right_m + 0.065, front_obs.right_m + pass_sign * 0.055),
                         )
-                trim = max(-12.0, min(12.0, commit_right * 85.0))
+                trim = max(-24.0, min(24.0, commit_right * 260.0))
                 self._commit_wheel = WHEEL_CENTER + trim
                 cmd = ControlCommand(wheel=self._commit_wheel, speed=self.config.commit_speed_pct)
                 self._last_wheel = cmd.wheel
@@ -850,11 +969,16 @@ class GateNavigationController:
                     rival_alert=rival_ahead,
                 )
 
-            # Normal continuous forward approach (default: overtake around rival on the open side!)
-            aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs)
+            # Normal continuous forward approach (with Stage A proactive slowdown + Gate k->k+1 exit shaping)
+            next_hint = self._next_gate_lateral_hint(front_obs, perception, snap)
+            aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs, next_gate_right_rel_m=next_hint)
             aim_right, overtaking = self._apply_rival_overtake_offset(aim_fwd, aim_right, rival, front_obs)
 
-            wheel, speed = self._compute_forward_steering(aim_fwd, aim_right)
+            wheel, speed = self._compute_forward_steering(
+                aim_fwd,
+                aim_right,
+                slow_sharp=(feas == "slow_sharp"),
+            )
             self._last_wheel = wheel
             self._last_speed = speed
             return GateControlDecision(
@@ -913,6 +1037,26 @@ class GateNavigationController:
         else:
             self._back_obs_streak = 0
 
+        # Check (C-pre): Brief live-bearing grace period BEFORE falling back to drifted SLAM map!
+        # When we JUST saw the target gate directly on camera (< lost_grace_s ago, e.g. 1-frame motion-blur drop),
+        # keep steering smoothly along the fresh live visual bearing instead of letting a drifted map hijack steering.
+        if self._last_front_fwd_m < 3.0 and (self._lost_timer_s + dt) < self.config.lost_grace_s:
+            self._lost_timer_s += dt
+            est_fwd = max(0.25, self._last_front_fwd_m)
+            est_right = est_fwd * math.tan(max(-0.55, min(0.55, self._last_front_bearing_rad)))
+            wheel, speed = self._compute_forward_steering(est_fwd, est_right)
+            self._last_wheel = wheel
+            self._last_speed = min(speed, self.config.align_speed_pct)
+            return GateControlDecision(
+                command=ControlCommand(wheel=wheel, speed=self._last_speed),
+                mode="APPROACH_GATE",
+                target_gate=self._target_gate,
+                gates_passed=self._gates_passed,
+                just_passed_gate=None,
+                last_split_time_s=self._split_times[-1] if self._split_times else None,
+                split_times=tuple(self._split_times),
+            )
+
         # Check (C): Target gate IS already in our 2D map! Keep driving continuously forward in a smooth arc!
         if mapped_target is not None:
             px, py = self._mapped_gate_aim_world(mapped_target, self.config.pre_gate_standoff_m)
@@ -955,12 +1099,11 @@ class GateNavigationController:
                         rival_alert=ovt,
                     )
 
-        # Check (D): Brief grace period driving forward before resorting to reverse search
+        # Check (D): Brief grace period driving forward before resorting to reverse search (unmapped gate)
         self._lost_timer_s += dt
         if self._lost_timer_s < self.config.lost_grace_s:
-            # Gently steer forward along last known bearing
             est_fwd = max(0.25, self._last_front_fwd_m if self._last_front_fwd_m < 5.0 else 0.45)
-            est_right = est_fwd * math.tan(max(-0.6, min(0.6, self._last_front_bearing_rad)))
+            est_right = est_fwd * math.tan(max(-0.55, min(0.55, self._last_front_bearing_rad)))
             wheel, speed = self._compute_forward_steering(est_fwd, est_right)
             self._last_wheel = wheel
             self._last_speed = min(speed, self.config.align_speed_pct)

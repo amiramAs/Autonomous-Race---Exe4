@@ -172,7 +172,33 @@ def _build_aruco_detector(spec: GateArenaSpec, *, min_perimeter_rate: float = 0.
     params.adaptiveThreshWinSizeMax = 23
     params.adaptiveThreshWinSizeStep = 10
     params.minMarkerPerimeterRate = float(min_perimeter_rate)
+    # Zero bit-error correction + stricter Otsu contrast & cell margin eliminate floor/chair hallucinations (ID=17/37)
+    params.errorCorrectionRate = 0.0
+    params.minOtsuStdDev = 8.0
+    params.perspectiveRemoveIgnoredMarginPerCell = 0.18
     return cv2.aruco.ArucoDetector(aruco_dict, params)
+
+
+def _is_valid_gate_marker_quad(corners: np.ndarray) -> bool:
+    """Strict 2D geometric filter rejecting degenerate sliver/micro quads before solvePnP."""
+    pts = corners.reshape(4, 2).astype(np.float64)
+    if not np.all(np.isfinite(pts)):
+        return False
+    edges = [float(np.linalg.norm(pts[(i + 1) % 4] - pts[i])) for i in range(4)]
+    min_edge = min(edges)
+    if min_edge < 8.0:
+        return False
+    area = float(cv2.contourArea(pts.astype(np.float32)))
+    if area < 65.0:
+        return False
+    bw = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+    bh = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    if bh <= 1e-3:
+        return False
+    aspect = bw / bh
+    if aspect < 0.35 or aspect > 2.8:
+        return False
+    return True
 
 
 class GatePerception:
@@ -528,10 +554,21 @@ class GatePerception:
                     # Gate +gz axis (col 2 of r_gc) must point vertically UP in unpitched camera (yc0 ≈ -1)
                     gz_cam0 = self._r_pitch_t @ r_gc[:, 2]
                     up_score = -float(gz_cam0[1])  # +1.0 = perfectly upright
+                    # Reject markers lying flat on the floor (hallucinated floor tiles/scuffs)
+                    if up_score < 0.72:
+                        continue
+                    # Reject high reprojection error candidates (> 2.5 px RMS)
+                    reproj_err = (float(err[0]) if np.ndim(err) > 0 else float(err)) * math.sqrt(2.0)
+                    if reproj_err > 2.5:
+                        continue
+                    # Reject markers at non-physical heights above the floor (chairs/doors/below floor)
+                    t_mc_cam0 = self._r_pitch_t @ t_mc
+                    z_est = self.intrinsics.cam_height_m - float(t_mc_cam0[1])
+                    if not (0.01 <= z_est <= 0.22):
+                        continue
                     # Floor-plane consistency: gate origin (z_world=0) sits cam_height_m below camera (yc0 ≈ +cam_height_m)
                     t_gc_cam0 = self._r_pitch_t @ t_gc
                     floor_err = abs(float(t_gc_cam0[1]) - self.intrinsics.cam_height_m)
-                    reproj_err = float(err[0]) if np.ndim(err) > 0 else float(err)
                     # Strongly prefer upright, floor-grounded solution (eliminates planar flip ambiguity!)
                     score = up_score * 10.0 - 2.5 * min(0.25, floor_err) - 0.15 * reproj_err
                     candidates.append((score, r_gc, t_gc))
@@ -548,6 +585,17 @@ class GatePerception:
             r_mc, _ = cv2.Rodrigues(rv)
             r_gc = r_mc @ r_m2g.T
             t_gc = t_mc - (r_gc @ center_m)
+            gz_cam0 = self._r_pitch_t @ r_gc[:, 2]
+            if -float(gz_cam0[1]) < 0.72:
+                return None
+            t_mc_cam0 = self._r_pitch_t @ t_mc
+            z_est = self.intrinsics.cam_height_m - float(t_mc_cam0[1])
+            if not (0.01 <= z_est <= 0.22):
+                return None
+            proj, _ = cv2.projectPoints(obj_sq, rv, tv, K, dist_coeffs)
+            rms_err = float(np.sqrt(np.mean(np.sum((proj.reshape(4, 2) - img_pts) ** 2, axis=1))))
+            if rms_err > 2.5:
+                return None
             return r_gc, t_gc
 
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -830,6 +878,8 @@ class GatePerception:
                     continue
                 placement = self._marker_table.get(mid)
                 if placement is None:
+                    continue
+                if not _is_valid_gate_marker_quad(c_arr):
                     continue
                 grouped.setdefault((placement.gate_number, placement.side), []).append((placement, c_arr))
                 pts_m = c_arr.reshape(4, 2)
