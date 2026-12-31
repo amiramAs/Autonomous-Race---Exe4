@@ -1493,27 +1493,7 @@ class GateArenaRenderer:
                 if glow_half is not None:
                     self._draw_3d_polyline(glow_half, pts_w, glow_bgr, r_wc, cam_pos, thickness=max(1, chev_t), scale_xy=0.5)
 
-            # 5. Holographic banner ("CHECKPOINT // GATE 0X" or "FINISH LINE // GATE 10") under the arch crown
-            if abs(front_dot) > 0.08 and dist_m > 0.16:
-                b_quad_l = np.array(
-                    [
-                        [-0.068, -0.002, 0.098],
-                        [+0.068, -0.002, 0.098],
-                        [+0.068, -0.002, 0.064],
-                        [-0.068, -0.002, 0.064],
-                    ],
-                    dtype=np.float64,
-                )
-                self._warp_3d_quad_additive(
-                    canvas,
-                    self._hologram_banners[gate.gate_number],
-                    gate.local_points_to_world(b_quad_l),
-                    r_wc,
-                    cam_pos,
-                    gain=0.90,
-                )
-
-        # 6. Exact 3D double-sided ArUco markers (optionally deferred to depth-sorted post-bloom pass)
+        # 5. Exact 3D double-sided ArUco markers (optionally deferred to depth-sorted post-bloom pass)
         if not skip_markers:
             self._render_gate_markers_only(canvas, gate, r_wc, cam_pos, dist_m)
 

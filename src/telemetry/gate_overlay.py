@@ -21,7 +21,7 @@ from src.telemetry.overlay import (
 if TYPE_CHECKING:
     from src.autonomy.gate_controller import GateControlDecision
     from src.autonomy.gate_mapper import MapSnapshot
-    from src.autonomy.gate_perception import GatePerceptionState
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _MAP_SPRITE_FILES: dict[str, str] = {
@@ -215,6 +215,46 @@ def _format_ctrl_pill(
     return "APPROACH", (95, 240, 125), (22, 52, 32)
 
 
+def _render_portal_hologram_banner(
+    gate_number: int,
+    *,
+    is_finish: bool = False,
+    is_back: bool = False,
+) -> np.ndarray:
+    """Pre-render crisp holographic portal header ('CHECKPOINT // GATE 0X') matching simulator neon style."""
+    w, h = 320, 96
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    if is_back:
+        line1 = "REAR GATE"
+        color_bgr = (210, 115, 255)
+    elif is_finish:
+        line1 = "FINISH LINE"
+        color_bgr = (90, 232, 255)
+    else:
+        line1 = "CHECKPOINT"
+        color_bgr = (255, 230, 75)
+    line2 = f"// GATE {gate_number:02d}"
+
+    accent = (min(255, color_bgr[0] // 2 + 40), min(255, color_bgr[1] // 2 + 40), min(255, color_bgr[2] // 2 + 40))
+    cv2.line(img, (22, 11), (w - 22, 11), accent, 1, cv2.LINE_AA)
+    cv2.line(img, (22, h - 10), (w - 22, h - 10), accent, 1, cv2.LINE_AA)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (w1, _), _ = cv2.getTextSize(line1, font, 0.72, 2)
+    (w2, _), _ = cv2.getTextSize(line2, font, 0.96, 2)
+    cv2.putText(img, line1, ((w - w1) // 2, 38), font, 0.72, color_bgr, 2, cv2.LINE_AA)
+    cv2.putText(img, line2, ((w - w2) // 2, 76), font, 0.96, (255, 250, 230), 2, cv2.LINE_AA)
+
+    if is_finish and not is_back:
+        sq = 8
+        for side_x in (14, w - 38):
+            for r in range(6):
+                for c in range(3):
+                    col = (245, 248, 255) if (r + c) % 2 == 0 else (30, 32, 38)
+                    cv2.rectangle(img, (side_x + c * sq, 22 + r * sq), (side_x + (c + 1) * sq, 22 + (r + 1) * sq), col, -1)
+    return img
+
+
 class GateOverlayRenderer:
     """Renders Stage 1-styled modern PC racing HUD, AR gate reticles, checkpoint toast, and realistic 2D minimap."""
 
@@ -237,6 +277,365 @@ class GateOverlayRenderer:
         # Smooth rival heading estimate for realistic top-down rival car sprite orientation
         self._prev_rival_xy: tuple[float, float] | None = None
         self._rival_heading_rad: float | None = None
+
+        # Precompute 3D semicircular portal opening curve (meters in gate-local coords) + cached banners
+        thetas = np.linspace(math.pi, 0.0, 22)
+        portal_pts = np.zeros((len(thetas) + 2, 3), dtype=np.float64)
+        portal_pts[0] = [-0.081, 0.0, 0.002]
+        portal_pts[1:-1, 0] = 0.083 * np.cos(thetas)
+        portal_pts[1:-1, 2] = 0.032 + 0.070 * np.sin(thetas)
+        portal_pts[-1] = [+0.081, 0.0, 0.002]
+        self._portal_inner_pts = portal_pts
+
+        inner_ring = np.zeros((len(thetas) + 2, 3), dtype=np.float64)
+        inner_ring[0] = [-0.074, 0.0, 0.004]
+        inner_ring[1:-1, 0] = 0.076 * np.cos(thetas)
+        inner_ring[1:-1, 2] = 0.032 + 0.063 * np.sin(thetas)
+        inner_ring[-1] = [+0.074, 0.0, 0.004]
+        self._portal_ring_pts = inner_ring
+
+        self._hologram_banners: dict[tuple[int, bool], np.ndarray] = {}
+        self._intrinsics = None
+        self._r_pitch: np.ndarray | None = None
+
+    def _get_banner(self, gate_number: int, *, is_back: bool) -> np.ndarray:
+        key = (int(gate_number), bool(is_back))
+        cached = self._hologram_banners.get(key)
+        if cached is None:
+            cached = _render_portal_hologram_banner(
+                gate_number,
+                is_finish=(gate_number >= self.gate_count),
+                is_back=is_back,
+            )
+            self._hologram_banners[key] = cached
+        return cached
+
+    def _ensure_intrinsics(self) -> tuple[object, np.ndarray]:
+        if self._intrinsics is None or self._r_pitch is None:
+            from src.autonomy.gate_perception import CameraIntrinsics
+
+            intr = CameraIntrinsics.load_or_default()
+            p = math.radians(intr.pitch_deg)
+            cp, sp = math.cos(p), math.sin(p)
+            self._intrinsics = intr
+            self._r_pitch = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
+        return self._intrinsics, self._r_pitch
+
+    def _project_gate_local(
+        self,
+        obs: GateObservation,
+        pts_local: np.ndarray,
+        width: int,
+        height: int,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Project (N, 3) gate-local points into image pixels using obs 3D pose, anchored to obs.center_px."""
+        intr, r_pitch = self._ensure_intrinsics()
+        K, _ = intr.scaled_for(width, height)  # type: ignore[attr-defined]
+        cam_h = float(intr.cam_height_m)       # type: ignore[attr-defined]
+
+        # Clamp steep single-marker yaw spikes so the holographic portal never folds flat
+        yaw = max(-math.radians(52.0), min(math.radians(52.0), float(obs.rel_gate_yaw_rad)))
+        cy, sy = math.cos(yaw), math.sin(yaw)
+
+        # Gate local basis in horizontal car frame (X=right, Y=down, Z=forward):
+        #   +gx -> (cos(yaw), 0, -sin(yaw)), +gy -> (sin(yaw), 0, cos(yaw)), +gz -> (0, -1, 0)
+        def _to_cam(pts: np.ndarray) -> np.ndarray:
+            gx = pts[:, 0]
+            gy = pts[:, 1]
+            gz = pts[:, 2]
+            x0 = float(obs.right_m) + gx * cy + gy * sy
+            y0 = cam_h - gz
+            z0 = float(obs.forward_m) - gx * sy + gy * cy
+            return np.stack([x0, y0, z0], axis=-1) @ r_pitch.T
+
+        # Compute sub-pixel anchor offset at gate opening center (0, 0, 0.052) so overlay locks pixel-perfect
+        ref_cam = _to_cam(np.array([[0.0, 0.0, 0.052]], dtype=np.float64))[0]
+        if ref_cam[2] <= 0.03:
+            return None
+        fx, fy = float(K[0, 0]), float(K[1, 1])
+        cx, cy_k = float(K[0, 2]), float(K[1, 2])
+        ref_u = fx * (ref_cam[0] / ref_cam[2]) + cx
+        ref_v = fy * (ref_cam[1] / ref_cam[2]) + cy_k
+        off_u = float(obs.center_px[0]) - ref_u
+        off_v = float(obs.center_px[1]) - ref_v
+
+        cam_pts = _to_cam(pts_local)
+        zc = cam_pts[:, 2]
+        if np.any(zc <= 0.03):
+            return None
+        u = fx * (cam_pts[:, 0] / zc) + cx + off_u
+        v = fy * (cam_pts[:, 1] / zc) + cy_k + off_v
+        return np.stack([u, v], axis=-1), zc
+
+    def _draw_neon_portal_aura(
+        self,
+        canvas: np.ndarray,
+        glow_half: np.ndarray,
+        obs: GateObservation,
+        *,
+        is_target: bool,
+        timestamp: float,
+        scale: float,
+        hud_h: int,
+    ) -> None:
+        """Draw translucent neon blue portal aura, inward glowing arrows, and holographic gate number inside gate."""
+        h, w = canvas.shape[:2]
+        if obs.distance_m < 0.14 or obs.distance_m > 2.2:
+            return
+
+        is_back = obs.side == "back"
+        is_finish = obs.gate_number >= self.gate_count
+        if is_back:
+            fill_bgr = (180, 65, 220)
+            neon_bgr = (210, 95, 255)
+            core_bgr = (255, 210, 255)
+        elif is_finish:
+            fill_bgr = (45, 195, 245)
+            neon_bgr = (65, 220, 255)
+            core_bgr = (225, 252, 255)
+        else:
+            fill_bgr = (245, 175, 25)
+            neon_bgr = (255, 215, 45)
+            core_bgr = (255, 248, 200)
+
+        proj_portal = self._project_gate_local(obs, self._portal_inner_pts, w, h)
+        if proj_portal is None:
+            return
+        uv_p, _ = proj_portal
+        # Clip top softly to stay below HUD bar
+        uv_clipped = uv_p.copy()
+        uv_clipped[:, 1] = np.maximum(float(hud_h + 1), uv_clipped[:, 1])
+        poly = np.round(uv_clipped).astype(np.int32)
+
+        x1 = max(0, int(np.min(poly[:, 0])))
+        y1 = max(hud_h + 1, int(np.min(poly[:, 1])))
+        x2 = min(w, int(np.max(poly[:, 0])) + 1)
+        y2 = min(h, int(np.max(poly[:, 1])) + 1)
+        if (x2 - x1) < 12 or (y2 - y1) < 10:
+            return
+
+        # 1. Translucent neon-blue portal energy field inside the gate opening
+        fill_alpha = 0.23 if is_target else 0.13
+        roi = canvas[y1:y2, x1:x2]
+        ov = roi.copy()
+        poly_local = poly - np.array([[x1, y1]], dtype=np.int32)
+        cv2.fillPoly(ov, [poly_local], fill_bgr, cv2.LINE_AA)
+        cv2.addWeighted(ov, fill_alpha, roi, 1.0 - fill_alpha, 0.0, dst=roi)
+
+        # Glowing curved neon energy rim along the semicircular inner portal edge
+        rim_pts = poly[1:-1].reshape(-1, 1, 2)
+        rim_t = max(1, int(round((2.0 if is_target else 1.2) * scale)))
+        cv2.polylines(canvas, [rim_pts], False, neon_bgr, rim_t, cv2.LINE_AA)
+        cv2.polylines(glow_half, [np.round(uv_clipped[1:-1] * 0.5).astype(np.int32).reshape(-1, 1, 2)], False, neon_bgr, max(2, rim_t), cv2.LINE_AA)
+
+        # Subtle inner concentric neon arc for futuristic portal depth
+        proj_ring = self._project_gate_local(obs, self._portal_ring_pts, w, h)
+        if proj_ring is not None and is_target:
+            uv_r = proj_ring[0].copy()
+            uv_r[:, 1] = np.maximum(float(hud_h + 1), uv_r[:, 1])
+            cv2.polylines(canvas, [np.round(uv_r[1:-1]).astype(np.int32).reshape(-1, 1, 2)], False, core_bgr, 1, cv2.LINE_AA)
+
+        # 2. Animated glowing inward arrows (>>> on left, <<< on right) pointing toward gate center
+        if is_target or obs.distance_m < 0.95:
+            phase = (float(timestamp) * 2.4) % 1.0
+            n_chev = 3 if is_target else 2
+            arr_t = max(1, int(round((1.7 if is_target else 1.1) * scale)))
+            for side_s in (-1.0, 1.0):
+                for k in range(n_chev):
+                    pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * (phase - 0.26 * k))
+                    base_x = side_s * (0.068 - 0.0135 * k)
+                    tip_x = base_x - side_s * 0.0085
+                    z_mid = 0.048
+                    chev_l = np.array(
+                        [
+                            [base_x, 0.0, z_mid + 0.0095],
+                            [tip_x, 0.0, z_mid],
+                            [base_x, 0.0, z_mid - 0.0095],
+                        ],
+                        dtype=np.float64,
+                    )
+                    proj_c = self._project_gate_local(obs, chev_l, w, h)
+                    if proj_c is None:
+                        continue
+                    uv_c = proj_c[0]
+                    if float(np.min(uv_c[:, 1])) <= hud_h + 2:
+                        continue
+                    bright = 0.55 + 0.45 * pulse
+                    c_draw = (
+                        int(min(255, core_bgr[0] * bright)),
+                        int(min(255, core_bgr[1] * bright)),
+                        int(min(255, core_bgr[2] * bright)),
+                    )
+                    g_draw = (
+                        int(min(255, neon_bgr[0] * bright)),
+                        int(min(255, neon_bgr[1] * bright)),
+                        int(min(255, neon_bgr[2] * bright)),
+                    )
+                    pts_i = np.round(uv_c).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.polylines(canvas, [pts_i], False, c_draw, arr_t, cv2.LINE_AA)
+                    cv2.polylines(glow_half, [np.round(uv_c * 0.5).astype(np.int32).reshape(-1, 1, 2)], False, g_draw, max(1, arr_t), cv2.LINE_AA)
+
+        # 3. Holographic gate header ("CHECKPOINT // GATE 0X") centered inside the upper portal opening
+        if (x2 - x1) >= int(round(36 * scale)):
+            # Mirror horizontal coords on back side so text always reads left-to-right!
+            r_sign = -1.0 if is_back else 1.0
+            b_quad_l = np.array(
+                [
+                    [-0.066 * r_sign, 0.0, 0.096],
+                    [+0.066 * r_sign, 0.0, 0.096],
+                    [+0.066 * r_sign, 0.0, 0.062],
+                    [-0.066 * r_sign, 0.0, 0.062],
+                ],
+                dtype=np.float64,
+            )
+            proj_b = self._project_gate_local(obs, b_quad_l, w, h)
+            if proj_b is not None:
+                dst_uv = proj_b[0].astype(np.float32)
+                bx1 = max(0, int(math.floor(float(np.min(dst_uv[:, 0])))) - 1)
+                by1 = max(hud_h + 1, int(math.floor(float(np.min(dst_uv[:, 1])))) - 1)
+                bx2 = min(w, int(math.ceil(float(np.max(dst_uv[:, 0])))) + 2)
+                by2 = min(h, int(math.ceil(float(np.max(dst_uv[:, 1])))) + 2)
+                bw_b, bh_b = bx2 - bx1, by2 - by1
+                if bw_b >= 16 and bh_b >= 8:
+                    banner = self._get_banner(obs.gate_number, is_back=is_back)
+                    th_b, tw_b = banner.shape[:2]
+                    src_uv = np.array([[0, 0], [tw_b - 1, 0], [tw_b - 1, th_b - 1], [0, th_b - 1]], dtype=np.float32)
+                    dst_local = dst_uv - np.array([[float(bx1), float(by1)]], dtype=np.float32)
+                    H = cv2.getPerspectiveTransform(src_uv, dst_local)
+                    if np.all(np.isfinite(H)):
+                        warped = cv2.warpPerspective(banner, H, (bw_b, bh_b), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                        roi_b = canvas[by1:by2, bx1:bx2]
+                        # Soft text-shaped glow shadow (zero rectangular box corners!) + crisp additive neon text
+                        lum = np.max(warped, axis=2)
+                        txt_glow = cv2.GaussianBlur(lum, (7, 7), 2.0).astype(np.float32) / 255.0
+                        darken = (1.0 - 0.38 * txt_glow)[:, :, None]
+                        base_sub = (roi_b.astype(np.float32) * darken).astype(np.uint8)
+                        gain = 0.98 if is_target else 0.72
+                        roi_b[:] = cv2.addWeighted(base_sub, 1.0, warped, gain, 0.0)
+
+    @staticmethod
+    def _draw_neon_guidance_beam(
+        canvas: np.ndarray,
+        glow_half: np.ndarray,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        *,
+        is_front: bool,
+        timestamp: float,
+        scale: float,
+        hud_h: int,
+    ) -> None:
+        """Render a PC racing-game neon curved guidance beam, flowing chevrons, and glowing HUD target reticle."""
+        h, w = canvas.shape[:2]
+        sx, sy = float(start_xy[0]), float(start_xy[1])
+        ex, ey = float(end_xy[0]), float(end_xy[1])
+        neon_bgr = (255, 218, 45) if is_front else (45, 185, 255)
+        deep_bgr = (240, 155, 15) if is_front else (30, 130, 235)
+        core_bgr = (255, 252, 225) if is_front else (195, 240, 255)
+
+        if is_front and ey < sy - 10.0:
+            # Smooth quadratic Bezier trajectory launching straight forward from car bumper into gate center
+            ctrl_x = sx * 0.72 + ex * 0.28
+            ctrl_y = sy * 0.42 + ey * 0.58
+            n_pts = 18
+            ts = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
+            omt = 1.0 - ts
+            xs = (omt * omt) * sx + 2.0 * omt * ts * ctrl_x + (ts * ts) * ex
+            ys = (omt * omt) * sy + 2.0 * omt * ts * ctrl_y + (ts * ts) * ey
+            ys = np.maximum(float(hud_h + 2), ys)
+
+            # Tangent & perpendicular unit vectors along curve for perspective-tapered neon ribbon
+            dxs = 2.0 * omt * (ctrl_x - sx) + 2.0 * ts * (ex - ctrl_x)
+            dys = 2.0 * omt * (ctrl_y - sy) + 2.0 * ts * (ey - ctrl_y)
+            norms = np.maximum(1e-4, np.hypot(dxs, dys))
+            tx_u, ty_u = dxs / norms, dys / norms
+            nx_u, ny_u = -ty_u, tx_u
+
+            # Perspective width taper: wide near bumper (22px), narrow at target reticle (3.5px)
+            half_ws = (21.0 * ((1.0 - ts) ** 1.35) + 3.0) * scale
+            left_edge = np.stack([xs + nx_u * half_ws, ys + ny_u * half_ws], axis=-1)
+            right_edge = np.stack([xs - nx_u * half_ws, ys - ny_u * half_ws], axis=-1)
+            ribbon_poly = np.round(np.vstack([left_edge, right_edge[::-1]])).astype(np.int32)
+
+            rx1 = max(0, int(np.min(ribbon_poly[:, 0])))
+            ry1 = max(hud_h + 1, int(np.min(ribbon_poly[:, 1])))
+            rx2 = min(w, int(np.max(ribbon_poly[:, 0])) + 1)
+            ry2 = min(h, int(np.max(ribbon_poly[:, 1])) + 1)
+            if rx2 > rx1 and ry2 > ry1:
+                roi = canvas[ry1:ry2, rx1:rx2]
+                ov = roi.copy()
+                cv2.fillPoly(ov, [ribbon_poly - np.array([[rx1, ry1]], dtype=np.int32)], deep_bgr, cv2.LINE_AA)
+                cv2.addWeighted(ov, 0.22, roi, 0.78, 0.0, dst=roi)
+
+            # Dual glowing outer neon rails + bright center laser line
+            for edge_arr in (left_edge, right_edge):
+                pts_e = np.round(edge_arr).astype(np.int32).reshape(-1, 1, 2)
+                cv2.polylines(canvas, [pts_e], False, neon_bgr, max(1, int(round(1.5 * scale))), cv2.LINE_AA)
+                cv2.polylines(glow_half, [np.round(edge_arr * 0.5).astype(np.int32).reshape(-1, 1, 2)], False, neon_bgr, max(2, int(round(2.0 * scale))), cv2.LINE_AA)
+
+            center_arr = np.stack([xs, ys], axis=-1)
+            cv2.polylines(glow_half, [np.round(center_arr * 0.5).astype(np.int32).reshape(-1, 1, 2)], False, neon_bgr, max(2, int(round(2.2 * scale))), cv2.LINE_AA)
+            cv2.polylines(canvas, [np.round(center_arr).astype(np.int32).reshape(-1, 1, 2)], False, core_bgr, max(1, int(round(1.1 * scale))), cv2.LINE_AA)
+
+            # Animated forward-flowing racing chevrons gliding from car toward target gate!
+            n_arrows = 5
+            flow = (float(timestamp) * 1.45) % 1.0
+            for k in range(n_arrows):
+                u = (k + flow) / float(n_arrows)
+                if u < 0.06 or u > 0.90:
+                    continue
+                om = 1.0 - u
+                px = (om * om) * sx + 2.0 * om * u * ctrl_x + (u * u) * ex
+                py = max(float(hud_h + 4), (om * om) * sy + 2.0 * om * u * ctrl_y + (u * u) * ey)
+                dx = 2.0 * om * (ctrl_x - sx) + 2.0 * u * (ex - ctrl_x)
+                dy = 2.0 * om * (ctrl_y - sy) + 2.0 * u * (ey - ctrl_y)
+                dn = max(1e-4, math.hypot(dx, dy))
+                ux, uy = dx / dn, dy / dn
+                px_n, py_n = -uy, ux
+
+                cw_u = (14.0 * ((1.0 - u) ** 1.25) + 3.2) * scale
+                cl_u = cw_u * 0.62
+                tip = (px + ux * cl_u * 0.65, py + uy * cl_u * 0.65)
+                w1 = (px - ux * cl_u * 0.55 + px_n * cw_u, py - uy * cl_u * 0.55 + py_n * cw_u)
+                w2 = (px - ux * cl_u * 0.55 - px_n * cw_u, py - uy * cl_u * 0.55 - py_n * cw_u)
+                chev_pts = np.array([w1, tip, w2], dtype=np.float64)
+                fade = math.sin(math.pi * u)
+                c_col = (
+                    int(min(255, core_bgr[0] * (0.55 + 0.45 * fade))),
+                    int(min(255, core_bgr[1] * (0.55 + 0.45 * fade))),
+                    int(min(255, core_bgr[2] * (0.55 + 0.45 * fade))),
+                )
+                cv2.polylines(canvas, [np.round(chev_pts).astype(np.int32).reshape(-1, 1, 2)], False, c_col, max(1, int(round(1.6 * scale))), cv2.LINE_AA)
+                cv2.polylines(glow_half, [np.round(chev_pts * 0.5).astype(np.int32).reshape(-1, 1, 2)], False, neon_bgr, max(2, int(round(2.0 * scale))), cv2.LINE_AA)
+
+        # Futuristic Neon Target Reticle at gate opening center (cx_g, cy_g)
+        cx_i, cy_i = int(round(ex)), int(round(ey))
+        pulse_r = 1.0 + 0.08 * math.sin(float(timestamp) * 6.0)
+        r_out = max(7, int(round(11.5 * scale * pulse_r)))
+        r_mid = max(4, int(round(6.0 * scale)))
+        r_core = max(2, int(round(2.8 * scale)))
+        rot_deg = (float(timestamp) * 55.0) % 360.0
+
+        # Glowing outer bloom halo in half-res buffer
+        cv2.circle(glow_half, (cx_i // 2, cy_i // 2), max(4, int(round(r_out * 0.58))), neon_bgr, max(2, int(round(2.5 * scale))), cv2.LINE_AA)
+        cv2.circle(glow_half, (cx_i // 2, cy_i // 2), max(2, int(round(r_core * 0.8))), core_bgr, -1, cv2.LINE_AA)
+
+        # 4 sleek rotating neon HUD arc brackets
+        arc_t = max(2, int(round(1.8 * scale)))
+        for k in range(4):
+            a0 = rot_deg + k * 90.0 + 12.0
+            a1 = rot_deg + k * 90.0 + 68.0
+            cv2.ellipse(canvas, (cx_i, cy_i), (r_out, r_out), 0.0, a0, a1, (14, 18, 26), arc_t + 2, cv2.LINE_AA)
+            cv2.ellipse(canvas, (cx_i, cy_i), (r_out, r_out), 0.0, a0, a1, neon_bgr, arc_t, cv2.LINE_AA)
+
+        # Inner glowing diamond reticle + bright laser orb core
+        dia = np.array(
+            [(cx_i, cy_i - r_mid), (cx_i + r_mid, cy_i), (cx_i, cy_i + r_mid), (cx_i - r_mid, cy_i)],
+            dtype=np.int32,
+        )
+        cv2.polylines(canvas, [dia], True, core_bgr, max(1, int(round(1.2 * scale))), cv2.LINE_AA)
+        cv2.circle(canvas, (cx_i, cy_i), r_core + 1, neon_bgr, -1, cv2.LINE_AA)
+        cv2.circle(canvas, (cx_i, cy_i), r_core, (255, 255, 255), -1, cv2.LINE_AA)
 
     def reset(self) -> None:
         self._last_anim_gate = None
@@ -523,24 +922,46 @@ class GateOverlayRenderer:
         target_gate: int | None,
         scale: float,
         hud_h: int,
+        timestamp: float = 0.0,
     ) -> None:
-        """Render clean Stage 1-styled modern PC AR reticles, steering vector, and dark telemetry tags."""
+        """Render neon portal aura, inward arrows, gate hologram text, neon guidance path, and AR reticles."""
         h, w = canvas.shape[:2]
         font = cv2.FONT_HERSHEY_SIMPLEX
         thick = max(1, int(round(1.1 * scale)))
         thick_b = max(1, int(round(1.4 * scale)))
         min_label_y = hud_h + int(round(16 * scale))
 
-        # Subtle car-nose reference chevron at bottom-center (signature Stage 1 touch)
+        # Shared half-res neon bloom buffer (fast ~1 ms glow for portal aura, inward arrows & guidance beam)
+        glow_half = np.zeros((max(1, h // 2), max(1, w // 2), 3), dtype=np.uint8)
+        has_neon_glow = False
+
+        # Draw translucent neon portal aura + inward arrows + holographic gate number (far-to-near)
+        ordered_obs = sorted(perception.observations, key=lambda o: o.distance_m, reverse=True)
+        for obs in ordered_obs:
+            is_target = (obs.gate_number == target_gate)
+            self._draw_neon_portal_aura(
+                canvas,
+                glow_half,
+                obs,
+                is_target=is_target,
+                timestamp=timestamp,
+                scale=scale,
+                hud_h=hud_h,
+            )
+            has_neon_glow = True
+
+        # Neon car-nose emitter chevron at bottom-center
         cx_car = w // 2
-        ch_w = int(round(6 * scale))
-        ch_h = int(round(6 * scale))
+        ch_w = int(round(8 * scale))
+        ch_h = int(round(7 * scale))
         nose_tri = np.array(
             [(cx_car, h - 2 - ch_h), (cx_car - ch_w, h - 2), (cx_car + ch_w, h - 2)],
             dtype=np.int32,
         )
-        cv2.fillConvexPoly(canvas, nose_tri, (235, 244, 255), cv2.LINE_AA)
-        cv2.polylines(canvas, [nose_tri], True, (18, 22, 28), max(1, int(round(scale))), cv2.LINE_AA)
+        cv2.fillConvexPoly(canvas, nose_tri, (255, 232, 110), cv2.LINE_AA)
+        cv2.polylines(canvas, [nose_tri], True, (255, 255, 255), max(1, int(round(scale))), cv2.LINE_AA)
+        cv2.polylines(glow_half, [np.round(nose_tri * 0.5).astype(np.int32)], True, (255, 210, 45), 2, cv2.LINE_AA)
+        has_neon_glow = True
 
         for obs in perception.observations:
             is_target = (obs.gate_number == target_gate)
@@ -566,34 +987,18 @@ class GateOverlayRenderer:
 
                 cx_g, cy_g = int(round(obs.center_px[0])), int(round(obs.center_px[1]))
                 if 6 <= cx_g < w - 6 and hud_h + 6 <= cy_g < h - 6:
-                    # Subtle Stage 1 dashed targeting vector from car nose to front target gate opening
-                    if obs.side == "front":
-                        _draw_dashed_line(
-                            canvas,
-                            (cx_car, h - ch_h - 4),
-                            (cx_g, cy_g),
-                            (235, 195, 75),
-                            max(1, int(round(1.3 * scale))),
-                            dash_len=7.0 * scale,
-                            gap_len=6.0 * scale,
-                        )
-                    # Stage 1-style racing crosshair reticle
-                    r_out = max(6, int(round(8.0 * scale)))
-                    r_in = max(2, int(round(2.8 * scale)))
-                    t_out = r_out + max(3, int(round(4.0 * scale)))
-                    t_in = max(2, r_out - int(round(2.0 * scale)))
-                    cv2.circle(canvas, (cx_g, cy_g), r_out + max(1, int(round(1.4 * scale))), (14, 18, 24), -1, cv2.LINE_AA)
-                    cv2.circle(canvas, (cx_g, cy_g), r_out, col, max(2, int(round(1.8 * scale))), cv2.LINE_AA)
-                    for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        cv2.line(
-                            canvas,
-                            (cx_g + ox * t_in, cy_g + oy * t_in),
-                            (cx_g + ox * t_out, cy_g + oy * t_out),
-                            (255, 255, 255),
-                            max(1, int(round(1.2 * scale))),
-                            cv2.LINE_AA,
-                        )
-                    cv2.circle(canvas, (cx_g, cy_g), r_in, (255, 255, 255), -1, cv2.LINE_AA)
+                    # Video-game neon guidance beam + flowing chevrons + glowing HUD target reticle
+                    self._draw_neon_guidance_beam(
+                        canvas,
+                        glow_half,
+                        (cx_car, h - ch_h - 3),
+                        (cx_g, cy_g),
+                        is_front=(obs.side == "front"),
+                        timestamp=timestamp,
+                        scale=scale,
+                        hud_h=hud_h,
+                    )
+                    has_neon_glow = True
 
                 # Stage 1-style dark bordered telemetry tag
                 tag = f"G{obs.gate_number}  {obs.distance_m * 100:.0f}cm  {math.degrees(obs.bearing_rad):+.0f}deg"
@@ -620,6 +1025,14 @@ class GateOverlayRenderer:
                 tx1 = max(4, min(w - tw - 8, x1))
                 _blend_rect(canvas, tx1, ty - th - 2, tx1 + tw + 6, ty + 2, (14, 18, 26), alpha=0.72)
                 cv2.putText(canvas, lbl, (tx1 + 3, ty), font, f_bg, bg_col, 1, cv2.LINE_AA)
+
+        # Single fast half-res neon bloom composite for portal aura + guidance beam
+        if has_neon_glow:
+            bloom_h = cv2.GaussianBlur(glow_half, (13, 13), 4.0)
+            bloom_full = cv2.resize(bloom_h, (w, h), interpolation=cv2.INTER_LINEAR)
+            if hud_h > 0:
+                bloom_full[:hud_h, :] = 0
+            cv2.addWeighted(canvas, 1.0, bloom_full, 0.72, 0.0, dst=canvas)
 
         # ArUco #60 traffic light anchor highlight
         tl = perception.traffic_light
@@ -1259,7 +1672,7 @@ class GateOverlayRenderer:
             self.trigger_pass_animation(self.gate_count, frame.timestamp, split_time=fin_split)
 
         hud_h = int(round(82 * scale))
-        self._draw_ar_detections(canvas, perception, eff_target, scale, hud_h)
+        self._draw_ar_detections(canvas, perception, eff_target, scale, hud_h, timestamp=frame.timestamp)
         hud_h = self._draw_top_hud(
             canvas,
             frame=frame,
