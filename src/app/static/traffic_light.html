@@ -173,6 +173,39 @@
       display: none;
     }
 
+    /* Small unobtrusive black-background reset button at top-left during fullscreen/clean mode */
+    .reset-corner-btn {
+      position: fixed;
+      top: max(8px, env(safe-area-inset-top));
+      left: max(8px, env(safe-area-inset-left));
+      z-index: 30;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      min-width: 34px;
+      height: 30px;
+      padding: 0 8px;
+      background: #000000;
+      color: #94a3b8;
+      border: 1px solid #262c36;
+      border-radius: 7px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      line-height: 1;
+      cursor: pointer;
+      opacity: 0.85;
+      transition: opacity 0.12s ease, transform 0.08s ease;
+    }
+
+    .reset-corner-btn:active {
+      opacity: 1;
+      transform: scale(0.95);
+    }
+
+    body.clean-mode .reset-corner-btn {
+      display: flex;
+    }
+
     .controls-row {
       display: flex;
       align-items: center;
@@ -233,6 +266,14 @@
   </style>
 </head>
 <body>
+  <button
+    class="reset-corner-btn"
+    id="btnResetIdle"
+    type="button"
+    title="Reset to red (idle)"
+    aria-label="Reset to red light"
+  >&#x21BA;</button>
+
   <div class="phone-stage" id="phoneStage">
     <div class="housing" id="housing" title="Tap to start random 2–8s countdown">
       <div class="anchor-card">
@@ -253,7 +294,6 @@
 
     <div class="controls-row">
       <button class="ctrl-btn primary" id="btnAuto" type="button">START</button>
-      <button class="ctrl-btn" id="btnFullscreen" type="button">FULLSCREEN</button>
       <button class="ctrl-btn active" id="btnContrast" type="button" title="Toggle anti-bloom gray (#c0c0c0) vs white (#ffffff)">CAM GRAY</button>
     </div>
   </div>
@@ -325,7 +365,6 @@
       const redMinMs = Math.round(redMinSec * 1000);
       const redMaxMs = Math.round(redMaxSec * 1000);
       const orangeMs = Math.round(orangeSec * 1000);
-      const HIDE_UI_DURATION_MS = 10000;
 
       const lamps = {
         red: document.getElementById("lampRed"),
@@ -333,7 +372,7 @@
         green: document.getElementById("lampGreen"),
       };
       const btnAuto = document.getElementById("btnAuto");
-      const btnFullscreen = document.getElementById("btnFullscreen");
+      const btnResetIdle = document.getElementById("btnResetIdle");
       const housing = document.getElementById("housing");
       const phoneStage = document.getElementById("phoneStage");
       const note = document.getElementById("statusNote");
@@ -377,10 +416,22 @@
         document.body.classList.toggle("clean-mode", enabled);
       }
 
+      function resetToIdle() {
+        clearTimers();
+        setLamp("red", "RED (Ready)");
+        setCleanMode(false);
+        if (document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      }
+
       function startAutoSequence() {
         requestWakeLock();
         clearTimers();
         setCleanMode(true);
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        }
 
         const redMs = Math.round(redMinMs + Math.random() * (redMaxMs - redMinMs));
         setLamp("red", `RED (${(redMs / 1000).toFixed(1)}s)`);
@@ -392,27 +443,17 @@
         timers.push(setTimeout(() => {
           setLamp("green", "GREEN — GO!");
         }, redMs + orangeMs));
-
-        timers.push(setTimeout(() => {
-          setCleanMode(false);
-        }, HIDE_UI_DURATION_MS));
       }
 
       btnAuto.addEventListener("click", startAutoSequence);
-
-      btnFullscreen.addEventListener("click", () => {
-        requestWakeLock();
-        if (!document.fullscreenElement) {
-          document.documentElement.requestFullscreen?.().catch(() => {});
-        } else {
-          document.exitFullscreen?.().catch(() => {});
-        }
+      btnResetIdle.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        resetToIdle();
       });
 
-      // Tap anywhere while controls are hidden to restore them; tap housing when visible to START
+      // Tap housing when controls are visible (state 0) to START
       phoneStage.addEventListener("click", (ev) => {
         if (document.body.classList.contains("clean-mode")) {
-          setCleanMode(false);
           return;
         }
         if (housing.contains(ev.target)) {
@@ -421,7 +462,10 @@
       });
 
       window.addEventListener("keydown", (ev) => {
-        if (ev.code === "Space" || ev.code === "Enter") {
+        if (ev.code === "Escape" && document.body.classList.contains("clean-mode")) {
+          ev.preventDefault();
+          resetToIdle();
+        } else if (ev.code === "Space" || ev.code === "Enter") {
           ev.preventDefault();
           startAutoSequence();
         }

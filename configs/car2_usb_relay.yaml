@@ -2,7 +2,7 @@ network:
   car_ip: 127.0.0.1
   control_port: 23459
   rtsp_url: rtsp://127.0.0.1:8554/live/ch00_1
-  wifi_ssid: ""
+  wifi_ssid: ''
 protocol:
   base_packet_hex: ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99
   steering_offset: 9
@@ -22,9 +22,9 @@ steering:
 throttle:
   stop: 128
   min_forward: 133
-  max_forward: 173
-  min_reverse: 122
-  max_reverse: 92
+  max_forward: 184
+  min_reverse: 108
+  max_reverse: 85
   invert: false
   speed_scale: 1.0
   weak_in_turns: false

@@ -331,7 +331,14 @@
           <button class="btn btn-xs btn-secondary" id="btnRefreshCarPresets" type="button">Detect WiFi</button>
         </div>
 
-        <label class="field-label" for="carPresetSelect">Car Preset (auto-selected by WiFi)</label>
+        <label class="field-label">Connection Transport</label>
+        <div class="segmented" id="carTransportGroup">
+          <button class="seg-btn active" data-transport="wifi" type="button">PC WiFi</button>
+          <button class="seg-btn" data-transport="usb_relay" type="button">USB Relay</button>
+        </div>
+        <p class="hint mt-sm hidden" id="usbTransportNote">USB Relay active (127.0.0.1:23459) — PC WiFi auto-detect is disabled; pick the physical car's calibration below.</p>
+
+        <label class="field-label mt-sm" for="carPresetSelect" id="carPresetLabel">Car Calibration Preset (auto-selected by WiFi)</label>
         <select id="carPresetSelect" class="input-field"></select>
 
         <div class="info-box mt-sm" id="carCalInfo">
@@ -605,7 +612,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=52"></script>
+  <script src="/static/app.js?v=53"></script>
 </body>
 </html>
 

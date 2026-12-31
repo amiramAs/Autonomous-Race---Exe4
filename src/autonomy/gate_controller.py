@@ -71,10 +71,13 @@ class GateControllerConfig:
 
     # Phase 2B competitive 2-car race & stuck-recovery parameters (M11.1)
     race_mode: bool = False                 # Enables competitive speed, lateral overtaking & rival-aware recovery
-    car_id: int = 1                         # Used to seed asymmetric random backoff uniquely per car
+    car_id: int = 1                         # Used to seed asymmetric random backoff & launch lane uniquely per car
     race_cruise_speed_pct: float = 52.0     # Higher competitive speed when race_mode=True
-    overtake_lateral_offset_m: float = 0.052  # Safe side-by-side lane inside 17 cm gate opening
-    overtake_open_offset_m: float = 0.115   # Wider passing swing in open arena space before gate entry
+    overtake_lateral_offset_m: float = 0.052  # Safe side-by-side lane inside 17-21 cm gate opening
+    overtake_open_offset_m: float = 0.132   # Decisive passing swing in open arena space before gate entry
+    overtake_hold_s: float = 0.45           # Persist chosen passing lane while pulling alongside/past rival
+    overtake_speed_boost: float = 1.16      # Throttle surge in open arena while actively overtaking
+    race_launch_lane_offset_m: float = 0.018  # Gentle Gate 1 lane split only when centered far from gate
     stuck_detect_s: float = 0.72            # True physical stall duration under throttle before STUCK_RECOVERY
     stuck_motion_thresh: float = 1.35       # Low frame-motion threshold indicating physical stall
 
@@ -148,6 +151,8 @@ class GateNavigationController:
         self._recovery_dir: int = 1 if (self.config.car_id % 2 == 1) else -1
         self._recovery_cooldown_s: float = 0.0
         self._recovery_bias_timer_s: float = 0.0
+        self._overtake_timer_s: float = 0.0
+        self._overtake_side: float = 1.0 if (self.config.car_id % 2 == 1) else -1.0
 
     def reset(self) -> None:
         self._mode = "WAIT_GREEN" if self.config.wait_for_traffic_light else "APPROACH_GATE"
@@ -168,6 +173,8 @@ class GateNavigationController:
         self._recovery_timer_s = 0.0
         self._recovery_cooldown_s = 0.0
         self._recovery_bias_timer_s = 0.0
+        self._overtake_timer_s = 0.0
+        self._overtake_side = 1.0 if (self.config.car_id % 2 == 1) else -1.0
 
     def _reset_gate_trackers(self) -> None:
         self._lost_timer_s = 0.0
@@ -184,6 +191,7 @@ class GateNavigationController:
         self._search_cycle_count = 0
         self._stuck_timer_s = 0.0
         self._stuck_ref_dist_m = None
+        self._overtake_timer_s = 0.0
 
     def set_delay_compensation_s(self, delay_s: float) -> None:
         self.config = GateControllerConfig(
@@ -234,6 +242,7 @@ class GateNavigationController:
         *,
         smooth: bool = True,
         slow_sharp: bool = False,
+        overtaking: bool = False,
     ) -> tuple[float, float]:
         """Compute delay-compensated Pure Pursuit wheel % (with deadband/expo shaping) and target forward speed %."""
         pred_yaw, pred_dist = self._predict_pending_yaw_and_dist()
@@ -270,16 +279,22 @@ class GateNavigationController:
             wheel = raw_wheel
         wheel = max(0.0, min(100.0, wheel))
 
-        # Slow smoothly for sharp turns or close gate entry (extra proactive slowdown on borderline arcs)
+        # Slow smoothly for sharp turns or close gate entry — EXCEPT during active open-arena overtaking
+        # (lookahead > 0.34 m), where we apply a decisive passing boost instead of braking back behind the rival!
         base_cruise = self.config.race_cruise_speed_pct if self.config.race_mode else self.config.cruise_speed_pct
         steer_effort = abs(wheel - WHEEL_CENTER) / 50.0
-        dist_slow = 1.0 if lookahead > 0.38 else max(0.68, lookahead / 0.38)
-        speed = base_cruise * (1.0 - 0.36 * steer_effort) * dist_slow
-        if slow_sharp:
-            speed = min(speed, self.config.align_speed_pct * 0.78)
-            speed = max(self.config.align_speed_pct * 0.65, speed)
+        if overtaking and (not slow_sharp) and lookahead > 0.34 and steer_effort < 0.70:
+            boosted_cruise = min(92.0, base_cruise * self.config.overtake_speed_boost)
+            speed = boosted_cruise * (1.0 - 0.18 * steer_effort)
+            speed = max(base_cruise * 0.96, min(92.0, speed))
         else:
-            speed = max(self.config.align_speed_pct * 0.80, min(base_cruise, speed))
+            dist_slow = 1.0 if lookahead > 0.38 else max(0.68, lookahead / 0.38)
+            speed = base_cruise * (1.0 - 0.36 * steer_effort) * dist_slow
+            if slow_sharp:
+                speed = min(speed, self.config.align_speed_pct * 0.78)
+                speed = max(self.config.align_speed_pct * 0.65, speed)
+            else:
+                speed = max(self.config.align_speed_pct * 0.80, min(base_cruise, speed))
         return wheel, speed
 
     def _assess_forward_arc_feasibility(self, obs: GateObservation) -> Literal["ok", "slow_sharp", "unmakeable"]:
@@ -316,6 +331,7 @@ class GateNavigationController:
         self._mode = "STUCK_RECOVERY"
         self._stuck_timer_s = 0.0
         self._stuck_ref_dist_m = None
+        self._overtake_timer_s = 0.0
         self._recovery_timer_s = 0.0
         # Short randomized backoff (0.32..0.58 s) breaks symmetry fast and resumes forward racing!
         self._recovery_duration_s = self._recovery_rng.uniform(0.32, 0.58)
@@ -350,25 +366,9 @@ class GateNavigationController:
         close_rival = (
             self.config.race_mode
             and perception.rival.detected
-            and perception.rival.distance_m < 0.19
-            and abs(perception.rival.right_m) < 0.075
+            and perception.rival.distance_m < 0.22
+            and abs(perception.rival.right_m) < 0.11
         )
-        # Golden rule: if the camera clearly sees scene motion consistent with current speed, the car is NOT stuck.
-        # In high-contrast neon/textured arenas, nose-to-nose bumper wiggle against a close blocking rival
-        # creates sharp pixel motion (2.5..8.5) while marker distance stalls; use marker progress + higher ceiling.
-        motion_cancel_thresh = 9.5 if (close_rival and front_obs is not None) else max(0.85, 2.2 * speed_ratio)
-        if perception.motion_score >= motion_cancel_thresh:
-            self._stuck_timer_s = max(0.0, self._stuck_timer_s - dt * 2.0)
-            if front_obs is not None:
-                self._stuck_ref_dist_m = (
-                    min(self._stuck_ref_dist_m, front_obs.distance_m)
-                    if self._stuck_ref_dist_m is not None
-                    else front_obs.distance_m
-                )
-            return False
-
-        eff_motion_thresh = self.config.stuck_motion_thresh * max(0.35, speed_ratio)
-        low_motion = perception.motion_score < eff_motion_thresh
         progress_thresh_m = max(0.015, 0.03 * speed_ratio)
         marker_stalled = False
         if front_obs is not None:
@@ -381,6 +381,23 @@ class GateNavigationController:
                 return False
             else:
                 marker_stalled = True
+
+        # Golden rule: if the camera clearly sees scene motion consistent with current speed, the car is NOT stuck.
+        # Exception: when pinned nose-to-nose against a close blocking rival and steering hard, bumper wiggle can
+        # produce high pixel motion (10..22) even while gate distance is completely stalled (marker_stalled=True).
+        motion_cancel_thresh = 24.0 if (close_rival and marker_stalled) else max(0.85, 2.2 * speed_ratio)
+        if perception.motion_score >= motion_cancel_thresh:
+            self._stuck_timer_s = max(0.0, self._stuck_timer_s - dt * 2.0)
+            if front_obs is not None:
+                self._stuck_ref_dist_m = (
+                    min(self._stuck_ref_dist_m, front_obs.distance_m)
+                    if self._stuck_ref_dist_m is not None
+                    else front_obs.distance_m
+                )
+            return False
+
+        eff_motion_thresh = self.config.stuck_motion_thresh * max(0.35, speed_ratio)
+        low_motion = perception.motion_score < eff_motion_thresh
 
         if low_motion or marker_stalled:
             self._stuck_timer_s += dt
@@ -398,29 +415,67 @@ class GateNavigationController:
         rival: RivalObservation,
         front_obs: GateObservation | None,
     ) -> tuple[float, bool]:
-        """Default to smooth lateral side-by-side overtaking (even inside 21 cm gates) instead of braking/reversing."""
+        """Aggressive, persistent lateral overtaking with hysteresis so cars pull alongside & pass instead of convoying."""
         if not self.config.race_mode:
             return aim_right, False
 
         overtaking = False
+        default_side = 1.0 if (self.config.car_id % 2 == 1) else -1.0
+
         if rival.detected and rival.distance_m < 0.72:
             if front_obs is not None and rival.distance_m <= (front_obs.distance_m + 0.15):
                 rival_rel_gate = rival.right_m - front_obs.right_m
-                if abs(rival.right_m) < 0.14 or abs(rival_rel_gate) < 0.085:
+                if abs(rival.right_m) < 0.125 or abs(rival_rel_gate) < 0.088:
                     overtaking = True
-                    # Choose the wider open side of the 21 cm gate opening (each car is ~3.6 cm wide)
-                    pass_sign = -1.0 if rival_rel_gate >= 0.0 else 1.0
+                    # Hold previously committed passing side unless the rival actively moved into that lane!
+                    if self._overtake_timer_s > 0.0 and (rival_rel_gate * self._overtake_side) < 0.02:
+                        pass_sign = self._overtake_side
+                    elif abs(rival_rel_gate) < 0.02:
+                        pass_sign = default_side
+                    else:
+                        pass_sign = -1.0 if rival_rel_gate >= 0.0 else 1.0
+                    self._overtake_side = pass_sign
+                    self._overtake_timer_s = self.config.overtake_hold_s
+
                     if front_obs.distance_m <= 0.34:
                         # Inside/near gate arch: thread side-by-side cleanly without clipping pillars
                         target_right = front_obs.right_m + pass_sign * self.config.overtake_lateral_offset_m
                         aim_right = max(front_obs.right_m - 0.068, min(front_obs.right_m + 0.068, target_right))
                     else:
-                        # Open arena approach: swing wide around rival's flank early
-                        aim_right += pass_sign * self.config.overtake_open_offset_m
+                        # Smoothly taper wide open-arena passing swing into the gate slot from 52 cm -> 34 cm
+                        open_t = min(1.0, (front_obs.distance_m - 0.34) / 0.18)
+                        eff_off = self.config.overtake_lateral_offset_m + open_t * (
+                            self.config.overtake_open_offset_m - self.config.overtake_lateral_offset_m
+                        )
+                        aim_right += pass_sign * eff_off
             elif front_obs is None and rival.distance_m < 0.58 and abs(rival.right_m) < 0.13:
                 overtaking = True
-                pass_sign = -1.0 if rival.right_m >= 0.0 else 1.0
+                if self._overtake_timer_s > 0.0 and (rival.right_m * self._overtake_side) < 0.02:
+                    pass_sign = self._overtake_side
+                elif abs(rival.right_m) < 0.02:
+                    pass_sign = default_side
+                else:
+                    pass_sign = -1.0 if rival.right_m >= 0.0 else 1.0
+                self._overtake_side = pass_sign
+                self._overtake_timer_s = self.config.overtake_hold_s
                 aim_right += pass_sign * self.config.overtake_open_offset_m
+
+        # Overtake commit hold: keep our passing lane while pulling alongside (only on straightish gate approaches)
+        if (not overtaking) and self._overtake_timer_s > 0.0 and front_obs is not None:
+            if abs(math.degrees(front_obs.bearing_rad)) <= 22.0:
+                overtaking = self._overtake_timer_s >= (self.config.overtake_hold_s * 0.45)
+                hold_frac = min(1.0, self._overtake_timer_s / max(0.20, self.config.overtake_hold_s * 0.55))
+                if front_obs.distance_m <= 0.38:
+                    target_right = front_obs.right_m + self._overtake_side * (
+                        self.config.overtake_lateral_offset_m * 0.72 * hold_frac
+                    )
+                    aim_right = max(front_obs.right_m - 0.060, min(front_obs.right_m + 0.060, target_right))
+                else:
+                    open_t = min(1.0, (front_obs.distance_m - 0.34) / 0.18)
+                    eff_off = self.config.overtake_lateral_offset_m + open_t * (
+                        self.config.overtake_open_offset_m - self.config.overtake_lateral_offset_m
+                    )
+                    aim_right += self._overtake_side * (eff_off * 0.65 * hold_frac)
 
         if (not overtaking) and self._recovery_bias_timer_s > 0.0:
             bias = (1.0 if self._recovery_dir >= 0 else -1.0) * self.config.overtake_lateral_offset_m
@@ -653,6 +708,8 @@ class GateNavigationController:
         )
         if self._recovery_bias_timer_s > 0.0:
             self._recovery_bias_timer_s = max(0.0, self._recovery_bias_timer_s - dt)
+        if self._overtake_timer_s > 0.0:
+            self._overtake_timer_s = max(0.0, self._overtake_timer_s - dt)
 
         # 2b. STUCK_RECOVERY state (asymmetric reverse + lateral offset with randomized backoff)
         if self._mode == "STUCK_RECOVERY":
@@ -743,7 +800,9 @@ class GateNavigationController:
                     next_hint = self._next_gate_lateral_hint(front_obs, perception, snap)
                     aim_fwd, aim_right = self._compute_aim_in_car_frame(front_obs, next_gate_right_rel_m=next_hint)
                     aim_right, overtaking = self._apply_rival_overtake_offset(aim_fwd, aim_right, rival, front_obs)
-                    wheel, speed = self._compute_forward_steering(aim_fwd, aim_right, slow_sharp=(feas == "slow_sharp"))
+                    wheel, speed = self._compute_forward_steering(
+                        aim_fwd, aim_right, slow_sharp=(feas == "slow_sharp"), overtaking=overtaking
+                    )
                     self._last_wheel = wheel
                     self._last_speed = speed
                     return GateControlDecision(
@@ -945,13 +1004,15 @@ class GateNavigationController:
                 self._commit_timer_s = 0.0
                 self._commit_clear_timer_s = 0.0
                 commit_right = front_obs.right_m
-                if self.config.race_mode and rival.detected and rival.distance_m < 0.32:
+                if self.config.race_mode and rival.detected and rival.distance_m < 0.34:
                     rival_rel_gate = rival.right_m - front_obs.right_m
-                    if abs(rival_rel_gate) < 0.085:
+                    if abs(rival_rel_gate) < 0.088:
                         pass_sign = -1.0 if rival_rel_gate >= 0.0 else 1.0
+                        self._overtake_side = pass_sign
+                        self._overtake_timer_s = max(self._overtake_timer_s, 0.45)
                         commit_right = max(
                             front_obs.right_m - 0.065,
-                            min(front_obs.right_m + 0.065, front_obs.right_m + pass_sign * 0.055),
+                            min(front_obs.right_m + 0.065, front_obs.right_m + pass_sign * self.config.overtake_lateral_offset_m),
                         )
                 trim = max(-24.0, min(24.0, commit_right * 260.0))
                 self._commit_wheel = WHEEL_CENTER + trim
@@ -978,6 +1039,7 @@ class GateNavigationController:
                 aim_fwd,
                 aim_right,
                 slow_sharp=(feas == "slow_sharp"),
+                overtaking=overtaking,
             )
             self._last_wheel = wheel
             self._last_speed = speed

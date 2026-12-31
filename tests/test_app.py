@@ -1003,7 +1003,7 @@ def test_web_ui_track_to_gate_arena_switcher_and_live_manual_session() -> None:
 
 @pytest.mark.phase2
 def test_traffic_light_page_timing_and_cv_alignment() -> None:
-    """Verify /traffic-light uses 2-8s random red, auto hide-UI (10s), START+FULLSCREEN only, and CV geometry."""
+    """Verify /traffic-light uses 2-8s random red, auto fullscreen on START, top-left reset to idle, and CV geometry."""
     from src.autonomy.gate_perception import GatePerception
     from src.core.models import Frame
 
@@ -1017,10 +1017,12 @@ def test_traffic_light_page_timing_and_cv_alignment() -> None:
         assert "OFFLINE_ARUCO_60_SVG" in html
         assert 'parseSec("redMin", 2.0' in html
         assert 'parseSec("redMax", 8.0' in html
-        assert "HIDE_UI_DURATION_MS = 10000" in html
         assert 'id="btnAuto"' in html
-        assert 'id="btnFullscreen"' in html
-        # No sound or manual color switching buttons
+        assert 'id="btnResetIdle"' in html
+        assert "resetToIdle" in html
+        assert "requestFullscreen" in html
+        # No separate fullscreen, sound, or manual color switching buttons
+        assert 'id="btnFullscreen"' not in html
         assert "AudioContext" not in html
         assert 'id="btnSound"' not in html
         assert 'id="btnRed"' not in html
@@ -1085,6 +1087,100 @@ def test_default_real_source_factory_uses_valid_rtsp_transport() -> None:
     assert isinstance(src_relay, RtspVideoSource)
     assert src_relay.rtsp_url == "rtsp://127.0.0.1:8554/live/ch00_1"
     assert src_relay.rtsp_transport == "tcp"
+
+
+def test_usb_relay_transport_decoupled_from_wifi_and_never_overridden(tmp_path: Path) -> None:
+    """USB Relay mode keeps chosen car's calibration, uses 127.0.0.1:23459, and ignores PC WiFi changes."""
+    from src.car.calibration import CarCalibration, save_car_calibration
+    from src.car.protocol import CarProtocolConfig
+
+    save_car_calibration(
+        tmp_path / "configs" / "car_calibration.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=128), speed_scale=1.0, wifi_ssid=""),
+    )
+    save_car_calibration(
+        tmp_path / "configs" / "car2_usb_relay.yaml",
+        CarCalibration(
+            protocol=CarProtocolConfig(
+                car_ip="127.0.0.1",
+                control_port=23459,
+                rtsp_url="rtsp://127.0.0.1:8554/live/ch00_1",
+            ),
+        ),
+    )
+    save_car_calibration(
+        tmp_path / "configs" / "cars" / "car_wifi.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=105), speed_scale=0.9, wifi_ssid="WIFI_FPV_1111"),
+    )
+    save_car_calibration(
+        tmp_path / "configs" / "cars" / "car_usb.yaml",
+        CarCalibration(protocol=CarProtocolConfig(steering_center=113), speed_scale=0.8, wifi_ssid="WIFI_FPV_2222"),
+    )
+
+    current_ssid = {"val": None}
+    seen_cals: list[CarCalibration] = []
+
+    def _src_factory(cal: CarCalibration) -> VideoSource:
+        seen_cals.append(cal)
+        return _FakeVideoSource(max_frames=None, fps=30.0)
+
+    mgr = AppSessionManager(
+        project_root=tmp_path,
+        real_source_factory=_src_factory,
+        real_actuator_factory=lambda _cal, _dry: _MockActuator(),
+        wifi_ssid_provider=lambda: current_ssid["val"],
+    )
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        # Select USB Relay transport + car_usb calibration preset (before PC connects to Car 1 WiFi)
+        st = client.post(
+            "/api/settings",
+            json={
+                "arena_mode": "gates",
+                "source_mode": "real",
+                "car_transport": "usb_relay",
+                "car_config_path": "configs/cars/car_usb.yaml",
+                "record_enabled": False,
+            },
+        ).json()
+        assert st["config"]["car_transport"] == "usb_relay"
+        assert st["config"]["car_config_path"] == "configs/cars/car_usb.yaml"
+        assert st["wifi_ssid"] is None
+        assert st["wifi_last4"] is None
+
+        # Effective calibration merges car_usb steering/throttle with USB Relay 127.0.0.1:23459 endpoints
+        cal = client.get("/api/car/calibration").json()["calibration"]
+        assert cal["steering_center"] == 113
+        assert cal["speed_scale"] == pytest.approx(0.8)
+        assert cal["car_ip"] == "127.0.0.1"
+        assert cal["control_port"] == 23459
+        assert cal["rtsp_url"] == "rtsp://127.0.0.1:8554/live/ch00_1"
+
+        # Now PC connects to Car 1's WiFi ("WIFI_FPV_1111") -> pressing Start on port 8001 MUST NOT switch preset!
+        current_ssid["val"] = "WIFI_FPV_1111"
+        det = client.post("/api/car/detect-wifi").json()
+        assert det["skipped"] is True
+        assert det["car_config_path"] == "configs/cars/car_usb.yaml"
+
+        start_res = client.post("/api/start", json={"drive_mode": "manual", "record_enabled": False})
+        assert start_res.status_code == 200
+        assert _wait_until(lambda: len(seen_cals) >= 1, timeout=3.0)
+        assert seen_cals[-1].protocol.car_ip == "127.0.0.1"
+        assert seen_cals[-1].protocol.control_port == 23459
+        assert seen_cals[-1].protocol.steering_center == 113
+        assert client.get("/api/status").json()["config"]["car_config_path"] == "configs/cars/car_usb.yaml"
+        client.post("/api/stop")
+
+        # Switching back to PC WiFi transport re-enables WiFi detection; manual selection stays locked across WiFi change
+        client.post("/api/settings", json={"car_transport": "wifi", "car_config_path": "configs/cars/car_usb.yaml"})
+        current_ssid["val"] = "WIFI_FPV_1111"
+        client.post("/api/start", json={"drive_mode": "manual", "record_enabled": False})
+        assert _wait_until(lambda: len(seen_cals) >= 2, timeout=3.0)
+        assert seen_cals[-1].protocol.car_ip == "172.16.11.1"
+        assert seen_cals[-1].protocol.steering_center == 113  # Manual lock preserved!
+        client.post("/api/stop")
+
 
 
 

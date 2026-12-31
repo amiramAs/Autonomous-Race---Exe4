@@ -43,6 +43,7 @@ class SettingsPayload(BaseModel):
     record_name: str | None = None
     auto_speed_pct: float | None = None
     manual_target_speed: float | None = None
+    car_transport: str | None = None
     car_config_path: str | None = None
     car_dry_run: bool | None = None
     auto_delay_calibration: bool | None = None

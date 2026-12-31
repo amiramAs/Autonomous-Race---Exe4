@@ -73,11 +73,13 @@ from src.telemetry import (
 SourceMode = Literal["sim", "real", "recording"]
 DriveMode = Literal["autonomous", "manual"]
 ArenaMode = Literal["track", "gates"]
+CarTransport = Literal["wifi", "usb_relay"]
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov"}
 VALID_SOURCE_MODES: tuple[SourceMode, ...] = ("sim", "real", "recording")
 VALID_DRIVE_MODES: tuple[DriveMode, ...] = ("autonomous", "manual")
 VALID_ARENA_MODES: tuple[ArenaMode, ...] = ("track", "gates")
+VALID_CAR_TRANSPORTS: tuple[CarTransport, ...] = ("wifi", "usb_relay")
 
 
 @dataclass
@@ -104,6 +106,7 @@ class SessionConfig:
     record_name: str = ""
     auto_speed_pct: float = 100.0
     manual_target_speed: float = 60.0
+    car_transport: CarTransport = "wifi"
     car_config_path: str = "configs/car_calibration.yaml"
     car_dry_run: bool = False
     auto_delay_calibration: bool = True
@@ -271,6 +274,7 @@ class AppSessionManager:
         self._connected_wifi_ssid: str | None = None
         self._car_auto_matched: bool = False
         self._manual_preset_override_ssid: str | None = None
+        self._manual_preset_locked: bool = False
 
         # Overhead camera state (independent of main car loop for safety & pre-start preview)
         self._overhead_source: VideoSource | None = None
@@ -393,10 +397,54 @@ class AppSessionManager:
         return presets
 
     @staticmethod
-    def _serialize_calibration(cal: CarCalibration, path_str: str) -> dict[str, Any]:
+    def _is_localhost_ip(car_ip: str | None) -> bool:
+        return (car_ip or "").strip().lower() in ("127.0.0.1", "localhost")
+
+    def _get_usb_relay_endpoint(self) -> tuple[str, int, str]:
+        """Read Android USB relay network endpoint from configs/car2_usb_relay.yaml (or safe localhost defaults)."""
+        relay_path = self.project_root / "configs" / "car2_usb_relay.yaml"
+        if relay_path.exists():
+            try:
+                rcal = load_car_calibration(relay_path)
+                p = rcal.protocol
+                if self._is_localhost_ip(p.car_ip):
+                    return p.car_ip, int(p.control_port), str(p.rtsp_url)
+            except Exception:
+                pass
+        return "127.0.0.1", 23459, "rtsp://127.0.0.1:8554/live/ch00_1"
+
+    def _apply_transport_to_calibration(self, cal: CarCalibration, transport: CarTransport) -> CarCalibration:
+        """Override only network IP/ports when USB Relay transport is active, keeping per-car calibration intact."""
+        if transport == "usb_relay":
+            if self._is_localhost_ip(cal.protocol.car_ip):
+                return cal
+            ip, port, rtsp = self._get_usb_relay_endpoint()
+            return replace(cal, protocol=replace(cal.protocol, car_ip=ip, control_port=port, rtsp_url=rtsp))
+        return cal
+
+    def _load_effective_calibration(self, path_str: str, transport: CarTransport | None = None) -> CarCalibration:
+        base_cal = self._load_calibration(path_str)
+        if transport is None:
+            with self._lock:
+                transport = self._config.car_transport
+        return self._apply_transport_to_calibration(base_cal, transport)
+
+    def _is_usb_relay_config(self, path_str: str, transport: CarTransport) -> bool:
+        if transport == "usb_relay":
+            return True
+        return self._is_localhost_ip(self._load_calibration(path_str).protocol.car_ip)
+
+    @staticmethod
+    def _serialize_calibration(
+        cal: CarCalibration,
+        path_str: str,
+        *,
+        transport: CarTransport = "wifi",
+    ) -> dict[str, Any]:
         p = cal.protocol
         return {
             "path": path_str,
+            "transport": transport,
             "car_ip": p.car_ip,
             "control_port": p.control_port,
             "rtsp_url": p.rtsp_url,
@@ -416,7 +464,18 @@ class AppSessionManager:
         }
 
     def _apply_wifi_auto_detect(self, *, force: bool = False) -> tuple[str | None, bool, str]:
-        """Detect connected WiFi SSID and auto-select matching car preset (or Default for unknown cars)."""
+        """Detect connected WiFi SSID and auto-select matching car preset (never overrides USB relay or manual lock)."""
+        with self._lock:
+            curr_path = self._config.car_config_path
+            curr_transport = self._config.car_transport
+            manual_locked = self._manual_preset_locked
+
+        if self._is_usb_relay_config(curr_path, curr_transport):
+            with self._lock:
+                self._connected_wifi_ssid = None
+                self._car_auto_matched = False
+            return None, False, curr_path
+
         ssid = self._wifi_ssid_provider()
         ssid_key = (ssid or "").strip()
         cars_dir = self.project_root / "configs" / "cars"
@@ -425,26 +484,61 @@ class AppSessionManager:
         matched_rel = self._to_rel_posix(matched_path)
 
         with self._lock:
+            # Re-check transport under lock in case user switched to USB relay concurrently
+            if self._config.car_transport == "usb_relay":
+                self._connected_wifi_ssid = None
+                self._car_auto_matched = False
+                return None, False, self._config.car_config_path
+
             self._connected_wifi_ssid = ssid
             self._car_auto_matched = matched
-            should_apply = force or (self._manual_preset_override_ssid is None) or (self._manual_preset_override_ssid != ssid_key)
             if force:
+                self._manual_preset_locked = False
                 self._manual_preset_override_ssid = None
+                should_apply = True
+            else:
+                should_apply = (not self._manual_preset_locked) and (
+                    (self._manual_preset_override_ssid is None) or (self._manual_preset_override_ssid != ssid_key)
+                )
             if should_apply:
                 self._config.car_config_path = matched_rel
                 if self._worker is not None and self._worker.is_alive() and self._config.source_mode == "real":
-                    new_cal = self._load_calibration(matched_rel)
+                    new_cal = self._apply_transport_to_calibration(
+                        self._load_calibration(matched_rel), self._config.car_transport
+                    )
                     self._active_calibration = new_cal
                     if isinstance(self._active_actuator, WifiCarActuator):
                         self._active_actuator.config = new_cal.protocol
+            elif manual_locked:
+                self._car_auto_matched = False
             active_path = self._config.car_config_path
         return ssid, matched, active_path
 
     def detect_car_by_wifi(self) -> dict[str, Any]:
-        """Force re-scan of host WiFi SSID and auto-select the matching car preset (or Default)."""
+        """Force re-scan of host WiFi SSID and auto-select the matching car preset (skipped in USB Relay mode)."""
+        with self._lock:
+            curr_path = self._config.car_config_path
+            curr_transport = self._config.car_transport
+        if self._is_usb_relay_config(curr_path, curr_transport):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "USB Relay transport active — PC WiFi auto-detect is disabled.",
+                "car_transport": "usb_relay",
+                "wifi_ssid": None,
+                "wifi_last4": None,
+                "matched": False,
+                "car_name": car_preset_display_name(curr_path),
+                "car_config_path": curr_path,
+                "options": self.get_options(),
+                "status": self.get_status(),
+            }
+
         ssid, matched, active_path = self._apply_wifi_auto_detect(force=True)
         return {
             "ok": True,
+            "skipped": False,
+            "car_transport": "wifi",
             "wifi_ssid": ssid,
             "wifi_last4": extract_wifi_last4(ssid),
             "matched": matched,
@@ -458,9 +552,10 @@ class AppSessionManager:
         """Return active physical car calibration fields and available presets."""
         with self._lock:
             cal_path = self._config.car_config_path
-        cal = self._load_calibration(cal_path)
+            transport = self._config.car_transport
+        cal = self._load_effective_calibration(cal_path, transport)
         return {
-            "calibration": self._serialize_calibration(cal, cal_path),
+            "calibration": self._serialize_calibration(cal, cal_path, transport=transport),
             "car_presets": self._discover_car_presets(),
         }
 
@@ -472,10 +567,11 @@ class AppSessionManager:
             if running and self._config.source_mode == "real" and self._config.drive_mode == "autonomous":
                 raise RuntimeError("Stop autonomous driving before calibrating steering.")
             cal_path = self._config.car_config_path
+            transport = self._config.car_transport
             dry_run = self._config.car_dry_run
             active_actuator = self._active_actuator
 
-        cal = self._load_calibration(cal_path)
+        cal = self._load_effective_calibration(cal_path, transport)
         pkt = build_udp_packet(clamped_steer, cal.protocol.throttle_stop, cal.protocol)
 
         if send_udp and not dry_run:
@@ -519,10 +615,11 @@ class AppSessionManager:
             if running and self._config.source_mode == "real" and self._config.drive_mode == "autonomous":
                 raise RuntimeError("Stop autonomous driving before calibrating throttle.")
             cal_path = self._config.car_config_path
+            transport = self._config.car_transport
             dry_run = self._config.car_dry_run
             active_actuator = self._active_actuator
 
-        cal = self._load_calibration(cal_path)
+        cal = self._load_effective_calibration(cal_path, transport)
         clamped_steer = max(0, min(255, int(steer_byte))) if steer_byte is not None else cal.protocol.steering_center
         pulse_pkt = build_udp_packet(clamped_steer, clamped_throttle, cal.protocol)
         stop_pkt = build_udp_packet(cal.protocol.steering_center, cal.protocol.throttle_stop, cal.protocol)
@@ -667,17 +764,20 @@ class AppSessionManager:
 
         with self._lock:
             self._config.car_config_path = rel_path
+            transport = self._config.car_transport
+            self._manual_preset_locked = True
             if self._connected_wifi_ssid is not None:
                 self._manual_preset_override_ssid = (self._connected_wifi_ssid or "").strip()
+            eff_cal = self._apply_transport_to_calibration(updated_cal, transport)
             if self._active_calibration is not None:
-                self._active_calibration = updated_cal
+                self._active_calibration = eff_cal
             if isinstance(self._active_actuator, WifiCarActuator):
-                self._active_actuator.config = updated_proto
+                self._active_actuator.config = eff_cal.protocol
 
         return {
             "ok": True,
             "path": rel_path,
-            "calibration": self._serialize_calibration(updated_cal, rel_path),
+            "calibration": self._serialize_calibration(eff_cal, rel_path, transport=transport),
             "options": self.get_options(),
             "status": self.get_status(),
         }
@@ -686,11 +786,13 @@ class AppSessionManager:
         """Return selectable tracks, themes, recorded videos, and car calibration presets."""
         with self._lock:
             cal_path = self._config.car_config_path
-        cal = self._load_calibration(cal_path)
+            transport = self._config.car_transport
+        cal = self._load_effective_calibration(cal_path, transport)
         return {
             "arena_modes": list(VALID_ARENA_MODES),
             "source_modes": list(VALID_SOURCE_MODES),
             "drive_modes": list(VALID_DRIVE_MODES),
+            "car_transports": list(VALID_CAR_TRANSPORTS),
             "tracks": self._discover_tracks(),
             "themes": list(SUPPORTED_THEMES),
             "gate_floor_themes": list(SUPPORTED_FLOOR_THEMES),
@@ -699,7 +801,7 @@ class AppSessionManager:
             "gate_traffic_light_modes": list(SUPPORTED_TRAFFIC_LIGHT_MODES),
             "videos": self._discover_videos(),
             "car_presets": self._discover_car_presets(),
-            "calibration": self._serialize_calibration(cal, cal_path),
+            "calibration": self._serialize_calibration(cal, cal_path, transport=transport),
         }
 
     def get_status(self) -> dict[str, Any]:
@@ -721,15 +823,17 @@ class AppSessionManager:
                 "recording": bool(self._active_recording_dir and self._overhead_mode == "webcam" and self._overhead_active),
             }
             is_real = cfg["source_mode"] == "real"
+            is_usb = cfg["car_transport"] == "usb_relay"
             return {
                 "running": running,
                 "state": self._state,
                 "config": cfg,
                 "track_name": self._active_track_name,
                 "car_name": car_preset_display_name(cfg["car_config_path"]) if is_real else None,
-                "wifi_ssid": self._connected_wifi_ssid if is_real else None,
-                "wifi_last4": extract_wifi_last4(self._connected_wifi_ssid) if is_real else None,
-                "car_auto_matched": bool(self._car_auto_matched) if is_real else False,
+                "car_transport": cfg["car_transport"] if is_real else None,
+                "wifi_ssid": (self._connected_wifi_ssid if (is_real and not is_usb) else None),
+                "wifi_last4": (extract_wifi_last4(self._connected_wifi_ssid) if (is_real and not is_usb) else None),
+                "car_auto_matched": bool(self._car_auto_matched) if (is_real and not is_usb) else False,
                 "recording_dir": self._active_recording_dir,
                 "last_error": self._last_error,
                 "telemetry": tel,
@@ -975,7 +1079,9 @@ class AppSessionManager:
         must_stop_running = False
         overhead_changed = False
         entered_real_mode = False
+        switched_to_wifi_transport = False
         explicit_car_config = "car_config_path" in updates and updates["car_config_path"] is not None
+        explicit_transport = "car_transport" in updates and updates["car_transport"] is not None
         with self._lock:
             running = self._worker is not None and self._worker.is_alive()
             cfg = self._config
@@ -1110,12 +1216,33 @@ class AppSessionManager:
                 val = float(updates["manual_target_speed"])
                 cfg.manual_target_speed = max(10.0, min(100.0, val))
 
+            if "car_transport" in updates and updates["car_transport"] is not None:
+                new_transport = str(updates["car_transport"]).strip().lower()
+                if new_transport not in VALID_CAR_TRANSPORTS:
+                    raise ValueError(
+                        f"Unsupported car_transport: {new_transport!r}. Expected one of {VALID_CAR_TRANSPORTS}"
+                    )
+                if new_transport != cfg.car_transport:
+                    cfg.car_transport = new_transport  # type: ignore[assignment]
+                    if new_transport == "usb_relay":
+                        self._connected_wifi_ssid = None
+                        self._car_auto_matched = False
+                    else:
+                        switched_to_wifi_transport = True
+                    if running and cfg.source_mode == "real":
+                        must_stop_running = True
+
             if "car_config_path" in updates and updates["car_config_path"] is not None:
                 new_cal_path = str(updates["car_config_path"]).strip() or "configs/car_calibration.yaml"
                 if new_cal_path != cfg.car_config_path:
                     cfg.car_config_path = new_cal_path
+                    base_cal = self._load_calibration(new_cal_path)
+                    if not explicit_transport and self._is_localhost_ip(base_cal.protocol.car_ip):
+                        cfg.car_transport = "usb_relay"
+                        self._connected_wifi_ssid = None
+                        self._car_auto_matched = False
                     if running and cfg.source_mode == "real":
-                        new_cal = self._load_calibration(new_cal_path)
+                        new_cal = self._apply_transport_to_calibration(base_cal, cfg.car_transport)
                         self._active_calibration = new_cal
                         if isinstance(self._active_actuator, WifiCarActuator):
                             self._active_actuator.config = new_cal.protocol
@@ -1177,12 +1304,31 @@ class AppSessionManager:
         if must_stop_running:
             self.stop()
         if explicit_car_config:
-            ssid_now = self._wifi_ssid_provider()
             with self._lock:
-                self._connected_wifi_ssid = ssid_now
-                self._manual_preset_override_ssid = (ssid_now or "").strip()
+                self._manual_preset_locked = True
+                is_usb_now = self._config.car_transport == "usb_relay"
+            if is_usb_now:
+                with self._lock:
+                    self._connected_wifi_ssid = None
+                    self._car_auto_matched = False
+            else:
+                ssid_now = self._wifi_ssid_provider()
+                with self._lock:
+                    self._connected_wifi_ssid = ssid_now
+                    self._manual_preset_override_ssid = (ssid_now or "").strip()
+        elif switched_to_wifi_transport:
+            with self._lock:
+                in_real = self._config.source_mode == "real"
+                curr_p = self._config.car_config_path
+                if self._is_localhost_ip(self._load_calibration(curr_p).protocol.car_ip):
+                    self._manual_preset_locked = False
+            if in_real:
+                self._apply_wifi_auto_detect(force=not self._manual_preset_locked)
         elif entered_real_mode:
-            self._apply_wifi_auto_detect(force=True)
+            with self._lock:
+                can_auto = (self._config.car_transport == "wifi") and (not self._manual_preset_locked)
+            if can_auto:
+                self._apply_wifi_auto_detect(force=True)
         if overhead_changed:
             if self._config.overhead_enabled and not self._overhead_replay_active:
                 self._publish_overhead_jpeg(
@@ -1364,10 +1510,26 @@ class AppSessionManager:
 
     def _make_recording_dir(self, source_mode: str, custom_name: str) -> Path:
         safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in custom_name).strip("_")
+        base_dir = self.project_root / "recordings"
         if not safe:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            safe = f"gui_{source_mode}_{ts}"
-        return self.project_root / "recordings" / safe
+            with self._lock:
+                is_usb = self._config.car_transport == "usb_relay"
+                cid = int(self._config.gate_car_id)
+                is_race = bool(self._config.gate_race_mode)
+            tag = ""
+            if is_usb:
+                tag = "_usb"
+            elif is_race and source_mode == "real_gates":
+                tag = f"_car{cid}"
+            safe = f"gui_{source_mode}{tag}_{ts}"
+            candidate = base_dir / safe
+            idx = 2
+            while candidate.exists():
+                candidate = base_dir / f"{safe}_{idx}"
+                idx += 1
+            return candidate
+        return base_dir / safe
 
     def _sync_recorder(
         self,
@@ -1674,13 +1836,16 @@ class AppSessionManager:
         wifi_ssid, _matched, active_cal_path = self._apply_wifi_auto_detect(force=False)
         with self._lock:
             dry_run = self._config.car_dry_run
+            transport = self._config.car_transport
             init_race_mode = self._config.gate_race_mode
             init_car_id = self._config.gate_car_id
             init_wait_tl = self._config.gate_wait_for_traffic_light
-        cal = self._load_calibration(active_cal_path)
+        cal = self._load_effective_calibration(active_cal_path, transport)
+        is_usb_relay = self._is_localhost_ip(cal.protocol.car_ip)
+        hud_link_tag = "USB" if is_usb_relay else extract_wifi_last4(wifi_ssid)
         car_label = car_preset_display_name(active_cal_path)
         with self._lock:
-            self._active_track_name = f"Real Gates ({car_label})"
+            self._active_track_name = f"Real Gates ({car_label}{' USB' if is_usb_relay else ''})"
 
         source = self._real_source_factory(cal)
         actuator = self._real_actuator_factory(cal, dry_run)
@@ -1841,7 +2006,7 @@ class AppSessionManager:
                             ),
                             elapsed_time=elapsed,
                             car_name=car_label,
-                            wifi_last4=extract_wifi_last4(wifi_ssid),
+                            wifi_last4=hud_link_tag,
                         )
                     if recorder is not None and ovl_img is not None:
                         recorder.record(frame, ovl_img, cmd, overhead_frame=self._get_current_overhead_frame())
@@ -2163,12 +2328,14 @@ class AppSessionManager:
 
     def _loop_real_car(self) -> None:
         wifi_ssid, _, cal_path = self._apply_wifi_auto_detect(force=False)
-        wifi_last4 = extract_wifi_last4(wifi_ssid)
         with self._lock:
             dry_run = self._config.car_dry_run
+            transport = self._config.car_transport
             self._active_track_name = "Physical Track"
 
-        cal = self._load_calibration(cal_path)
+        cal = self._load_effective_calibration(cal_path, transport)
+        is_usb_relay = self._is_localhost_ip(cal.protocol.car_ip)
+        wifi_last4 = "USB" if is_usb_relay else extract_wifi_last4(wifi_ssid)
         source = self._real_source_factory(cal)
         actuator = self._real_actuator_factory(cal, dry_run)
         perception = self._perception_factory()

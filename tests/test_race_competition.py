@@ -335,3 +335,77 @@ def test_android_usb_relay_udp_and_tcp_pass_through_on_localhost() -> None:
         car_udp.close()
         t_phone.join(timeout=1.5)
         t_pc.join(timeout=1.5)
+
+
+def test_overtake_commit_hold_and_speed_boost_sustains_passing_lane() -> None:
+    """When a rival blocks approach in race_mode, controller boosts speed & holds passing lane across brief FOV drops."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState, RivalObservation
+
+    mapper = GateArenaMapper(delay_steps=0)
+    ctrl = GateNavigationController(
+        GateControllerConfig(
+            gate_count=10,
+            wait_for_traffic_light=False,
+            race_mode=True,
+            car_id=2,
+            race_cruise_speed_pct=60.0,
+            delay_compensation_s=0.0,
+        )
+    )
+
+    gate_obs = GateObservation(
+        gate_number=2,
+        side="front",
+        marker_ids=(4, 5),
+        forward_m=0.55,
+        right_m=0.0,
+        distance_m=0.55,
+        bearing_rad=0.0,
+        rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0),
+        bbox_px=(240, 120, 400, 240),
+        marker_corners_px=(),
+        confidence=0.9,
+    )
+    rival_obs = RivalObservation(
+        detected=True,
+        source="visual",
+        distance_m=0.22,
+        bearing_rad=0.08,
+        right_m=0.018,
+        bbox_px=(300, 190, 370, 280),
+        confidence=0.75,
+    )
+
+    # Frame 1: Rival detected slightly right of gate center -> should swing LEFT (< 45%) and boost speed (> 60%)!
+    p1 = GatePerceptionState(
+        is_valid=True,
+        frame_id=1,
+        timestamp=0.04,
+        observations=(gate_obs,),
+        target_observation=gate_obs,
+        rival=rival_obs,
+        motion_score=10.0,
+    )
+    ctrl._target_gate = 2
+    ctrl._gates_passed = 1
+    d1 = ctrl.compute(p1, mapper, 0.04)
+    assert d1.rival_alert is True
+    assert d1.command.wheel < 44.0
+    assert d1.command.speed > 60.0
+
+    # Frame 2: Rival temporarily drops out of FOV -> overtake hold MUST keep left passing lane & boosted speed!
+    p2 = GatePerceptionState(
+        is_valid=True,
+        frame_id=2,
+        timestamp=0.08,
+        observations=(gate_obs,),
+        target_observation=gate_obs,
+        rival=RivalObservation(),
+        motion_score=10.0,
+    )
+    d2 = ctrl.compute(p2, mapper, 0.04)
+    assert d2.rival_alert is True
+    assert d2.command.wheel < 45.0
+    assert d2.command.speed >= 57.5
+

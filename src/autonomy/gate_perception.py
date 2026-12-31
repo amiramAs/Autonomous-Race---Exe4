@@ -210,13 +210,15 @@ class GatePerception:
         *,
         intrinsics: CameraIntrinsics | None = None,
         green_debounce_frames: int = 3,
-        visual_rival_confirm_frames: int = 3,
+        visual_rival_confirm_frames: int = 2,
+        visual_rival_miss_grace: int = 2,
         tl_fallback_gamma: float = 2.8,
     ) -> None:
         self.spec = spec or load_gate_spec(DEFAULT_GATE_SPEC_PATH)
         self.intrinsics = intrinsics or CameraIntrinsics.load_or_default()
         self.green_debounce_frames = max(1, int(green_debounce_frames))
         self.visual_rival_confirm_frames = max(1, int(visual_rival_confirm_frames))
+        self.visual_rival_miss_grace = max(0, int(visual_rival_miss_grace))
 
         self._detector = _build_aruco_detector(self.spec, min_perimeter_rate=0.018)
         self._tl_fallback_detector = _build_aruco_detector(self.spec, min_perimeter_rate=0.012)
@@ -237,6 +239,8 @@ class GatePerception:
         self._prev_gray_small: np.ndarray | None = None
         self._visual_rival_streak: int = 0
         self._last_visual_rival_center_px: tuple[float, float] | None = None
+        self._last_confirmed_rival: RivalObservation | None = None
+        self._visual_rival_miss_count: int = 0
 
     def reset(self) -> None:
         self._green_streak = 0
@@ -244,6 +248,8 @@ class GatePerception:
         self._prev_gray_small = None
         self._visual_rival_streak = 0
         self._last_visual_rival_center_px = None
+        self._last_confirmed_rival = None
+        self._visual_rival_miss_count = 0
 
     def _compute_motion_score(self, image: np.ndarray) -> float:
         """Fast downsampled frame-to-frame motion magnitude (low value under throttle -> stuck!)."""
@@ -295,7 +301,7 @@ class GatePerception:
             bbox = (max(0, x1), max(0, y1), min(w - 1, x2), min(h - 1, y2))
             self._visual_rival_streak = self.visual_rival_confirm_frames
             self._last_visual_rival_center_px = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
-            return RivalObservation(
+            obs_aruco = RivalObservation(
                 detected=True,
                 source="aruco",
                 marker_id=mid,
@@ -305,16 +311,21 @@ class GatePerception:
                 bbox_px=bbox,
                 confidence=0.95,
             )
+            self._last_confirmed_rival = None
+            self._visual_rival_miss_count = 0
+            return obs_aruco
 
-        # 2. Markerless visual detection: matte-black roof camera pod sitting above a compact colorful SUV body
-        y_top = int(h * 0.44)
-        y_bot = int(h * 0.90)
-        x_left = int(w * 0.16)
-        x_right = int(w * 0.84)
+        # 2. Markerless visual detection: matte-black roof camera pod sitting above a compact colorful SUV body / LEDs
+        y_top = int(h * 0.42)
+        y_bot = int(h * 0.94)
+        x_left = int(w * 0.08)
+        x_right = int(w * 0.92)
         roi = image[y_top:y_bot, x_left:x_right]
         if roi.size == 0:
             self._visual_rival_streak = 0
             self._last_visual_rival_center_px = None
+            self._last_confirmed_rival = None
+            self._visual_rival_miss_count = 0
             return RivalObservation()
 
         # Dynamically sample floor color from bottom-left & bottom-right frame margins
@@ -342,24 +353,30 @@ class GatePerception:
         s_ch = hsv[:, :, 1]
         v_ch = hsv[:, :, 2]
 
-        # Matte-black FPV roof camera pod signature (low brightness, low saturation)
-        pod_mask = ((v_ch < 68) & (s_ch < 105)).astype(np.uint8) * 255
-        # Distinct saturated chassis colors: warm wood/tan hues (H in [8, 28]) require very high saturation (vivid yellow/orange),
-        # while blue/red/green/magenta require clear saturation; all floor-matching pixels are strictly excluded.
-        is_warm_wood_hue = (h_ch >= 8) & (h_ch <= 28)
+        # Matte-black FPV roof camera pod signature (also tolerates indoor cool/blue camera tint on dark matte plastic)
+        pod_mask = (
+            ((v_ch < 74) & (s_ch < 115))
+            | ((v_ch < 84) & (s_ch < 155) & (lab_diff >= 34.0))
+        ).astype(np.uint8) * 255
+        # Distinct saturated chassis colors + glowing blue wheel/chassis LEDs:
+        # Warm wood/tan hues (H in [8, 30]) stay strict (only vivid yellow/orange well separated from floor) so
+        # parquet glare never matches; blue/red/green/magenta (including physical car blue underglow LEDs) match cleanly.
+        is_warm_wood_hue = (h_ch >= 8) & (h_ch <= 30)
         vivid_color = (
-            (is_warm_wood_hue & (s_ch > 155) & (v_ch > 105))
-            | ((~is_warm_wood_hue) & (s_ch > 110) & (v_ch > 78))
+            (is_warm_wood_hue & (s_ch > 148) & (v_ch > 105) & not_floor_mask)
+            | ((~is_warm_wood_hue) & (s_ch > 105) & (v_ch > 72) & not_floor_mask)
         )
-        body_mask = (vivid_color & not_floor_mask).astype(np.uint8) * 255
+        body_mask = vivid_color.astype(np.uint8) * 255
 
         # Mask out detected gate pillars (down to the floor!) and lintel markers from pod_mask
-        # so gate posts never generate false pod candidates, while preserving wide rival fenders in front of a gate
+        # so gate posts / black cups never generate false pod candidates, while preserving rival fenders in front of gates
         roi_h, roi_w = roi.shape[:2]
         for gx1, gy1, gx2, gy2, extend_to_floor in marker_mask_rects:
-            rx1 = max(0, gx1 - x_left - 8)
-            ry1 = max(0, gy1 - y_top - 6)
-            rx2 = min(roi_w, gx2 - x_left + 8)
+            pad_x = 14 if extend_to_floor else 8
+            pad_y_top = 14 if extend_to_floor else 6
+            rx1 = max(0, gx1 - x_left - pad_x)
+            ry1 = max(0, gy1 - y_top - pad_y_top)
+            rx2 = min(roi_w, gx2 - x_left + pad_x)
             ry2 = roi_h if extend_to_floor else min(roi_h, gy2 - y_top + 6)
             if rx2 > rx1 and ry2 > ry1:
                 pod_mask[ry1:ry2, rx1:rx2] = 0
@@ -403,11 +420,11 @@ class GatePerception:
             if aspect < 0.45 or aspect > 3.2:
                 continue
 
-            # Search for a compact car-body contour directly beneath the camera pod
+            # Search for a compact car-body / underglow-LED contour directly beneath the camera pod
             sub_y1 = max(0, by + int(bh * 0.65))
-            sub_y2 = min(roi_h, by + bh + max(14, int(bh * 1.85)))
-            sub_x1 = max(0, bx - int(bw * 0.65))
-            sub_x2 = min(roi_w, bx + bw + int(bw * 0.65))
+            sub_y2 = min(roi_h, by + bh + max(18, int(bh * 2.55)))
+            sub_x1 = max(0, bx - int(bw * 0.72))
+            sub_x2 = min(roi_w, bx + bw + int(bw * 0.72))
             if sub_y2 <= sub_y1 + 4 or sub_x2 <= sub_x1 + 6:
                 continue
 
@@ -418,24 +435,24 @@ class GatePerception:
 
             pod_cx = bx + 0.5 * bw
             pod_bot = by + bh
-            # Aggregate valid compact body contours directly beneath the pod (handles both solid side/rear
-            # chassis and head-on views where a dark front grille splits the colored fenders into left+right flanks)
+            # Aggregate valid compact body contours directly beneath the pod (handles solid side/rear
+            # chassis, head-on fenders, and chassis underglow LEDs beneath shadowed bodies)
             valid_area = 0.0
             ux1, uy1, ux2, uy2 = roi_w, roi_h, 0, 0
             valid_cnt = 0
             for bcnt in body_cnts:
                 b_area = float(cv2.contourArea(bcnt))
-                if b_area < 55.0:
+                if b_area < 50.0:
                     continue
                 cbx, cby, cbw, cbh = cv2.boundingRect(bcnt)
-                if cbw < 6 or cbh < 6 or cbh > int(h * 0.42):
+                if cbw < 6 or cbh < 5 or cbh > int(h * 0.45):
                     continue
                 fill_ratio = b_area / float(max(1, cbw * cbh))
-                if fill_ratio < 0.18:
+                if fill_ratio < 0.16:
                     continue
-                # Must sit directly below the roof pod (within reasonable vertical gap)
+                # Must sit directly below the roof pod (tolerate shadowed rear glass / bumper above blue wheel LEDs)
                 body_top_roi = sub_y1 + cby
-                if body_top_roi > pod_bot + max(8, int(bh * 0.55)):
+                if body_top_roi > pod_bot + max(14, int(bh * 1.65)):
                     continue
                 body_x1_roi = sub_x1 + cbx
                 body_x2_roi = body_x1_roi + cbw
@@ -466,8 +483,11 @@ class GatePerception:
             fy1 = y_top + by
             fx2 = x_left + max(bx + bw, ux2)
             fy2 = y_top + uy2
-            # Must sit below the horizon on the floor plane
+            # Must sit below the horizon on the floor plane and have compact car-like aspect ratio (reject tall pillars)
             if fy2 <= int(cy_i + 12):
+                continue
+            full_aspect = (fx2 - fx1) / float(max(1, fy2 - fy1))
+            if full_aspect < 0.58 or full_aspect > 3.2:
                 continue
 
             dist_est = max(0.08, min(1.8, (self.intrinsics.cam_height_m * fy) / float(max(10.0, fy2 - cy_i))))
@@ -488,8 +508,23 @@ class GatePerception:
                 )
 
         if best_obs is None or best_obs.bbox_px is None:
+            if self._last_confirmed_rival is not None and self._visual_rival_miss_count < self.visual_rival_miss_grace:
+                self._visual_rival_miss_count += 1
+                prev = self._last_confirmed_rival
+                return RivalObservation(
+                    detected=True,
+                    source=prev.source,
+                    marker_id=prev.marker_id,
+                    distance_m=prev.distance_m,
+                    bearing_rad=prev.bearing_rad,
+                    right_m=prev.right_m,
+                    bbox_px=prev.bbox_px,
+                    confidence=max(0.25, prev.confidence * 0.80),
+                )
             self._visual_rival_streak = 0
             self._last_visual_rival_center_px = None
+            self._last_confirmed_rival = None
+            self._visual_rival_miss_count = 0
             return RivalObservation()
 
         cx_new = 0.5 * (best_obs.bbox_px[0] + best_obs.bbox_px[2])
@@ -497,7 +532,7 @@ class GatePerception:
         if self._last_visual_rival_center_px is not None:
             prev_cx, prev_cy = self._last_visual_rival_center_px
             jump_px = math.hypot(cx_new - prev_cx, cy_new - prev_cy)
-            if jump_px <= max(50.0, 0.16 * w):
+            if jump_px <= max(55.0, 0.18 * w):
                 self._visual_rival_streak += 1
             else:
                 self._visual_rival_streak = 1
@@ -507,6 +542,8 @@ class GatePerception:
 
         if self._visual_rival_streak < self.visual_rival_confirm_frames:
             return RivalObservation()
+        self._last_confirmed_rival = best_obs
+        self._visual_rival_miss_count = 0
         return best_obs
 
     @staticmethod

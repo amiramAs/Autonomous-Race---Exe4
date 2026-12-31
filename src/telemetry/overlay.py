@@ -951,7 +951,8 @@ class OverlayRenderer:
             inner_x = car_x1 + int(round(7 * s))
             parts_width = 0
             car_prefix = "CAR: " if car_name else ""
-            wifi_label = f"..{wifi_last4}" if wifi_last4 else ""
+            is_usb_tag = wifi_last4 == "USB"
+            wifi_label = "USB" if is_usb_tag else (f"..{wifi_last4}" if wifi_last4 else "")
 
             prefix_w = (
                 self._measure_and_blit_text(canvas, car_prefix, 0, text_y, font_sm, (165, 195, 220), thick, draw=False)
@@ -972,7 +973,7 @@ class OverlayRenderer:
             if car_name and wifi_label:
                 parts_width += int(round(10 * s))
             if wifi_label:
-                parts_width += int(round(18 * s)) + wifi_w
+                parts_width += (0 if is_usb_tag else int(round(18 * s))) + wifi_w
 
             car_x2 = min(w - pad, car_x1 + int(round(14 * s)) + parts_width)
             _blend_rect(canvas, car_x1, pill_y1, car_x2, pill_y2, (46, 36, 18), alpha=0.90)
@@ -987,9 +988,10 @@ class OverlayRenderer:
                 cv2.line(canvas, (sep_x, pill_y1 + int(round(3 * s))), (sep_x, pill_y2 - int(round(3 * s))), (110, 120, 140), max(1, int(round(s))))
                 cx_draw += int(round(10 * s))
             if wifi_label:
-                self._draw_wifi_icon(canvas, cx_draw + int(round(7 * s)), pill_y2 - int(round(4 * s)), s * 0.85, (255, 220, 75))
-                cx_draw += int(round(17 * s))
-                self._measure_and_blit_text(canvas, wifi_label, cx_draw, text_y, font_sm, (255, 225, 110), thick, draw=True)
+                if not is_usb_tag:
+                    self._draw_wifi_icon(canvas, cx_draw + int(round(7 * s)), pill_y2 - int(round(4 * s)), s * 0.85, (255, 220, 75))
+                    cx_draw += int(round(17 * s))
+                self._measure_and_blit_text(canvas, wifi_label, cx_draw, text_y, font_sm, (120, 245, 190) if is_usb_tag else (255, 225, 110), thick, draw=True)
 
             left_cursor = car_x2 + int(round(8 * s))
 

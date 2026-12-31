@@ -168,17 +168,21 @@
     }
 
     const st = state.status || {};
+    const transport = st.config?.car_transport || cal.transport || "wifi";
+    const isUsb = transport === "usb_relay";
     const liveSsid = st.wifi_ssid;
     let wifiLine = `WiFi   : ${d.wifiSsid || "(not set)"}`;
-    if (liveSsid) {
-      const matchTag = st.car_auto_matched ? "AUTO-MATCHED" : "UNKNOWN -> DEFAULT";
+    if (isUsb) {
+      wifiLine = "Link   : USB RELAY (PC WiFi ignored)";
+    } else if (liveSsid) {
+      const matchTag = st.car_auto_matched ? "AUTO-MATCHED" : "MANUAL / DEFAULT";
       wifiLine = `WiFi   : ${liveSsid} (${matchTag})`;
     }
 
     $("carCalInfo").innerHTML = [
       `Config : ${cal.path || "configs/car_calibration.yaml"}`,
       wifiLine,
-      `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}`,
+      `Car IP : ${cal.car_ip || "172.16.11.1"}:${cal.control_port || 23458}${isUsb ? " (USB)" : ""}`,
       `Steer  : L=${d.min} | C=${d.center} | R=${d.max}${d.invert ? " (INV)" : ""}`,
       `Speed  : fwd=${d.tMin}..${d.tMax} | rev=${d.tMinRev}..${d.tMaxRev} | scale=${d.scalePct}%${d.weakInTurns ? " | TURN-BOOST" : ""}${d.tInvert ? " (INV)" : ""}`,
     ].join("<br>");
@@ -296,6 +300,18 @@
     $("realGateRaceBox").classList.toggle("hidden", !isGateArena || cfg.source_mode !== "real");
     $("panelRecording").classList.toggle("hidden", cfg.source_mode !== "recording");
 
+    // Sync Physical Car Connection Transport (PC WiFi vs USB Relay)
+    const carTransport = cfg.car_transport || "wifi";
+    const isUsbRelay = carTransport === "usb_relay";
+    document.querySelectorAll("#carTransportGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.transport === carTransport);
+    });
+    $("usbTransportNote").classList.toggle("hidden", !isUsbRelay);
+    $("btnRefreshCarPresets").disabled = isUsbRelay;
+    $("carPresetLabel").textContent = isUsbRelay
+      ? "Car Calibration Preset (used over USB Relay)"
+      : "Car Calibration Preset (auto-selected by WiFi)";
+
     // Sync Real-Car Gate Traffic Light & 2-Car Competition Mode controls
     $("toggleGateWaitTrafficLight").checked = cfg.gate_wait_for_traffic_light !== false;
     $("toggleGateRaceMode").checked = Boolean(cfg.gate_race_mode);
@@ -379,7 +395,11 @@
       }
     }
     if (cfg.source_mode === "real") {
-      if (cfg.car_config_path && state.options?.calibration?.path && cfg.car_config_path !== state.options.calibration.path) {
+      const optCal = state.options?.calibration;
+      if (
+        (cfg.car_config_path && optCal?.path && cfg.car_config_path !== optCal.path) ||
+        (optCal?.transport && optCal.transport !== carTransport)
+      ) {
         apiGet("/api/options").then((opts) => renderOptions(opts)).catch(() => {});
       } else {
         renderCalibrationDraft();
@@ -896,6 +916,17 @@
 
     $("toggleAutoDelay").addEventListener("change", (e) => {
       applySettings({ auto_delay_calibration: e.target.checked });
+    });
+
+    document.querySelectorAll("#carTransportGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await applySettings({ car_transport: btn.dataset.transport });
+        try {
+          renderOptions(await apiGet("/api/options"));
+        } catch (err) {
+          showError(err.message);
+        }
+      });
     });
 
     $("carPresetSelect").addEventListener("change", async (e) => {
