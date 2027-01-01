@@ -646,20 +646,74 @@ def test_steering_authority_forward_feasibility_and_strict_commit_entry() -> Non
     assert dec_a.command.speed <= ctrl.config.align_speed_pct * 0.80
     assert dec_a.command.wheel > 66.0
 
-    # 3. Stage B (geometrically unmakeable close miss: fwd=0.19m, lat=0.09m) -> targeted SEARCH_REVERSE before collision
-    obs_unmakeable = GateObservation(
+    # 2b. Formerly premature reverse (fwd=0.19m, lat=0.09m) is now makeable with R_min=16cm -> slow_sharp full-lock!
+    obs_tight_makeable = GateObservation(
         gate_number=1, side="front", marker_ids=(0, 2),
         forward_m=0.19, right_m=0.09, distance_m=math.hypot(0.19, 0.09),
         bearing_rad=math.atan2(0.09, 0.19), rel_gate_yaw_rad=0.0,
         center_px=(420.0, 180.0), bbox_px=(360, 140, 480, 220), marker_corners_px=(), confidence=0.85,
     )
-    assert ctrl._assess_forward_arc_feasibility(obs_unmakeable) == "unmakeable"
-    dec_b = ctrl.compute(
-        GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(obs_unmakeable,), target_observation=obs_unmakeable, motion_score=4.0),
+    assert ctrl._assess_forward_arc_feasibility(obs_tight_makeable) == "slow_sharp"
+    dec_tight = ctrl.compute(
+        GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(obs_tight_makeable,), target_observation=obs_tight_makeable, motion_score=4.0),
         mapper, 0.04,
     )
+    assert dec_tight.mode == "APPROACH_GATE"
+    assert dec_tight.command.wheel > 90.0  # Full-lock steering authority instead of giving up!
+    assert dec_tight.command.speed <= ctrl.config.align_speed_pct * 0.70
+
+    # 3. Stage B (truly unmakeable close miss for R_min=16cm: fwd=0.14m, lat=0.125m) -> last-resort SEARCH_REVERSE
+    obs_unmakeable = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.14, right_m=0.125, distance_m=math.hypot(0.14, 0.125),
+        bearing_rad=math.atan2(0.125, 0.14), rel_gate_yaw_rad=0.0,
+        center_px=(460.0, 180.0), bbox_px=(400, 140, 520, 220), marker_corners_px=(), confidence=0.85,
+    )
+    assert ctrl._assess_forward_arc_feasibility(obs_unmakeable) == "unmakeable"
+    dec_b = ctrl.compute(
+        GatePerceptionState(is_valid=True, frame_id=3, timestamp=0.12, observations=(obs_unmakeable,), target_observation=obs_unmakeable, motion_score=4.0),
+        mapper, 0.04,
+    )
+    # Brief full-lock attempt on first frame or immediate reverse if critically pinched (fwd < 0.13 or bearing > 48 deg);
+    # after unmakeable_confirm_s (~0.16s) it MUST enter SEARCH_REVERSE before hitting the pillar!
+    for k in range(5):
+        if dec_b.mode == "SEARCH_REVERSE":
+            break
+        dec_b = ctrl.compute(
+            GatePerceptionState(is_valid=True, frame_id=4 + k, timestamp=0.16 + 0.04 * k, observations=(obs_unmakeable,), target_observation=obs_unmakeable, motion_score=4.0),
+            mapper, 0.04,
+        )
     assert dec_b.mode == "SEARCH_REVERSE"
     assert dec_b.command.speed < 0.0
+
+    # 3b. Smart COMMIT_PASS early turn-in & sharp-turn slowdown when Gate 2 is sharp left (-40 deg)
+    ctrl_turn = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    obs_g1_entry = GateObservation(
+        gate_number=1, side="front", marker_ids=(0, 2),
+        forward_m=0.18, right_m=0.0, distance_m=0.18, bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0), bbox_px=(200, 120, 440, 240), marker_corners_px=(), confidence=0.9,
+    )
+    obs_g2_sharp_left = GateObservation(
+        gate_number=2, side="front", marker_ids=(5, 7),
+        forward_m=0.45, right_m=-0.38, distance_m=math.hypot(0.45, 0.38),
+        bearing_rad=math.atan2(-0.38, 0.45), rel_gate_yaw_rad=math.radians(-45.0),
+        center_px=(140.0, 180.0), bbox_px=(90, 150, 190, 210), marker_corners_px=(), confidence=0.8,
+    )
+    dec_ent = ctrl_turn.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_g1_entry, obs_g2_sharp_left), target_observation=obs_g1_entry, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_ent.mode == "COMMIT_PASS"
+    assert dec_ent.command.speed < ctrl_turn.config.commit_speed_pct - 10.0  # Proactively slowed before sharp exit!
+    # Once Gate 1 exits FOV for >= 0.14s, COMMIT_PASS pre-turns LEFT toward Gate 2 instead of driving straight!
+    dec_preturn = None
+    for k in range(4):
+        dec_preturn = ctrl_turn.compute(
+            GatePerceptionState(is_valid=True, frame_id=2 + k, timestamp=0.08 + 0.04 * k, observations=(obs_g2_sharp_left,), target_observation=None, motion_score=4.0),
+            mapper, 0.04,
+        )
+    assert dec_preturn is not None
+    assert dec_preturn.command.wheel < 38.0  # Already turning left toward Gate 2!
 
     # 4. Hardened COMMIT_PASS entry rejects oblique bearing (20 deg > 16 deg) even when lat <= 0.058m
     ctrl2 = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
@@ -806,6 +860,119 @@ def test_slam_preserves_full_360_turn_and_anti_vertigo_search_stays_in_arena() -
     assert max_drift_m < 0.45
     # Continuous one-direction 3-point sweep must rotate > 200 deg to actually scan behind itself!
     assert math.degrees(cum_abs_yaw) > 200.0
+
+
+def test_tight_curve_close_exit_pass_and_next_gate_recovery() -> None:
+    """Tight full-lock corner passes confirm via widened Check (A) or Gate k+1 recovery without falsely skipping unapproached gates."""
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+
+    mapper = GateArenaMapper(delay_steps=0)
+
+    # 1. Exact reproduction of 135732 Gate 9 tight full-lock curve pass: fwd=0.16m, right=-0.089m, bear=-28.5 deg,
+    #    followed by Gate 9 leaving FOV while Gate 10 appears ahead -> must enter COMMIT_PASS via Check (A) & confirm pass!
+    ctrl1 = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    ctrl1._target_gate = 9
+    ctrl1._gates_passed = 8
+    obs_g9_tight = GateObservation(
+        gate_number=9, side="front", marker_ids=(40, 42),
+        forward_m=0.16, right_m=-0.089, distance_m=math.hypot(0.16, 0.089),
+        bearing_rad=math.atan2(-0.089, 0.16), rel_gate_yaw_rad=math.radians(-20.0),
+        center_px=(180.0, 180.0), bbox_px=(120, 130, 240, 230), marker_corners_px=(), confidence=0.85,
+    )
+    obs_g10_next = GateObservation(
+        gate_number=10, side="front", marker_ids=(45, 47),
+        forward_m=0.52, right_m=-0.06, distance_m=math.hypot(0.52, 0.06),
+        bearing_rad=math.atan2(-0.06, 0.52), rel_gate_yaw_rad=0.0,
+        center_px=(290.0, 180.0), bbox_px=(240, 150, 340, 210), marker_corners_px=(), confidence=0.85,
+    )
+    dec_app = ctrl1.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_g9_tight,), target_observation=obs_g9_tight, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_app.mode == "APPROACH_GATE"
+    assert dec_app.command.speed > 0.0
+
+    # Gate 9 leaves FOV on next frame -> Check (A) enters COMMIT_PASS (instead of missing pass & spinning!)
+    dec_exit = ctrl1.compute(
+        GatePerceptionState(is_valid=True, frame_id=2, timestamp=0.08, observations=(obs_g10_next,), target_observation=None, motion_score=4.0),
+        mapper, 0.04,
+    )
+    assert dec_exit.mode == "COMMIT_PASS"
+    passed_g9 = False
+    for k in range(10):
+        dec_c = ctrl1.compute(
+            GatePerceptionState(is_valid=True, frame_id=3 + k, timestamp=0.12 + 0.04 * k, observations=(obs_g10_next,), target_observation=None, motion_score=4.0),
+            mapper, 0.04,
+        )
+        if dec_c.just_passed_gate == 9:
+            passed_g9 = True
+            break
+    assert passed_g9 is True
+    assert ctrl1._target_gate == 10
+
+    # 2. Next-Gate Pass Recovery fallback: even if Gate 3 exited at extreme lateral offset (lat=-0.105m > Check A),
+    #    driving close (0.24m) and then seeing Gate 4 front closely (<0.90m) for 3 consecutive frames confirms Gate 3!
+    ctrl2 = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    ctrl2._target_gate = 3
+    ctrl2._gates_passed = 2
+    obs_g3_edge = GateObservation(
+        gate_number=3, side="front", marker_ids=(10, 12),
+        forward_m=0.22, right_m=-0.105, distance_m=math.hypot(0.22, 0.105),
+        bearing_rad=math.atan2(-0.105, 0.22), rel_gate_yaw_rad=0.0,
+        center_px=(170.0, 180.0), bbox_px=(110, 130, 230, 230), marker_corners_px=(), confidence=0.80,
+    )
+    obs_g4_close = GateObservation(
+        gate_number=4, side="front", marker_ids=(15, 17),
+        forward_m=0.50, right_m=0.02, distance_m=0.50,
+        bearing_rad=0.04, rel_gate_yaw_rad=0.0,
+        center_px=(325.0, 180.0), bbox_px=(270, 150, 380, 210), marker_corners_px=(), confidence=0.85,
+    )
+    ctrl2.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_g3_edge,), target_observation=obs_g3_edge, motion_score=4.0),
+        mapper, 0.04,
+    )
+    passed_g3 = False
+    for k in range(4):
+        dec_r = ctrl2.compute(
+            GatePerceptionState(is_valid=True, frame_id=2 + k, timestamp=0.08 + 0.04 * k, observations=(obs_g4_close,), target_observation=None, motion_score=4.0),
+            mapper, 0.04,
+        )
+        if dec_r.just_passed_gate == 3:
+            passed_g3 = True
+            assert k == 2  # Confirmed on 3rd consecutive frame seeing Gate 4!
+            break
+    assert passed_g3 is True
+    assert ctrl2._target_gate == 4
+
+    # 3. Anti-skip guard (140629 Gate 5 scenario): if Gate 5 was only seen far away (0.60m > 0.28m),
+    #    seeing Gate 6 closely while searching MUST NOT falsely mark Gate 5 as passed!
+    ctrl3 = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0))
+    ctrl3._target_gate = 5
+    ctrl3._gates_passed = 4
+    obs_g5_far = GateObservation(
+        gate_number=5, side="front", marker_ids=(20, 22),
+        forward_m=0.60, right_m=-0.12, distance_m=math.hypot(0.60, 0.12),
+        bearing_rad=math.atan2(-0.12, 0.60), rel_gate_yaw_rad=0.0,
+        center_px=(260.0, 180.0), bbox_px=(220, 155, 300, 205), marker_corners_px=(), confidence=0.80,
+    )
+    obs_g6_close = GateObservation(
+        gate_number=6, side="front", marker_ids=(25, 27),
+        forward_m=0.72, right_m=0.0, distance_m=0.72,
+        bearing_rad=0.0, rel_gate_yaw_rad=0.0,
+        center_px=(320.0, 180.0), bbox_px=(280, 160, 360, 200), marker_corners_px=(), confidence=0.80,
+    )
+    ctrl3.compute(
+        GatePerceptionState(is_valid=True, frame_id=1, timestamp=0.04, observations=(obs_g5_far,), target_observation=obs_g5_far, motion_score=4.0),
+        mapper, 0.04,
+    )
+    for k in range(6):
+        dec_no_skip = ctrl3.compute(
+            GatePerceptionState(is_valid=True, frame_id=2 + k, timestamp=0.08 + 0.04 * k, observations=(obs_g6_close,), target_observation=None, motion_score=4.0),
+            mapper, 0.04,
+        )
+        assert dec_no_skip.just_passed_gate is None
+        assert ctrl3._target_gate == 5
+
 
 
 
