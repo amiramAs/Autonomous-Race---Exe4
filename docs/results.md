@@ -1,6 +1,6 @@
-# Results, Iterative Evolution & Sim-to-Real Analysis (Task 5.4)
+# Results, Iterative Evolution & Sim-to-Real Analysis (Phase 1 + Phase 2)
 
-This document summarizes the engineering evolution, quantitative benchmarks, physical car testing (`269` real-car recorded sessions across `7` lab cars, including `113` with synchronized overhead video), Sim-to-Real gap findings, and final conclusions for **Autonomous Race (I2SE Ex4)**.
+This document summarizes the engineering evolution, quantitative benchmarks, physical car testing (`269` real-car recorded sessions across `7` lab cars, including `113` with synchronized overhead video), Sim-to-Real gap findings, and **Phase 2 (Sequential 10-Gate ArUco Racing & 2-Car Competition)** verification results for **Autonomous Race (I2SE Ex4 + Final Project)**.
 
 ---
 
@@ -79,7 +79,35 @@ Latest closed-loop simulator benchmark & `pytest` snapshot (`configs/controller.
 | **Board Edges, Glare & Adjacent Loops** | Cardboard-to-floor edges, overhead ceiling glare, and adjacent hairpins tricked simple thresholding | `MORPH_BLACKHAT` thin-line extraction, saturation suppression, lone-border slope classification, `(LB, RB)` width gating, and temporal anti-teleport guard |
 | **Scale Mismatch (`44 cm` vs `12 cm` real board)** | Early simulator road/camera scale hid tight-hairpin lock saturation | Measured real board (`12 cm`), car (`3.0×6.5 cm`), and lens (`3.0 cm`, `88°`), then tightened `is_off_track` to `>1` wheel + added 3D props/glare |
 
-### Phase 2 Readiness
-The decoupled `src/core/` contracts (`VideoSource`, `Perception`, `Controller`, `CarActuator`) and synchronized `overhead.mp4` recording pipeline (`113` real overhead runs already captured!) directly enable Phase 2 extensions:
-- **F1 (Overhead Control)**: `WebcamVideoSource` is already a `VideoSource`, and `overhead.mp4` is stored raw for homography and top-down pose development.
-- **F2 (Traffic Lights / Signs / Crosswalks)** & **F3 (Obstacles / Overtaking)**: Plug cleanly as perception extensions + behavior planner layers between `Perception` and `PurePursuitController`.
+---
+
+## 6. Phase 2 Results — Sequential 10-Gate ArUco Racing & 2-Car Competition (M6–M11)
+
+Building directly on Phase 1's `src/core/`, `src/car/`, `src/telemetry/`, and `src/app/` foundation, Phase 2 extended the platform from closed-loop lane following into **free-roaming 10-gate ArUco racing, live 2D SLAM, smartphone traffic-light starts, and decoupled 3-process 2-car head-to-head competition**.
+
+### 6.1 Phase 2 Engineering Milestones & Breakthroughs
+| Milestone / Iteration | Problem Solved | Key Engineering Solution | Verified Impact |
+| --- | --- | --- | --- |
+| **M6 Bidirectional Control** | Gate arena blind corners & collisions require backing out | Extended `ControlCommand.speed` to `[-100, 100]`, reverse bicycle kinematics (`0.38 m/s`), `< 0x80` UDP reverse byte calibration, manual `S`/`Down` & touch D-pad | Smooth forward/reverse driving across sim, real car & Web UI |
+| **M7 Compact Gate Standard & 1:1 Print Pack** | Early `210×145 mm` arches were bulky in a `2×2 m` room; needed single-sheet A4 construction | Compacted opening to `170×100 mm` (`238×138 mm` outer arch) preserving `26/30 mm` `DICT_4X4_100` markers (`0..49`, `#60`, `#70/#71`), 7 A4 PNGs + PDF with 100 mm scale ruler | **53/53** printed markers decode 100% via OpenCV `ArucoDetector` (`7/7` tests) |
+| **M8 Cyberpunk Neon-Portal 3D Simulator** | Needed high-realism optics & scannable ArUco stress tests before building physical arena | Circular neon portals with double-sided ArUco homography + backface culling, `(k1, k2)` distortion, 3D depth blur, speed-scaled jitter, `standard`/`hard` layouts, ghost pillars vs. rigid walls/props | Reliable `solvePnP` at `40–85 cm` (`clean` & `realistic`, `19/19` tests) |
+| **M9 Perception, `#60` Phone Light, Live 2D SLAM & Autonomy** | OLED screen bloom hid `#60` on FPV cameras; green halo bled into yellow slot; single-marker PnP flips & reverse-search vertigo | Anti-bloom `CAM GRAY` (`#c0c0c0`) offline `/traffic-light` + gamma fallback + hue-gated affine lamp scoring; 2D/3D ArUco hallucination filters; covisibility SLAM + passed-gate locking + 360° turn preservation; tight forward-turn preference + continuous clear-of-FOV `COMMIT_PASS` | **`10/10`** gates passed with **`0`** false starts & **`0`** pillar hits across all `standard` & `hard` seeds (`18/18` tests) |
+| **M9.5 Stage-1 PC Neon AR Overlay** | Needed clear real-time spatial feedback & demo polish | Neon portal aura (`1 cm` downward sticker offset), animated inward arrows, holographic banner, curved neon guidance beam, green pass flash & sprite-based live 2D SLAM minimap | Works identically on simulator, recorded runs & live physical car |
+| **M10–M11 3-Process 2-Car Race & USB Relay** | Identical `172.16.11.1` WiFi AP IPs prevented 1 PC from controlling 2 real cars; head-on gate jams caused deadlocks | Lock-free `sim_server` + persistent keep-alive `car_client` processes (zero inter-car comms), hybrid rival detection (ArUco + markerless visual SUV/pod), open-arena `13.2 cm` overtaking swing + `0.45 s` hold + `1.16×` boost, asymmetric `STUCK_RECOVERY` (`0.38–0.82 s`), and Android Termux USB relay (`adb forward`, `~3–10 ms`) + decoupled Web UI `PC WiFi` / `USB Relay` transport | Full 2-car 10-gate race completes with deadlock recovery & `race_summary.json` (`8/8` competition tests + `22/22` app tests) |
+
+### 6.2 Phase 2A Closed-Loop 10-Gate & SLAM Benchmark (`src/autonomy/gate_benchmark.py`)
+Verified on `GateArenaSimulator` (`floor=lab_tiles`, `realism=realistic` optics + `240 ms` delay + `0.50 m/s` forward / `0.38 m/s` reverse physics, `auto` Gate 1 traffic light, compact `170×100 mm` neon portals):
+
+| Course Difficulty | Seed | Gates Passed | Race Finish | Elapsed Time | False Start | Pillar Hits | Mapped Gates | Mean SLAM Error | Reverse Frames |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `standard` | `42` | **`10/10`** | **PASS** | `27.7 s` | `False` | **`0`** | `10/10` | `25.9 cm` | `0 / 693` |
+| `standard` | `7` | **`10/10`** | **PASS** | `26.7 s` | `False` | **`0`** | `10/10` | `46.6 cm` | `0 / 667` |
+| `standard` | `99` | **`10/10`** | **PASS** | `28.2 s` | `False` | **`0`** | `10/10` | `12.0 cm` | `0 / 705` |
+| `hard` *(blind turns)* | `42` | **`10/10`** | **PASS** | `36.1 s` | `False` | **`0`** | `10/10` | `75.9 cm` | `116 / 903` |
+| `hard` *(blind turns)* | `7` | **`10/10`** | **PASS** | `27.6 s` | `False` | **`0`** | `10/10` | **`9.9 cm`** | `28 / 691` |
+
+- **100% completion (`5/5` seeds)** with **zero false starts** and **zero gate pillar collisions** across both `standard` and blind-corner `hard` courses; `standard` runs complete strictly forward (`0` reverse frames), while `hard` blind corners cleanly engage map-assisted `SEARCH_REVERSE` without vertigo loops.
+
+### 6.3 Phase 2B 2-Car Competition & Combined Verification Summary
+- **Automated Phase 2 Suite (`pytest -m phase2`)**: **`54 passed, 0 failed` (`100%`)** covering print-pack 53-marker decode, simulator ArUco + `solvePnP`, traffic light, passive & closed-loop 2D SLAM, tight-corner pass confirmation, car-to-car rigid collisions, markerless & ArUco rival detection, overtaking hold/boost, deadlock-breaking `STUCK_RECOVERY`, `/race` FastAPI spectator endpoints, full 2-car 10-gate race + `race_summary.json`, and localhost Android USB relay pass-through.
+- **Combined Phase 2 + Shared Suite (`pytest -m "phase2 or shared"`)**: **`109 passed, 0 failed` (`100%`)** (`170` total tests across `12` modules in the repository).

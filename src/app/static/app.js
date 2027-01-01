@@ -1221,6 +1221,12 @@
       btn.addEventListener("lostpointercapture", release);
     });
 
+    const raceLink = $("linkRaceSpectator");
+    if (raceLink) {
+      const host = window.location.hostname || "127.0.0.1";
+      raceLink.href = `${window.location.protocol}//${host}:8090/race`;
+    }
+
     // Reconnect MJPEG streams cleanly if dropped
     const img = $("videoStream");
     img.addEventListener("error", () => {

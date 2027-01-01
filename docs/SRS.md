@@ -1,9 +1,9 @@
 # Software Requirements Specification (SRS)
 ## Autonomous Race: Real-Time Autonomous Control of a Mini FPV RC Car
 
-**Version:** 1.0  
-**Course:** I2SE — Exercise 4 (The Amazing Race) + Final Project Foundation  
-**Primary Stack:** Python 3, OpenCV, NumPy, FastAPI, `pytest`  
+**Version:** 2.0 *(Phase 1 Core Ex4 + Phase 2 Sequential ArUco Gate Racing & 2-Car Competition)*  
+**Course:** I2SE — Exercise 4 (The Amazing Race) + Final Project  
+**Primary Stack:** Python 3, OpenCV (`cv2.aruco`, `solvePnP`), NumPy, Pillow, FastAPI, `pytest`  
 **Documentation & UI Language:** English
 
 ---
@@ -25,21 +25,23 @@ Given a real-time first-person-view (FPV) video stream from a mini RC car drivin
   - Real-time visual overlay and synchronized race recording (`original.mp4`, `overlay.mp4`, `commands.csv`).
   - Physical WiFi RC car control adapter (RTSP video + UDP heartbeat) with per-car calibration.
   - Simple smartphone-friendly web interface (KISS) accessible to non-CS students.
-- **Planned Extensions (Phase 2 — Post-Ex4 Final Project):**
-  - `F1`: Overhead camera control (operating without the onboard FPV camera).
-  - `F2`: Traffic lights (smartphone web app or Arduino), traffic signs, and crosswalks.
-  - `F3`: Static obstacle and dynamic vehicle avoidance/overtaking.
+- **In Scope (Phase 2 — Final Project: Sequential ArUco Gate Racing & 2-Car Competition):**
+  - **Bidirectional Control (M6)**: Reverse driving (`ControlCommand.speed in [-100.0, 100.0]`) across core contracts, simulator physics, physical RC car UDP protocol (`< 0x80` reverse bytes), calibration, and Web Control Center.
+  - **10-Gate Physical & Printable ArUco Standard (M7)**: `170×100 mm` inner opening (`238×138 mm` outer arch fitting 1:1 on A4 Landscape), `DICT_4X4_100` markers (`0..49` for 10 double-sided gates, `#60` traffic-light anchor, `#70/#71` rival tags), and 7-sheet A4 PNG + PDF generator.
+  - **2×2 m Gate-Arena 3D FPV Simulator (M8)**: Circular glowing neon portals in a `4×4 m` cyberpunk indoor arena with `standard`/`hard` sequential layout generation, 3 floor themes, 3 realism profiles, smartphone Gate 1 traffic light, and `GateGroundTruth`.
+  - **Gate Autonomy, Live 2D SLAM, Traffic Light & Neon HUD (M9)**: Multi-marker `solvePnP`, `#60`-anchored affine hue-gated traffic-light detection + offline `/traffic-light` smartphone page, live 2D ArUco Landmark SLAM (`gates_map.csv`), forward-biased Smith-predicted navigation with active reverse-search fallback, and Stage-1 PC neon portal overlay + sprite minimap.
+  - **Decoupled 3-Process 2-Car Head-to-Head Competition (M10–M11)**: Standalone `sim_server` + `/race` spectator dashboard, 2 independent `car_client` OS processes (zero inter-car communication), rigid car-to-car collision physics, hybrid rival detection (ArUco + markerless visual SUV/pod), lateral overtaking & asymmetric `STUCK_RECOVERY`, and dual physical car execution via 2 PCs or Android Termux USB pass-through relay (`adb forward`).
 - **Explicitly Out of Scope:**
   - Network encryption, authentication, or MITM/cybersecurity hardening on the RC car WiFi link.
   - Manual human-in-the-loop steering during timed autonomous runs (emergency stop is allowed).
-  - Reverse driving during normal racing (forward throttle `0–100%` is sufficient).
+  - Inter-car wireless communication during 2-car competition (each car acts strictly on its own camera stream).
 
 ### 1.4 Definitions & Units
 | Term | Definition |
 | --- | --- |
 | **FPV** | First-Person View video from the roof-mounted WiFi camera on the RC car. |
 | **Wheel (%)** | Normalized steering command in `[0.0, 100.0]`: `0.0` = full left, `50.0` = straight forward, `100.0` = full right (e.g., `55.0` = slightly right). |
-| **Speed (%)** | Normalized forward throttle command in `[0.0, 100.0]`: `0.0` = full stop, `100.0` = maximum forward speed. |
+| **Speed (%)** | Normalized bidirectional throttle command in `[-100.0, 100.0]`: `-100.0` = maximum reverse, `0.0` = full stop, `+100.0` = maximum forward speed (Phase 1 lane controllers use `[0.0, 100.0]`; Phase 2 gate controllers & manual drive use full `[-100.0, 100.0]`). |
 | **Passive Mode** | Open-loop execution on a pre-recorded FPV video: perception, control, overlay, and CSV recording run without commanding any physical or simulated car. |
 | **Ground Truth (GT)** | Exact vehicle/lane state exposed by the simulator (lateral offset, heading error, speed, off-track status, lap count) for training and benchmarking. |
 
@@ -145,7 +147,7 @@ All inter-component communication uses typed Python dataclasses defined in `src/
 | --- | --- | --- |
 | `Frame` | `image: np.ndarray` (BGR), `frame_id: int`, `timestamp: float`, `fps: float` | Immutable per-frame wrapper |
 | `LaneState` | `is_valid: bool`, `lateral_offset: float` (`[-1.0, 1.0]`), `heading_error: float` (rad), `centerline_points`, `left_border_points`, `right_border_points`, `lane_left_edge_points`, `lane_right_edge_points` (`list[tuple[int, int]]`), `lookahead_point: tuple[int, int] \| None`, `curvature: float`, `lookahead_offset: float \| None`, `confidence: float` (`[0.0, 1.0]`), `rejection_reason: str \| None`, `estimated_speed: float \| None` | Produced by `perception` |
-| `ControlCommand` | `wheel: float` (`[0.0, 100.0]`), `speed: float` (`[0.0, 100.0]`) | Auto-clamped on creation; `50.0` = straight |
+| `ControlCommand` | `wheel: float` (`[0.0, 100.0]`), `speed: float` (`[-100.0, 100.0]`) | Auto-clamped on creation; `50.0` = straight, `<0` = reverse |
 | `GroundTruth` | `x: float`, `y: float`, `heading: float`, `speed: float`, `lateral_offset: float`, `is_off_track: bool`, `lap_count: int`, `elapsed_time: float` | Exposed only by simulator |
 | `VideoSource` | `open()`, `read() -> Frame \| None`, `close()`, `fps -> float` | Implemented by Sim, MP4, RTSP, Overhead |
 | `CarActuator` | `connect()`, `send(cmd: ControlCommand)`, `stop()`, `close()` | Implemented by Sim, Passive No-Op, Real Car |
@@ -161,7 +163,7 @@ time,frame,wheel,speed
 - `time`: Seconds elapsed since recording start (float, 3 decimal places).
 - `frame`: Zero-indexed frame counter matching `original.mp4` and `overlay.mp4`.
 - `wheel`: Steering percentage `[0.0, 100.0]`.
-- `speed`: Throttle percentage `[0.0, 100.0]`.
+- `speed`: Throttle percentage `[-100.0, 100.0]` (`>= 0` in Phase 1 lane mode; negative values indicate reverse in Phase 2 gate mode and manual driving).
 
 ---
 
@@ -179,9 +181,41 @@ time,frame,wheel,speed
 
 ---
 
-## 7. Phase 2 Extension Seams (Final Project)
+## 7. Phase 2 Functional Requirements & Data Contracts (Final Project)
 
-Phase 2 features are intentionally excluded from Phase 1 milestones but supported structurally by `src/core/`:
-- **F1 (Overhead Camera Control)**: Plugs in a new `OverheadVideoSource` + `OverheadPerception` returning the same `LaneState` (or top-down pose), reusing `Controller`, `telemetry`, and `car` unchanged.
-- **F2 (Traffic Lights, Signs & Crosswalks)**: Extends perception output with optional `TrafficSignalState` / sign detections and inserts a lightweight `BehaviorPlanner` between `perception` and `control` to modulate target speed/stops.
-- **F3 (Obstacle & Vehicle Avoidance/Overtaking)**: Adds obstacle detections to perception and a `LocalAvoidancePlanner` that offsets target lane position or triggers emergency braking before `control`.
+Phase 2 extends the system cleanly on top of `src/core/` without modifying Phase 1 lane-racing behavior. Users switch between **Track Mode (Part 1)** and **Gate Arena (Part 2)** directly from the Unified Web Control Center header or dedicated CLIs.
+
+### 7.1 Reverse Driving & Bidirectional Actuation (M6)
+- **FR-P2-REV-01**: `ControlCommand.speed` shall accept `[-100.0, 100.0]` with `0.0` = stop and negative values = reverse.
+- **FR-P2-REV-02**: `CarPhysics` shall model reverse bicycle kinematics (`max_reverse_speed_mps = 0.38 m/s`, `max_speed_mps = 0.50 m/s`), and `CarProtocolConfig` / `CarCalibration` shall map negative speeds to calibrated reverse UDP bytes (`< 0x80`, `throttle_min_reverse` .. `throttle_max_reverse`), supporting live reverse pulse calibration and `S`/`Down` manual control.
+
+### 7.2 Physical Gate Standard & 1:1 Printable Pack (M7 — `src/gates/`)
+- **FR-P2-GATE-01**: `configs/gate_spec.yaml` and `GateArenaSpec` shall serve as the single source of truth for the `2×2 m` arena, `10` sequential gates (`170×100 mm` inner opening, `238×138 mm` outer arch fitting 1:1 on A4 Landscape, `34 mm` pillars, `38 mm` lintel, `70×32 mm` slot-fit feet), and `DICT_4X4_100` markers (`5` unique IDs per gate: front L/TOP/R + back L/R = IDs `0..49`; reserved `#60` Gate 1 traffic-light anchor; `#70/#71` rival cars).
+- **FR-P2-GATE-02**: `src/gates/printable.py` shall generate 7 exact-scale 300 DPI A4 PNG sheets (arch cutout + feet + 100 mm scale bar, 5 front/back marker sheets, and special extras with Gate 10 checkered finish flags + `#60` + `#70/#71`) plus a combined `gate_print_pack_A4.pdf` whose 53 markers all decode via OpenCV `ArucoDetector`.
+
+### 7.3 2×2 m Gate-Arena 3D FPV Simulator (M8 — `src/simulator/gate_*.py`)
+- **FR-P2-SIM-01**: `generate_gate_arena_layout` shall deterministically place 10 non-overlapping gates inside `[-1, +1]^2 m` (within a `4×4 m` room with rigid distractor props outside `2.5×2.5 m`) under `standard` (guaranteed FOV visibility & drivability) and `hard` (tight blind corners) difficulties.
+- **FR-P2-SIM-02**: `GateArenaRenderer` and `GateArenaSimulator` shall render circular glowing neon portals with double-sided `DICT_4X4_100` markers (strict backface culling), Gate 10 finish flags, Gate 1 smartphone traffic light (`#60`), 3 floor themes (`lab_tiles`, `dark_parquet`, `white_surface`), 3 realism profiles (`clean`, `realistic`, `stress`), speed-scaled camera jitter, ghost gate pillars (collision-flagged without stopping the car) vs. rigid walls/props, and `GateGroundTruth` (target gate `1..10`, split times, false start, collisions).
+
+### 7.4 Gate Perception, Live 2D SLAM, Traffic Light, Autonomy & Neon HUD (M9)
+- **FR-P2-PER-01**: `GatePerception` (`src/autonomy/gate_perception.py`) shall detect all visible `DICT_4X4_100` markers, run upright-disambiguated multi-marker `solvePnP` (with 2D/3D hallucination rejection and single-marker yaw stabilization), and detect the Gate 1 smartphone traffic light via `#60`-anchored affine hue-gated lamp scoring + anti-bloom gamma fallback and 3-frame green debounce.
+- **FR-P2-MAP-01**: `GateArenaMapper` (`src/autonomy/gate_mapper.py`) shall fuse delay-aware odometry (preserving full 360° turns, with real-car deadband and stall pause) with multi-frame confirmed `solvePnP` sightings and covisibility anchoring to maintain a live ego-start 2D map of discovered gates (locking passed gates and projecting live rival estimates) and export `gates_map.csv` (`gate_id,first_seen_time,last_updated_time,x_m,y_m,yaw_deg,observations,passed_time`).
+- **FR-P2-TL-01**: `src/app/` shall serve `/traffic-light` (standalone offline-capable smartphone traffic-light web page with embedded SVG `#60` fallback, `CAM GRAY` `#c0c0c0` anti-bloom toggle, random `2–8 s` Red + `1 s` Orange countdown, Wake Lock, and clean fullscreen mode) and `/api/traffic-light/anchor.png`.
+- **FR-P2-CTL-01**: `GateNavigationController` (`src/autonomy/gate_controller.py`) shall execute `WAIT_GREEN -> APPROACH_GATE -> COMMIT_PASS -> SEARCH_REVERSE -> STUCK_RECOVERY -> FINISH`, strongly favoring smooth forward driving and tight forward turns via Smith-predicted standoff alignment, confirming passes via continuous clear-of-FOV `COMMIT_PASS` + tight-curve close-exit & next-gate recovery, and invoking map-assisted anti-vertigo `SEARCH_REVERSE` only when line-of-sight is lost or a gate is viewed from behind.
+- **FR-P2-HUD-01**: `GateOverlayRenderer` (`src/telemetry/gate_overlay.py`) shall render a Stage-1 PC racing HUD featuring translucent neon portal aura (aligned `1 cm` downward to physical sticker height), animated inward chevrons, holographic gate header banner, curved neon racing guidance beam + rotating target reticle, green gate-pass screen flash (`+GATE k/10`) & persistent `FINISH` banner, and a realistic sprite-based live 2D SLAM minimap.
+
+### 7.5 Multi-Process 2-Car Competition & Dual Physical Car Execution (M10–M11)
+- **FR-P2-RACE-01**: `src/race/sim_world.py` and `src/race/sim_server.py` shall run as an independent OS process (`Process #1`) simulating 2 cars in the shared `2×2 m` arena with rigid car-to-car collision physics, realistic 3D yellow/red mini-SUV + matte-black FPV roof pod + antenna visuals, lock-free HTTP endpoints (`/api/car/{1|2}/frame.jpg`, `/cmd`, `/overlay`), a live 3-column `/race` spectator dashboard, and `race_summary.json` export.
+- **FR-P2-RACE-02**: `src/race/car_client.py` (`Process #2` & `Process #3`, launched individually or via `py -m src.race.launch`) shall operate completely independently with zero inter-car communication, supporting both `--source sim` and `--source real`, per-car recording (`original.mp4`, `overlay.mp4`, `commands.csv`, `gates_map.csv`), and auto-exit on Gate 10 finish.
+- **FR-P2-RACE-03**: In `race_mode`, perception and control shall perform hybrid rival detection (bonus ArUco `#70/#71` + markerless visual dark-pod/colored-SUV detector), proactive overtaking (`5.2 cm` lateral offset inside the `17 cm` gate opening; `13.2 cm` passing swing with `0.45 s` lane hold and `1.16×` boost in open space), and frame-motion + marker-stagnation `STUCK_RECOVERY` with asymmetric randomized backoff (`0.38–0.82 s`).
+- **FR-P2-NET-01**: Dual physical car operation (where both WiFi APs share `172.16.11.1`) shall be supported via 2 PCs or the zero-dependency Android Termux USB pass-through relay (`tools/android_car_relay.py`, `tools/start_android_relay.ps1`, `configs/car2_usb_relay.yaml`) using `adb forward` (RTSP over TCP + UDP bridge), exposed in the Web Control Center via the decoupled `PC WiFi` / `USB Relay` transport selector and `2-Car Competition Mode` toggle.
+
+### 7.6 Phase 2 Data Contracts & Artifacts
+| Contract / Artifact | Location / Schema | Purpose |
+| --- | --- | --- |
+| `GateArenaSpec` | `src/gates/spec.py` (`configs/gate_spec.yaml`) | Shared physical geometry, 3D marker corners & `DICT_4X4_100` IDs |
+| `GateGroundTruth` | `src/simulator/gate_arena.py` | Simulator GT: target gate, split times, false start, ghost/rigid collisions |
+| `GatePerceptionState` | `src/autonomy/gate_perception.py` | Visible `GateObservation`s, `TrafficLightObservation`, `RivalObservation`, `motion_score` |
+| `MapSnapshot` / `gates_map.csv` | `src/autonomy/gate_mapper.py`, `src/telemetry/recorder.py` | Live 2D SLAM car pose, trail, discovered gates (`gate_id,first_seen_time,last_updated_time,x_m,y_m,yaw_deg,observations,passed_time`), rival estimate |
+| `GateControlDecision` | `src/autonomy/gate_controller.py` | `ControlCommand`, FSM mode, target/passed gates, split times, aim point, rival alert |
+| `race_summary.json` | `src/race/sim_world.py` | Final 2-car competition scoreboard, split/finish times, winner & collision counts |

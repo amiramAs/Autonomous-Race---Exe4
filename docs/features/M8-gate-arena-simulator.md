@@ -9,18 +9,18 @@
 - **Files**:
   - `pyproject.toml`, `tests/conftest.py` (pytest phase markers)
   - `src/simulator/gate_arena.py` (arena world, floor themes, layout generator `standard`/`hard`, room props, traffic light model, `GateGroundTruth`)
-  - `src/simulator/gate_renderer.py` (3D extruded gates, random per-gate colors, double-sided ArUco homography with backface culling, cast floor shadows, phone traffic light + top `#60`, 3D depth-aware blur, `(k1, k2)` distortion, RTSP/H.264 artifacts, top-down minimap)
-  - `src/simulator/gate_env.py` (`GateArenaSimulator`, realism presets `clean`/`realistic`/`stress`, wheel scrub / trim / battery / delay jitter, ghost gate-pillar collision flag, rigid `4x4 m` walls & `>2.5x2.5 m` props)
+  - `src/simulator/gate_renderer.py` (circular glowing neon portals & cyberpunk racing arena, double-sided `DICT_4X4_100` ArUco homography with strict backface culling, floor energy pads, holographic banners, cast floor shadows, phone traffic light + top `#60`, 3D depth-aware blur, `(k1, k2)` distortion, speed-scaled 3-axis jitter, RTSP/H.264 artifacts, top-down minimap, and realistic 3D mini-SUV rival car visuals)
+  - `src/simulator/gate_env.py` (`GateArenaSimulator`, realism presets `clean`/`realistic`/`stress`, `0.50 m/s` forward / `0.38 m/s` reverse kinematics, wheel scrub / trim / battery / delay jitter, ghost gate-pillar collision flag, rigid `4x4 m` walls & `>2.5x2.5 m` props)
   - `src/simulator/manual_gates.py` (interactive High-DPI manual CLI with reverse & live controls)
   - `src/simulator/__init__.py` (exports)
-  - `src/app/engine.py`, `src/app/server.py`, `src/app/static/{index.html,app.js,styles.css}` (top Track vs. Gate Arena switcher; hides Autonomous in Gate Arena until M9)
+  - `src/app/engine.py`, `src/app/server.py`, `src/app/static/{index.html,app.js,styles.css}` (top Track vs. Gate Arena switcher supporting Autonomous, Manual, and Recording modes)
   - `tests/test_gate_arena.py`, `tests/test_app.py` (Phase 2 unit, physics, layout, ArUco+solvePnP, and Web UI tests)
 - **Subtasks**:
   - [x] Add `phase1`/`phase2`/`shared` pytest markers (`pyproject.toml`, `tests/conftest.py`).
   - [x] Implement `gate_arena.py`: `2x2 m` sequential 10-gate layout generator (`standard` guaranteed FOV/unobstructed visibility + `hard` tight turns), `4x4 m` room props outside `2.5x2.5 m`, traffic light state machine, `GateGroundTruth`.
-  - [x] Implement `gate_renderer.py`: 3D gates with random colors, printed gate numbers, ArUco markers, cast shadows, phone traffic light with top `#60`, `lab_tiles`/`dark_parquet`/`white_surface` floors, 3D depth blur, `(k1, k2)` distortion, RTSP artifacts, glare, and top-down minimap.
+  - [x] Implement `gate_renderer.py`: circular glowing neon portals in a cyberpunk racing arena (upgraded from early cardboard arches), electric-cyan front / magenta back / gold Gate 10 finish styling, floor contact energy pads, double-sided ArUco markers, cast shadows, phone traffic light with top `#60`, `lab_tiles`/`dark_parquet`/`white_surface` floors, 3D depth blur, `(k1, k2)` distortion, speed-scaled zero-when-stationary camera jitter, RTSP artifacts, glare, and top-down minimap with realistic car sprites.
   - [x] Implement `gate_env.py` + `manual_gates.py`: `GateArenaSimulator` with `clean`/`realistic`/`stress` physics+optics presets, ghost gate collision flagging, rigid `4x4 m` wall & prop collisions, sequential forward-only gate pass & false-start GT.
-  - [x] Add Track Mode / Gate Arena Mode top header switcher in `src/app/` (Manual Drive + floor/difficulty/realism/seed/traffic-light controls; Autonomous hidden in Gate Arena until M9).
+  - [x] Add Track Mode / Gate Arena Mode top header switcher in `src/app/` (Autonomous, Manual & Recording modes + floor/difficulty/realism/seed/traffic-light/delay controls).
   - [x] Write and run Phase 2 tests (`pytest -m phase2`) including real `cv2.aruco` + `cv2.solvePnP` verification on `realistic` frames.
 - **Done Criteria & Edge Cases**:
   - `standard` generator succeeds across 20+ seeds with 0 overlaps, `[0.40, 0.85] m` spacing, and unobstructed FOV from Gate `i` to Gate `i+1`.
@@ -31,12 +31,10 @@
 
 ## 2. Result & Verification
 - **Built**:
-  - `src/simulator/gate_arena.py`: deterministic `standard`/`hard` 10-gate layout generator inside `2x2 m` (within `4x4 m` room), randomized per-gate cardboard colors, Gate 1 smartphone traffic light with top ArUco `#60`, rigid `>2.5x2.5 m` room props, and `GateGroundTruth`.
-  - `src/simulator/gate_renderer.py`: 3D extruded gates with 3 mm thickness, feet, numbers, Gate 10 checkered flags, cast floor shadows, double-sided `DICT_4X4_100` ArUco homography with strict backface culling, 3D depth-aware blur, `(k1, k2)` radial distortion, 3-axis jitter, RTSP/H.264 artifacts, 3 floor themes (`lab_tiles`/`dark_parquet`/`white_surface`), top-down minimap, and M10 `other_cars` support (~27.9 FPS realistic 640x360).
-  - `src/simulator/gate_env.py` & `src/simulator/manual_gates.py`: `GateArenaSimulator` (`VideoSource` + `CarActuator`) with `clean`/`realistic`/`stress` presets (wheel scrub, trim drift, battery scale, delay jitter), ghost gate pillars, rigid `4x4 m` walls & props, and sequential forward-only gate crossing + false-start detection.
-  - `src/app/`: top header `Track Mode (Part 1)` / `Gate Arena (Part 2)` switcher isolating Phase 1 tracks from Phase 2 Gate Arena (Manual Drive only until M9) + `pyproject.toml` / `tests/conftest.py` phase markers.
+  - `src/simulator/gate_arena.py`: deterministic `standard`/`hard` 10-gate layout generator inside `2x2 m` (within `4x4 m` room), neon-cyan/azure gate palette, Gate 1 smartphone traffic light with top ArUco `#60`, rigid `>2.5x2.5 m` room props, and `GateGroundTruth`.
+  - `src/simulator/gate_renderer.py`: circular/semicircular futuristic neon racing portals with double glowing rings, floor energy pads, chevron accents, Gate 10 finish styling, cast floor shadows, double-sided `DICT_4X4_100` ArUco homography with strict backface culling, 3D depth-aware blur, `(k1, k2)` radial distortion, speed-scaled 3-axis vibration jitter (zero when stationary), RTSP/H.264 artifacts, 3 floor themes (`lab_tiles`/`dark_parquet`/`white_surface`), top-down minimap with realistic car sprites, and M10 3D mini-SUV `other_cars` rendering.
+  - `src/simulator/gate_env.py` & `src/simulator/manual_gates.py`: `GateArenaSimulator` (`VideoSource` + `CarActuator`) with `clean`/`realistic`/`stress` presets (`0.50 m/s` forward / `0.38 m/s` reverse, wheel scrub, trim drift, battery scale, delay jitter), ghost gate pillars, rigid `4x4 m` walls & props, and sequential forward-only gate crossing + false-start detection.
+  - `src/app/`: top header `Track Mode (Part 1)` / `Gate Arena (Part 2)` switcher isolating Phase 1 tracks from Phase 2 Gate Arena (full Autonomous, Manual & Recording support integrated in M9) + `pyproject.toml` / `tests/conftest.py` phase markers.
 - **Tests**:
-  - `pytest -m phase2 -v` -> `26 passed, 114 deselected in 7.09s` (includes real `cv2.aruco` + `cv2.solvePnP` verification at 40 cm & 85 cm).
-  - `pytest -m "phase2 or shared"` -> `79 passed, 61 deselected in 19.32s`.
-- **Notes / Limits**:
-  - Autonomous Gate Arena driving in the Web UI is intentionally hidden until M9 perception & control is implemented.
+  - `pytest tests/test_gate_arena.py -v` -> **`19 passed`** (layout visibility/bounds across seeds, hard blind turn, `clean`/`realistic` ArUco + `solvePnP` at 40 cm & 85 cm, sequential pass/false-start, ghost pillars vs. rigid walls/props, traffic light countdown & turn scrub, all floor themes/realism profiles, stationary-zero speed-scaled jitter).
+  - `pytest -m phase2 -v` -> **`54 passed`** (full Phase 2 suite: M7 + M8 + M9 + M10–M11 + Web UI).

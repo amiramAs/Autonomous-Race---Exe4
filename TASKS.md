@@ -18,13 +18,17 @@ Every feature follows the lean 5-stage cycle defined in [`feature-workflow`](.ag
 ### Component Architecture (`src/`)
 
 ```text
-core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuator)
+core (Shared Contracts: Frame, LaneState, ControlCommand [speed -100..100], VideoSource, CarActuator)
   │
-  ├── simulator   (Component 1: Track, Car Physics, FPV Renderer, Ground Truth, Fast Mode)
-  ├── autonomy    (Component 2: perception [Frame Gate + Lane CV] -> control [Wheel & Speed])
-  ├── telemetry   (Component 3: Real-time Overlay + Original/Overlay Video + CSV Recorder)
-  ├── car         (Component 4: WiFi RTSP Latest-Frame Reader + UDP Heartbeat + Calibration)
-  └── app         (Component 5: Mode Orchestrator [sim/passive/real] + KISS Smartphone Web UI)
+  ├── gates       (Phase 2 M7: 10-Gate Physical Spec, DICT_4X4_100 IDs, 1:1 A4 Printable Pack)
+  ├── simulator   (Component 1 / M8: Phase 1 Tracks + Phase 2 2×2 m Neon Gate Arena & 3D Renderer)
+  ├── autonomy    (Component 2 / M9: Phase 1 Lane CV + Pure Pursuit | Phase 2 ArUco solvePnP, 2D SLAM, Traffic Light, Gate Controller)
+  ├── telemetry   (Component 3 / M9.5: Phase 1 & Phase 2 Neon/Stage-1 HUD Overlays, Minimap Sprites, MP4/CSV/gates_map Recorder)
+  ├── car         (Component 4 / M6: WiFi FFmpeg RTSP Reader + ~20Hz Bidirectional UDP Heartbeat + Calibration & WiFi SSID Matching)
+  ├── race        (Phase 2 M10–M11: 3-Process 2-Car Sim Server, /race Spectator Dashboard, Decoupled Car Clients & Launcher)
+  └── app         (Component 5: Unified Web Control Center [Track & Gate Arena], /traffic-light Phone Page, PC WiFi / USB Relay Transport)
+
+tools/            (Phase 2 M11.2: Zero-dependency Android Termux USB Pass-Through Relay via adb forward)
 ```
 
 ---
@@ -88,33 +92,33 @@ core (Shared Contracts: Frame, LaneState, ControlCommand, VideoSource, CarActuat
 - [x] **6.2** Enable reverse driving (`S`/`Down` & touch D-pad) in manual simulator driving, the Unified Web Control Center (`src/app/`), and live car calibration (`src/car/calibrate.py`), with unit and physics tests.
 
 #### M7 — Physical Gate Standard & Printable ArUco Generator
-- [x] **7.1** Define the 10-gate physical & marker spec (`configs/gate_spec.yaml`, `src/gates/spec.py`): `2×2 m` arena, `210×145 mm` inner opening (`278×183 mm` outer arch fitting 1:1 on A4 Landscape), cardboard/foamboard slot-fit feet, `DICT_4X4_100` unique IDs (`5` per gate: `3` front L/TOP/R + `2` back pillars L/R = IDs `0..49`, plus reserved IDs `60` traffic-light anchor & `70/71` rival cars), Gate 1 traffic-light mount, and Gate 10 checkered finish flags.
-- [x] **7.2** Build a 1:1 physical-scale A4 printable ArUco marker & gate cutout template generator (`src/gates/printable.py`, PNG + combined `gate_print_pack_A4.pdf` with 100 mm scale verification ruler) verified by automated OpenCV `ArucoDetector` tests (`tests/test_gates.py`).
+- [x] **7.1** Define the 10-gate physical & marker spec (`configs/gate_spec.yaml`, `src/gates/spec.py`): `2×2 m` arena, compact `170×100 mm` inner opening (`238×138 mm` outer arch fitting 1:1 on A4 Landscape, `34 mm` pillars, `38 mm` lintel, `24 mm` chamfer, `3 mm` material thickness, `70×32 mm` slot-fit feet), `DICT_4X4_100` unique IDs (`5` per gate: `3` front L/TOP/R + `2` back pillars L/R = IDs `0..49`, plus reserved IDs `60` traffic-light anchor & `70/71` rival cars), Gate 1 traffic-light mount, and Gate 10 checkered finish flags.
+- [x] **7.2** Build a 1:1 physical-scale A4 printable ArUco marker & gate cutout template generator (`src/gates/printable.py`, 7 PNG sheets + combined `gate_print_pack_A4.pdf` with 100 mm scale verification ruler) verified by automated OpenCV `ArucoDetector` tests (`tests/test_gates.py`).
 
 #### M8 — 2×2 m Gate-Arena FPV Simulator
-- [x] **8.1** Gate-arena world & random sequential layout generator: randomly place 10 gates in `2×2 m` while guaranteeing that Gate `i+1` is visible within camera FOV when exiting Gate `i`, respects the car's turning radius, and avoids physical gate overlaps.
-- [x] **8.2** 3D FPV gate renderer & Ground Truth API: render physical-scale 3D gates with real scannable double-sided ArUco markers, checkered finish flags on Gate 10, and a virtual start traffic light (Red/Yellow/Green) on Gate 1; expose Ground Truth (current target gate, gate pass events, split times, gate collisions).
+- [x] **8.1** Gate-arena world & random sequential layout generator (`src/simulator/gate_arena.py`): randomly place 10 gates in `2×2 m` (inside a `4×4 m` indoor room with rigid props outside `2.5×2.5 m`) supporting `standard` (guaranteed FOV visibility & turn-radius drivability) and `hard` (tight blind turns) difficulties, with zero physical gate overlaps.
+- [x] **8.2** 3D FPV gate renderer & Ground Truth API (`src/simulator/gate_renderer.py`, `src/simulator/gate_env.py`, `src/simulator/manual_gates.py`): circular glowing neon portals in a cyberpunk racing arena with real scannable double-sided `DICT_4X4_100` ArUco markers, checkered finish flags on Gate 10, virtual Gate 1 smartphone traffic light (Red/Yellow/Green + top `#60`), `3` floor themes (`lab_tiles`, `dark_parquet`, `white_surface`), `3` realism profiles (`clean`, `realistic`, `stress`), speed-scaled camera jitter, ghost gate pillars vs. rigid walls/props, and `GateGroundTruth` (target gate, pass events, split times, false start, collisions).
 
-#### M9 — Gate Perception, Live 2D Mapping, Traffic Light, Active-Search Autonomy & Arcade Overlay
-- [x] **9.1** ArUco gate perception module: real-time `cv2.aruco` detection + multi-marker `solvePnP` 3D distance/heading-angle estimation (reusing calibrated `88°` HFOV camera intrinsics `K`, with optional chessboard distortion refinement), front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).
-- [x] **9.2** Live 2D arena & gate mapping (ArUco Landmark SLAM): fuse kinematic odometry with front/back multi-marker `solvePnP` updates to localize the car and build a live 2D map of discovered gate `(x, y, yaw)` poses (with optional loop-closure refinement); validate map accuracy passively against simulator Ground Truth before enabling map-assisted control.
-- [x] **9.3** Traffic light module: full-screen smartphone traffic-light page (`/traffic-light` served by `src/app/`) + real-time Red/Yellow/Green detector for Gate 1 race start (works identically on the virtual simulator light and physical phone).
-- [x] **9.4** Gate-navigation & map-assisted active-search controller (`WAIT_GREEN -> APPROACH_GATE -> PASS_GATE -> SEARCH_REVERSE -> FINISH`): aligns vehicle cleanly through the gate center, leverages mapped gate poses to steer toward lost gates, handles rear-gate sightings cleanly, and executes a reverse + steering scan arc whenever the target gate leaves FOV.
-- [x] **9.5** Arcade gate-pass HUD overlay (`src/telemetry/overlay.py`): animated visual burst on gate crossing (`+GATE k/10 ✓`), split timers, gate progress bar, live 2D discovered-gate minimap, and target-gate indicator.
-- [ ] **9.6** Phase 2A verification & live physical demo: automated simulator benchmark across randomized 10-gate layouts (including mapping accuracy check — done in `src/autonomy/gate_benchmark.py`) + live physical car run through the 10 built cardboard gates with smartphone traffic light.
+#### M9 — Gate Perception, Live 2D Mapping, Traffic Light, Active-Search Autonomy & Neon/Stage-1 HUD Overlay
+- [x] **9.1** ArUco gate perception module (`src/autonomy/gate_perception.py`): real-time `cv2.aruco` detection + upright-disambiguated multi-marker `solvePnP` 3D pose estimation (`88°` HFOV default or optional `configs/camera_calibration.yaml`), 2D/3D hallucination & single-marker yaw stabilization guards, front-vs-back disambiguation, and sequential target gate tracking (`1 -> 10`).
+- [x] **9.2** Live 2D arena & gate mapping (`src/autonomy/gate_mapper.py` — ArUco Landmark SLAM): fuse delay-aware kinematic odometry (with real-car deadband/stall pause and full `360°` turn preservation) with multi-frame confirmed `solvePnP` updates, covisibility anchoring, passed-gate locking, live rival car 2D projection, and `gates_map.csv` export.
+- [x] **9.3** Traffic light module (`src/app/static/traffic_light.html`, `src/autonomy/gate_perception.py`): standalone offline-capable smartphone `/traffic-light` page (embedded SVG `#60` fallback, `CAM GRAY` `#c0c0c0` anti-bloom mode, random `2–8 s` Red + `1 s` Orange countdown, Wake Lock & clean fullscreen mode) + hue-gated affine `#60` lamp detector with anti-bloom gamma fallback & 3-frame green debounce (works identically on virtual simulator light and physical phone).
+- [x] **9.4** Gate-navigation & map-assisted active-search controller (`src/autonomy/gate_controller.py`): `WAIT_GREEN -> APPROACH_GATE -> COMMIT_PASS -> SEARCH_REVERSE -> STUCK_RECOVERY -> FINISH`; forward-biased Smith-predicted alignment preferring tight forward turns over reverse, continuous clear-of-FOV `COMMIT_PASS` + tight-curve close-exit & next-gate recovery confirmation, anti-vertigo map-assisted reverse search, and Web Control Center `Wait for Traffic Light (#60)` toggle.
+- [x] **9.5** Stage-1 PC racing-game & neon AR overlay (`src/telemetry/gate_overlay.py`): translucent neon portal aura (`1 cm` downward offset matching physical sticker height), animated inward chevrons, holographic gate header banner, curved neon racing guidance beam + rotating target reticle, green gate-pass screen flash (`+GATE k/10 ✓`) & persistent `FINISH` banner, split timers, gate progress strip, and realistic sprite-based live 2D SLAM minimap (`src/telemetry/assets/*.png` + live rival car sprite).
+- [ ] **9.6** Phase 2A verification & live physical demo: automated simulator benchmark across randomized `standard`/`hard` 10-gate layouts (`src/autonomy/gate_benchmark.py`, 10/10 completion + SLAM accuracy verified) + live physical car run through the 10 built cardboard gates with smartphone traffic light.
 
 ---
 
 ### Phase 2B — Two-Car Head-to-Head Competition
 
 #### M10 — Multi-Process 2-Car Simulator Architecture
-- [x] **10.1** Standalone simulator server process (`src/race/sim_world.py`, `src/race/sim_server.py`, `src/race/static/race.html`): manages 2 independent cars in the shared `2×2 m` gate arena (rigid car-to-car & wall/prop collision physics, realistic 3D mini-SUV + black FPV roof camera pod + antenna rendering, independent per-car FPV endpoints, live `/race` 3-column spectator dashboard, shared race timer, scoreboard & `race_summary.json`).
-- [x] **10.2** Decoupled autonomous car client processes (`src/race/car_client.py`, `src/race/launch.py`): run 2 completely separate autonomous OS processes on the same machine connecting only to their own FPV stream and command endpoint (zero inter-car communication), with per-car independent recording (`original.mp4`, `overlay.mp4`, `commands.csv`, `gates_map.csv`) and 1-command 3-process launcher.
+- [x] **10.1** Standalone simulator server process (`src/race/sim_world.py`, `src/race/sim_server.py`, `src/race/static/race.html`): lock-free HTTP read/write server managing 2 independent cars in the shared `2×2 m` gate arena (rigid car-to-car & wall/prop collision physics, realistic 3D yellow/red mini-SUV + matte-black FPV roof camera pod + antenna rendering, independent per-car FPV endpoints, live `/race` 3-column spectator dashboard, shared race timer, auto-stop on Gate 10 finish with instant restart, scoreboard & `race_summary.json`).
+- [x] **10.2** Decoupled autonomous car client processes (`src/race/car_client.py`, `src/race/launch.py`): run 2 completely separate autonomous OS processes with persistent keep-alive HTTP connecting only to their own FPV stream and command endpoint (zero inter-car communication), with per-car independent recording (`original.mp4`, `overlay.mp4`, `commands.csv`, `gates_map.csv`), auto-exit on finish, and 1-command 3-process launcher.
 
 #### M11 — Gate-Blockage Recovery & Physical 2-Car Networking
-- [x] **11.1** Collision & gate-blockage recovery (`src/autonomy/gate_perception.py`, `src/autonomy/gate_controller.py`, `src/telemetry/gate_overlay.py`): hybrid rival detection (bonus ArUco `#70/#71` + markerless dark-pod & colored-SUV visual detector), proactive lateral overtaking bias inside the `21 cm` gate opening, and frame-motion + marker-stagnation stuck detection triggering asymmetric `STUCK_RECOVERY` with randomized backoff (`0.38–0.82 s`).
-- [x] **11.2** Dual physical car execution setup (`src/race/car_client.py`, `tools/android_car_relay.py`, `tools/start_android_relay.ps1`): supports running 2 real RC cars on separate WiFi APs (both at `172.16.11.1`) via either 2 PCs (`--car-ip`/`--rtsp-url`/`--udp-port`) or the zero-dependency Android Termux USB pass-through relay (`adb forward` for RTSP + UDP without IP subnet conflicts).
-- [ ] **11.3** Phase 2B verification & live competition demo: automated 2-car collision, hybrid rival detection, deadlock-breaking & full 2-car race tests passing (`tests/test_race_competition.py`) + live physical 2-car race demo (pending physical gates & 2nd car).
+- [x] **11.1** Collision & gate-blockage recovery (`src/autonomy/gate_perception.py`, `src/autonomy/gate_controller.py`, `src/telemetry/gate_overlay.py`): hybrid rival detection (bonus ArUco `#70/#71` + markerless dark-pod & colored-SUV visual detector with wood-floor rejection), rival 2D projection on live SLAM minimap, proactive overtaking (`5.2 cm` side-by-side lane inside the `17 cm` gate opening + `13.2 cm` passing swing with `0.45 s` lane hold & `1.16×` speed boost in open arena), and frame-motion + marker-stagnation stuck detection triggering asymmetric `STUCK_RECOVERY` with randomized backoff (`0.38–0.82 s`).
+- [x] **11.2** Dual physical car execution setup (`src/race/car_client.py`, `src/app/`, `configs/car2_usb_relay.yaml`, `tools/android_car_relay.py`, `tools/start_android_relay.ps1`): supports running 2 real RC cars on separate WiFi APs (both at `172.16.11.1`) via either 2 PCs (`--car-ip`/`--rtsp-url`/`--udp-port`) or the zero-dependency Android Termux USB pass-through relay (`adb forward` for RTSP over TCP + UDP bridge without IP subnet conflicts), plus Web Control Center `2-Car Competition Mode` toggle (`Car 1 / Car 2`) and decoupled `PC WiFi` / `USB Relay` transport selector.
+- [ ] **11.3** Phase 2B verification & live competition demo: automated 2-car collision, hybrid rival detection, overtaking hold/boost, deadlock-breaking, `/race` API, localhost USB relay & full 2-car race tests passing (`tests/test_race_competition.py`) + live physical 2-car race demo (pending physical gates & 2nd car).
 
 ---
 
