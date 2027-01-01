@@ -743,4 +743,70 @@ def test_slam_covisibility_anchoring_real_odometry_deadband_and_stall_pause() ->
     assert dec_sr.command.wheel > 90.0  # wheel=96 in reverse swings nose LEFT toward the gate!
 
 
+def test_slam_preserves_full_360_turn_and_anti_vertigo_search_stays_in_arena() -> None:
+    """Verify SLAM never erases active turns or teleports passed gates, and SEARCH_REVERSE pivots in-place without vertigo."""
+    from src.autonomy.gate_mapper import MappedGate
+    from src.autonomy.gate_perception import GateObservation, GatePerceptionState
+    from src.simulator.physics import CarPhysics, CarPhysicsConfig
+
+    # 1. Passed gate must NOT teleport 2m away when revisited with drifted odometry (010031 G1 regression!)
+    mapper = GateArenaMapper(delay_steps=0)
+    mapper._gates[1] = MappedGate(
+        1, 0.0, 5.0, 0.50, 0.10, 0.0, observations=40, weight_sum=1.5, passed_time=7.5, trusted_anchor_obs=0, min_obs_dist_m=0.18
+    )
+    mapper.car_x, mapper.car_y, mapper.car_heading = -1.20, 1.80, -2.6
+    late_obs = GateObservation(1, "front", (0,), 0.85, 0.05, 0.85, 0.06, 0.0, (330.0, 180.0), (300, 160, 360, 200), (), 0.45)
+    mapper.update(GatePerceptionState(is_valid=True, frame_id=100, timestamp=22.0, observations=(late_obs,), motion_score=4.0))
+    g1 = mapper.get_gate(1)
+    assert g1 is not None
+    assert math.hypot(g1.x_m - 0.50, g1.y_m - 0.10) < 0.01
+
+    # 2. Active right turn toward an unpassed gate must NOT have heading erased by oblique biased PnP yaw!
+    mapper2 = GateArenaMapper(delay_steps=0)
+    mapper2._gates[5] = MappedGate(
+        5, 0.0, 1.0, 0.50, 0.30, math.radians(15.0), observations=10, weight_sum=20.0, trusted_anchor_obs=8, min_obs_dist_m=0.40
+    )
+    mapper2.car_x, mapper2.car_y, mapper2.car_heading = 0.20, 0.10, math.radians(30.0)
+    mapper2._steer_rad = math.radians(15.0)  # Actively turning right
+    biased_obs = GateObservation(5, "front", (20, 22), 0.38, 0.05, 0.38, math.radians(7.0), math.radians(0.0), (330.0, 180.0), (280, 150, 380, 210), (), 0.85)
+    mapper2.update(GatePerceptionState(is_valid=True, frame_id=20, timestamp=2.0, observations=(biased_obs,), motion_score=4.0))
+    assert math.degrees(mapper2.car_heading) == pytest.approx(30.0, abs=0.5)
+
+    # 3. Anti-vertigo SEARCH_REVERSE: stale 2-frame map point must NOT cause endless blind forward/reverse ping-pong,
+    #    and 3-point pivot sweep must stay inside a tight radius while sweeping > 200 deg (no arena exit!).
+    phys = CarPhysics(CarPhysicsConfig(command_latency_steps=0))
+    phys.reset(0.5, 0.5, 0.0)
+    m_search = GateArenaMapper(physics_config=phys.config, delay_steps=0)
+    m_search.car_x, m_search.car_y, m_search.car_heading = 0.5, 0.5, 0.0
+    # Stale 2-obs unanchored Gate 3 ahead in map (like 005928!)
+    m_search._gates[3] = MappedGate(3, 5.7, 5.8, 1.0, 0.9, 1.2, observations=2, weight_sum=0.5, trusted_anchor_obs=0, min_obs_dist_m=0.80)
+    ctrl = GateNavigationController(GateControllerConfig(wait_for_traffic_light=False, delay_compensation_s=0.0), physics_config=phys.config)
+    ctrl._target_gate = 3
+    ctrl._gates_passed = 2
+
+    max_drift_m = 0.0
+    cum_abs_yaw = 0.0
+    prev_h = phys.state.heading
+    blind_approach_frames = 0
+    for i in range(180):  # 7.2 seconds with no target gate visible
+        snap = m_search.snapshot()
+        ps = GatePerceptionState(is_valid=True, frame_id=i + 1, timestamp=0.04 * (i + 1), observations=(), target_observation=None, motion_score=5.0)
+        dec = ctrl.compute(ps, m_search, 0.04)
+        if dec.mode == "APPROACH_GATE" and dec.using_map_guidance:
+            blind_approach_frames += 1
+        st = phys.step(dec.command, 0.04)
+        m_search.car_x, m_search.car_y, m_search.car_heading = st.x, st.y, st.heading
+        max_drift_m = max(max_drift_m, math.hypot(st.x - 0.5, st.y - 0.5))
+        cum_abs_yaw += abs(wrap_angle(st.heading - prev_h))
+        prev_h = st.heading
+
+    # Stale 2-obs gate must NEVER trigger blind forward map chasing!
+    assert blind_approach_frames == 0
+    # Car must pivot in-place (stay within 0.45 m of start instead of backing 1.5 m out of the arena!)
+    assert max_drift_m < 0.45
+    # Continuous one-direction 3-point sweep must rotate > 200 deg to actually scan behind itself!
+    assert math.degrees(cum_abs_yaw) > 200.0
+
+
+
 

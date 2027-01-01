@@ -129,11 +129,13 @@ class GateNavigationController:
         self._last_front_right_m: float = 0.0
         self._back_obs_streak: int = 0
 
-        # Active reverse-search state
+        # Active reverse-search state & anti-vertigo blind-map guard
         self._search_phase_timer_s: float = 0.0
         self._search_dir: int = 1            # +1 = swing nose right (wheel=0 in rev), -1 = swing nose left
         self._search_subphase: Literal["reverse", "forward_reposition"] = "reverse"
         self._search_cycle_count: int = 0
+        self._blind_map_attempts: int = 0
+        self._blind_map_elapsed_s: float = 0.0
 
         # Delay-compensation queue, effective speed scale & output smoothing
         self._cmd_history: deque[tuple[float, ControlCommand]] = deque(maxlen=32)
@@ -189,6 +191,8 @@ class GateNavigationController:
         self._search_phase_timer_s = 0.0
         self._search_subphase = "reverse"
         self._search_cycle_count = 0
+        self._blind_map_attempts = 0
+        self._blind_map_elapsed_s = 0.0
         self._stuck_timer_s = 0.0
         self._stuck_ref_dist_m = None
         self._overtake_timer_s = 0.0
@@ -892,27 +896,30 @@ class GateNavigationController:
                 # If the target gate front IS visible on camera (just at a steep angle), ALWAYS swing nose toward it!
                 if front_obs is not None:
                     self._search_dir = 1 if front_obs.bearing_rad >= 0.0 else -1
-                # Map-guided direction update if target gate is mapped or visible from behind
+                # Map-guided direction update ONLY if target gate is firmly anchored & we haven't already failed a blind map run
                 elif mapped_target is not None:
                     using_map = True
                     px, py = self._mapped_gate_aim_world(mapped_target, self.config.pre_gate_standoff_m + 0.06)
                     aim_world = (px, py)
                     fwd_p, right_p = self._world_to_car_frame(px, py, snap)
                     bearing_p = math.atan2(right_p, fwd_p)
-                    # If the mapped front approach point is now comfortably in front of us, drive forward toward it!
-                    # Never bounce back out of SEARCH_REVERSE while live front_obs is still unmakeable (prevents chatter).
-                    live_unmakeable = (front_obs is not None) and (
-                        self._assess_forward_arc_feasibility(front_obs) == "unmakeable"
+                    # Anti-vertigo guard: NEVER bounce endlessly from SEARCH_REVERSE into blind forward driving
+                    # toward a stale/untrusted map point (causes 30s ping-pong driving out of the arena!).
+                    can_try_blind_map = (
+                        mapped_target.trusted_anchor_obs >= 3
+                        and self._blind_map_attempts < 1
+                        and self._search_cycle_count <= 2
                     )
                     if (
-                        (not live_unmakeable)
+                        can_try_blind_map
                         and self._search_phase_timer_s >= 0.24
-                        and fwd_p > 0.12
-                        and abs(math.degrees(bearing_p)) < 58.0
+                        and fwd_p > 0.14
+                        and abs(math.degrees(bearing_p)) < 50.0
                         and back_obs is None
                     ):
                         self._mode = "APPROACH_GATE"
                         self._lost_timer_s = 0.0
+                        self._blind_map_elapsed_s = 0.0
                         adj_right, ovt = self._apply_rival_overtake_offset(fwd_p, right_p, rival, None)
                         wheel, speed = self._compute_forward_steering(fwd_p, adj_right)
                         self._last_wheel = wheel
@@ -929,30 +936,40 @@ class GateNavigationController:
                             using_map_guidance=True,
                             rival_alert=ovt,
                         )
-                    # Update nose-swing direction toward mapped gate (only when starting a reverse subphase)
-                    if self._search_phase_timer_s < 0.08:
+                    # Set initial sweep direction toward trusted mapped gate only on cycle 0 start
+                    if self._search_cycle_count == 0 and self._search_phase_timer_s < 0.08 and mapped_target.trusted_anchor_obs >= 2:
                         self._search_dir = 1 if bearing_p >= 0.0 else -1
 
-                # Execute controlled 3-point reverse / forward-reposition arcs
+                # Execute balanced IN-PLACE 3-point pivot scan (~0 cm net drift, ~50 deg rotation per cycle)
+                # Sweeps continuously for a full 360 deg (6 cycles) instead of rocking back-and-forth over 60 deg!
                 if self._search_subphase == "reverse":
-                    # In reverse, wheel=0 swings nose RIGHT (+1); wheel=100 swings nose LEFT (-1)
+                    # In reverse, wheel=4 swings nose RIGHT (+1); wheel=96 swings nose LEFT (-1)
                     rev_wheel = 4.0 if self._search_dir >= 0 else 96.0
-                    rev_dur = 0.70 if self._search_cycle_count == 0 else 0.90
+                    rev_dur = 0.56 if self._search_cycle_count == 0 else 0.54
                     if self._search_phase_timer_s >= rev_dur:
                         self._search_subphase = "forward_reposition"
                         self._search_phase_timer_s = 0.0
                     cmd = ControlCommand(wheel=rev_wheel, speed=-self.config.reverse_speed_pct)
                 else:
-                    # Short forward counter-turn completes the 3-point turn and sweeps FOV further
+                    # Balanced forward counter-turn completes the in-place pivot and keeps the car inside the arena!
                     fwd_wheel = 96.0 if self._search_dir >= 0 else 4.0
+                    # Arena safety fence: if lost >= 4 cycles and drifted > 1.05 m from mapped-gates centroid,
+                    # steer forward subphase back toward the arena center so we never exit the play area!
+                    if self._search_cycle_count >= 4 and len(snap.gates) >= 2:
+                        cx_arena = sum(g.x_m for g in snap.gates.values()) / float(len(snap.gates))
+                        cy_arena = sum(g.y_m for g in snap.gates.values()) / float(len(snap.gates))
+                        if math.hypot(snap.car_x - cx_arena, snap.car_y - cy_arena) > 1.05:
+                            fwd_c, right_c = self._world_to_car_frame(cx_arena, cy_arena, snap)
+                            if fwd_c > 0.10:
+                                fwd_wheel = 96.0 if right_c >= 0.0 else 4.0
                     if self._search_phase_timer_s >= 0.48:
                         self._search_subphase = "reverse"
                         self._search_phase_timer_s = 0.0
                         self._search_cycle_count += 1
-                        # If target gate is completely unmapped, alternate sweep direction after 2 arcs
-                        if mapped_target is None and (self._search_cycle_count % 2 == 0):
+                        # Only flip rotation direction AFTER completing a full ~360 deg sweep (6 cycles)
+                        if self._search_cycle_count % 6 == 0:
                             self._search_dir *= -1
-                    cmd = ControlCommand(wheel=fwd_wheel, speed=self.config.align_speed_pct * 0.90)
+                    cmd = ControlCommand(wheel=fwd_wheel, speed=self.config.align_speed_pct * 0.88)
 
                 self._last_wheel = cmd.wheel
                 self._last_speed = cmd.speed
@@ -971,6 +988,8 @@ class GateNavigationController:
         # 5. APPROACH_GATE state (Default Forward-Biased Continuous Visual Navigation)
         if front_obs is not None:
             self._lost_timer_s = 0.0
+            self._blind_map_attempts = 0
+            self._blind_map_elapsed_s = 0.0
             self._back_obs_streak = 0
             self._min_seen_dist_m = min(self._min_seen_dist_m, front_obs.distance_m)
             self._last_front_bearing_rad = front_obs.bearing_rad
@@ -1119,8 +1138,11 @@ class GateNavigationController:
                 split_times=tuple(self._split_times),
             )
 
-        # Check (C): Target gate IS already in our 2D map! Keep driving continuously forward in a smooth arc!
-        if mapped_target is not None:
+        # Check (C): Target gate IS already in our 2D map! Keep driving continuously forward in a smooth arc,
+        # bounded to at most 1 blind map-guided attempt (<= 1.8s) on well-observed gates so stale maps never cause vertigo!
+        if mapped_target is not None and self._blind_map_attempts < 1 and (
+            mapped_target.trusted_anchor_obs >= 2 or mapped_target.observations >= 6
+        ):
             px, py = self._mapped_gate_aim_world(mapped_target, self.config.pre_gate_standoff_m)
             fwd_p, right_p = self._world_to_car_frame(px, py, snap)
             # If the mapped gate has ONLY untrusted single-marker observations and contradicts our recent
@@ -1137,7 +1159,8 @@ class GateNavigationController:
             # If mapped gate is anywhere ahead or to the side (<=105 deg), curve forward toward it continuously!
             if (not untrusted_contradiction) and (fwd_p > 0.08 or (dist_p > 0.18 and bearing_deg <= 105.0)):
                 self._lost_timer_s += dt
-                if self._lost_timer_s < 2.8:
+                self._blind_map_elapsed_s += dt
+                if self._blind_map_elapsed_s < 1.8:
                     adj_right, ovt = self._apply_rival_overtake_offset(max(0.10, fwd_p), right_p, rival, None)
                     if bearing_deg > 52.0:
                         # Smooth tight forward arc to swing the mapped gate into camera FOV without reversing
@@ -1160,6 +1183,8 @@ class GateNavigationController:
                         using_map_guidance=True,
                         rival_alert=ovt,
                     )
+                # Exhausted blind map attempt without seeing target visually -> mark attempt spent and pivot-scan!
+                self._blind_map_attempts += 1
 
         # Check (D): Brief grace period driving forward before resorting to reverse search (unmapped gate)
         self._lost_timer_s += dt
