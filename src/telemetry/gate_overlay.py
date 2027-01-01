@@ -263,9 +263,11 @@ class GateOverlayRenderer:
         *,
         gate_count: int = 10,
         pass_anim_duration_s: float = 0.95,
+        portal_z_offset_m: float = -0.010,
     ) -> None:
         self.gate_count = max(1, int(gate_count))
         self.pass_anim_duration_s = max(0.25, float(pass_anim_duration_s))
+        self.portal_z_offset_m = float(portal_z_offset_m)
         self._base_hud = OverlayRenderer()
 
         self._last_anim_gate: int | None = None
@@ -348,7 +350,7 @@ class GateOverlayRenderer:
             z0 = float(obs.forward_m) - gx * sy + gy * cy
             return np.stack([x0, y0, z0], axis=-1) @ r_pitch.T
 
-        # Compute sub-pixel anchor offset at gate opening center (0, 0, 0.052) so overlay locks pixel-perfect
+        # Compute sub-pixel anchor offset at raw gate center (0, 0, 0.052), then shift all portal geometry by portal_z_offset_m
         ref_cam = _to_cam(np.array([[0.0, 0.0, 0.052]], dtype=np.float64))[0]
         if ref_cam[2] <= 0.03:
             return None
@@ -359,7 +361,9 @@ class GateOverlayRenderer:
         off_u = float(obs.center_px[0]) - ref_u
         off_v = float(obs.center_px[1]) - ref_v
 
-        cam_pts = _to_cam(pts_local)
+        shifted_pts = pts_local.copy()
+        shifted_pts[:, 2] += self.portal_z_offset_m
+        cam_pts = _to_cam(shifted_pts)
         zc = cam_pts[:, 2]
         if np.any(zc <= 0.03):
             return None
@@ -985,7 +989,11 @@ class GateOverlayRenderer:
                     cv2.line(canvas, (x2, y2), (max(x1, x2 - blen), y2), stroke_col, stroke_t, cv2.LINE_AA)
                     cv2.line(canvas, (x2, y2), (x2, max(y1, y2 - blen)), stroke_col, stroke_t, cv2.LINE_AA)
 
-                cx_g, cy_g = int(round(obs.center_px[0])), int(round(obs.center_px[1]))
+                proj_center = self._project_gate_local(obs, np.array([[0.0, 0.0, 0.052]], dtype=np.float64), w, h)
+                if proj_center is not None:
+                    cx_g, cy_g = int(round(float(proj_center[0][0, 0]))), int(round(float(proj_center[0][0, 1])))
+                else:
+                    cx_g, cy_g = int(round(obs.center_px[0])), int(round(obs.center_px[1]))
                 if 6 <= cx_g < w - 6 and hud_h + 6 <= cy_g < h - 6:
                     # Video-game neon guidance beam + flowing chevrons + glowing HUD target reticle
                     self._draw_neon_guidance_beam(
